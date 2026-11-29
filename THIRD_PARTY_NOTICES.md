@@ -18,3 +18,10 @@ included in [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt). Source reference
 Seeded test fixtures use randomly initialized reference networks and contain
 no pretrained Qwen weights. Downloaded checkpoints retain the upstream Qwen
 Research License; the code license does not replace model usage terms.
+
+# GGML IQ codebooks
+
+The GGML IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S codebooks reproduce the on-disk
+tables from llama.cpp. Copyright (c) 2023-2026 The ggml authors. See the
+[MIT license](licenses/ggml-MIT.txt) and the
+[upstream codebooks](https://github.com/ggml-org/llama.cpp/blob/171527522/ggml/src/ggml-common.h).

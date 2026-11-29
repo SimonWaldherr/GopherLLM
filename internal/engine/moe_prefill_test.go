@@ -10,7 +10,10 @@ import (
 )
 
 func moePrefillFixture(gateType, downType GGMLType) *SparseMoEWeights {
-	const dim, hidden, experts = 256, 256, 8
+	return moePrefillFixtureShape(gateType, downType, 256, 256, 8)
+}
+
+func moePrefillFixtureShape(gateType, downType GGMLType, dim, hidden, experts int) *SparseMoEWeights {
 	return &SparseMoEWeights{
 		Router:     Weight{F32: randomExpertInput(experts*dim, 39000), Rows: experts, Cols: dim},
 		Gate:       moeDownWeightForTest(gateType, dim, hidden, experts),
@@ -22,6 +25,61 @@ func moePrefillFixture(gateType, downType GGMLType) *SparseMoEWeights {
 		DownBias:   ExpertBias{Values: randomExpertInput(experts*dim, 39004), Output: dim, Experts: experts},
 		ExpertUsed: 3, NormalizeTopK: true, Scale: 1.7,
 	}
+}
+
+func TestMoEPrefillInklingExpertLayouts(t *testing.T) {
+	const dim, hidden, experts = 2304, 1152, 4
+	setPerformanceThreads(t, 3)
+	withQ8Activations(true, func() {
+		for _, typ := range []GGMLType{GGMLTypeIQ4_NL, GGMLTypeQ8_0} {
+			t.Run(typ.String(), func(t *testing.T) {
+				wantGateBlock := q8Block32Size
+				if typ == GGMLTypeQ8_0 {
+					wantGateBlock = 256
+				}
+				if moePrefillBlockSize(typ, hidden) == 0 {
+					t.Skip("block-32 Q8 activation kernel unavailable")
+				}
+				if moePrefillBlockSize(typ, dim) != wantGateBlock || moePrefillBlockSize(typ, hidden) != q8Block32Size {
+					t.Fatal("different activation scale widths from serial experts")
+				}
+				w := moePrefillFixtureShape(typ, typ, dim, hidden, experts)
+				fused := moeDownWeightForTest(typ, dim, 2*hidden, experts)
+				fused.StorageOutput, fused.Output = 2*hidden, hidden
+				w.Gate, w.Up = fused, fused
+				w.Up.RowOffset = hidden
+				w.RoutingSigmoid, w.SituGateCap, w.SituUpCap = true, 0.7, 1.1
+				w.RouterCorrectionBias = randomExpertInput(experts, 39006)
+				w.GateUpScale = []float32{0.1, 1.2, 2.5, 0.7}
+				w.DownScale = []float32{1.8, 0, 0.8, 1.3}
+				got, want := &DecodeBuffer{}, &DecodeBuffer{}
+				for _, p := range []int{1, 9, 3} {
+					if !moePrefillReady(w, p) {
+						t.Fatalf("supported layout declined for %d tokens", p)
+					}
+					var xf, of []float32
+					xs := reuseBatchViews(&xf, new([][]float32), p, dim)
+					outs := reuseBatchViews(&of, new([][]float32), p, dim)
+					copy(xf, randomExpertInput(len(xf), int64(39005+p)))
+					if err := sparseMoEPrefill(context.Background(), w, xs, outs, got); err != nil {
+						t.Fatal(err)
+					}
+					for i, x := range xs {
+						sparseMoEForward(w, x, want)
+						requireMoEPrefillExact(t, outs[i], want.Proj)
+					}
+					if got.moePrefill.bytes() > moePrefillScratchBytes {
+						t.Fatal("scratch budget exceeded")
+					}
+				}
+				withQ8Activations(false, func() {
+					if moePrefillReady(w, 9) {
+						t.Fatal("float activations admitted to Q8 prefill")
+					}
+				})
+			})
+		}
+	})
 }
 
 func requireMoEPrefillExact(t testing.TB, got, want []float32) {
@@ -183,16 +241,16 @@ func TestMoEPrefillAdmissionAndRetainedScratch(t *testing.T) {
 		var scratch moePrefillScratch
 		for _, dims := range [][2]int{{4096, 256}, {256, 4096}, {4096, 256}} {
 			shape := &SparseMoEWeights{Gate: ExpertWeight{Input: dims[0], Output: dims[1], Experts: 8}, ExpertUsed: 8}
-			scratch.prepare(shape, 24)
+			scratch.prepare(shape, 24, 256, 256)
 			if scratch.bytes() > moePrefillScratchBytes {
 				t.Fatalf("retained %d bytes", scratch.bytes())
 			}
 		}
 		shape := &SparseMoEWeights{Gate: ExpertWeight{Input: 256, Output: 256, Experts: 8}, ExpertUsed: 3}
 		scratch = moePrefillScratch{}
-		scratch.prepare(shape, 32)
+		scratch.prepare(shape, 32, 256, 256)
 		shape.Gate.Output = 16384
-		scratch.prepare(shape, 1)
+		scratch.prepare(shape, 1, 256, 256)
 		for _, rows := range [][][]float32{scratch.gateRows, scratch.upRows, scratch.downRows} {
 			for _, spare := range rows[len(rows):cap(rows)] {
 				if spare != nil {

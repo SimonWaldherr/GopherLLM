@@ -22,7 +22,7 @@ func projectionTestWeight(rng *rand.Rand, typ GGMLType, rows, cols int) Weight {
 }
 
 func TestQ8ProjectionFusion(t *testing.T) {
-	for _, cols := range []int{256, 2560} {
+	for _, cols := range []int{256, 1152, 2560} {
 		rng := rand.New(rand.NewSource(int64(cols)))
 		weights := []Weight{projectionTestWeight(rng, GGMLTypeQ8_0, 65, cols), projectionTestWeight(rng, GGMLTypeQ8_0, 17, cols), projectionTestWeight(rng, GGMLTypeQ8_0, 17, cols)}
 		x := randomVec(rng, cols)

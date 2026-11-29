@@ -170,31 +170,57 @@ func inklingMix(blocks [][]float32, current, query, out, scores []float32) {
 	AxpyF32(out, scores[len(blocks)], current)
 }
 
-type inklingScratch struct {
-	blocks                    [2][][]float32
-	blockData                 [2][]float32
-	prelude, prior, stateNorm []float32
-	inputs                    [3][]float32
-	messages                  [4][]float32
-	controlInput, down, gain  []float32
-	forget, mixScores         []float32
-	rel, sinks, tapsK, tapsV  []float32
-	attention                 inklingAttentionTask
+type inklingResidualScratch struct {
+	blocks         [2][][]float32
+	blockData      [2][]float32
+	prelude, prior []float32
 }
 
-func (s *inklingScratch) prepare(dim, blockCount int) {
+func (s *inklingResidualScratch) prepare(dim, blockCount int) {
 	for i := range s.blocks {
 		s.blocks[i] = reuseBatchViews(&s.blockData[i], &s.blocks[i], blockCount, dim)
 	}
+	ensureLenNoClear(&s.prelude, dim)
+}
+
+func (s *inklingResidualScratch) resetLoopPass(x []float32, bank, preludeCount int) {
+	rmsNormInto(x, nil, inklingResidualEpsilon, &s.prior)
+	for i := range preludeCount {
+		copy(s.blocks[bank][i], s.blocks[1-bank][i])
+	}
+	copy(x, s.prelude)
+}
+
+type inklingScratch struct {
+	inklingResidualScratch
+	prompt                   []inklingPromptToken
+	promptInputs, promptFFN  [][]float32
+	inputData, ffnData       []float32
+	stateNorm                []float32
+	inputs                   [3][]float32
+	messages                 [4][]float32
+	controlInput, down, gain []float32
+	forget, mixScores        []float32
+	rel, sinks, tapsK, tapsV []float32
+	attention                inklingAttentionTask
+}
+
+func (s *inklingScratch) prepare(dim, blockCount int) {
 	for i := range s.inputs {
 		ensureLenNoClear(&s.inputs[i], dim)
 	}
 	for i := range s.messages {
 		ensureLenNoClear(&s.messages[i], dim)
 	}
-	ensureLenNoClear(&s.prelude, dim)
 	ensureLenNoClear(&s.controlInput, 2*dim)
 	ensureLenNoClear(&s.mixScores, blockCount+1)
+}
+
+func (s *inklingScratch) loopMessages(queries []float32, blocks [][]float32, prior []float32) {
+	dim := len(prior)
+	for j := range s.messages {
+		inklingMix(blocks, prior, queries[j*dim:(j+1)*dim], s.messages[j], s.mixScores)
+	}
 }
 
 func (s *inklingScratch) control(x, message []float32, w inklingControl) {
@@ -211,11 +237,51 @@ func (s *inklingScratch) control(x, message []float32, w inklingControl) {
 	}
 }
 
+func projectInklingAttention(layer *inklingLayer, sharedInput bool, buf *DecodeBuffer) {
+	if inklingMetalAttention(layer.MetalAttention, sharedInput, buf) {
+		return
+	}
+	s := &buf.inkling
+	query, key, value := s.inputs[0], s.inputs[1], s.inputs[2]
+	q8 := useQ8Activations.Load()
+	if sharedInput {
+		if q8 && matvecQ8_0GroupInto(
+			[]Weight{layer.WQ, layer.WK, layer.WV, layer.Rel, layer.SinkProj, layer.Gate}, query,
+			[]*[]float32{&buf.Q, &buf.K, &buf.V, &s.rel, &s.sinks, &buf.AttnGate},
+		) {
+			return
+		}
+		key, value = query, query
+	}
+	layer.WK.MatvecInto(key, &buf.K)
+	layer.WV.MatvecInto(value, &buf.V)
+	if !sharedInput && q8 && matvecQ8_0GroupInto(
+		[]Weight{layer.WQ, layer.Rel, layer.SinkProj, layer.Gate}, query,
+		[]*[]float32{&buf.Q, &s.rel, &s.sinks, &buf.AttnGate},
+	) {
+		return
+	}
+	layer.WQ.MatvecInto(query, &buf.Q)
+	layer.Rel.MatvecInto(query, &s.rel)
+	layer.SinkProj.MatvecInto(query, &s.sinks)
+	layer.Gate.MatvecInto(query, &buf.AttnGate)
+}
+
 func inklingLayerForward(cfg Config, w *inklingWeights, layer *inklingLayer, physical, pos, maxLen int, visit *inklingVisitCache,
-	blocks [][]float32, blockCount int, withMessages bool, logScale float32, buf *DecodeBuffer) int {
+	cur []float32, blocks [][]float32, blockCount int, withMessages bool, logScale float32, buf *DecodeBuffer) int {
+	count := inklingLayerPrepareFFN(cfg, w, layer, physical, pos, maxLen, visit, cur, blocks, blockCount, withMessages, logScale, buf)
+	ffn := buf.inkling.inputs[0]
+	if !w.metalDecodeExperts || !inklingMetalExperts(layer.MetalExperts, layer.MoE, ffn, buf) {
+		sparseMoEForward(layer.MoE, ffn, buf)
+	}
+	inklingLayerFinishFFN(w, layer, visit, cfg.NKVHeads*cfg.HeadDim, pos, cur, buf.Proj)
+	return count
+}
+
+func inklingLayerPrepareFFN(cfg Config, w *inklingWeights, layer *inklingLayer, physical, pos, maxLen int, visit *inklingVisitCache,
+	cur []float32, blocks [][]float32, blockCount int, withMessages bool, logScale float32, buf *DecodeBuffer) int {
 	s := &buf.inkling
 	dim, headDim, kvWidth := cfg.Dim, cfg.HeadDim, cfg.NKVHeads*cfg.HeadDim
-	cur := buf.X[:dim]
 	if len(layer.AttnResQuery) == 0 {
 		for i := range s.inputs {
 			copy(s.inputs[i], cur)
@@ -244,20 +310,15 @@ func inklingLayerForward(cfg Config, w *inklingWeights, layer *inklingLayer, phy
 			rmsNormInto(s.inputs[i], norms[i], cfg.RMSNormEps, &s.inputs[i])
 		}
 	}
-	query, key, value := s.inputs[0], s.inputs[1], s.inputs[2]
-	layer.WQ.MatvecInto(query, &buf.Q)
-	layer.WK.MatvecInto(key, &buf.K)
-	layer.WV.MatvecInto(value, &buf.V)
-	layer.Rel.MatvecInto(query, &s.rel)
-	layer.SinkProj.MatvecInto(query, &s.sinks)
+	projectInklingAttention(layer, layer.SWA && !withMessages, buf)
 
 	window, tau := maxLen, logScale
 	var tapsK, tapsV []float32
 	if layer.SWA {
 		window, tau = min(w.SlidingWindow, maxLen), 1
 	} else {
-		layer.KConvProj.MatvecInto(key, &s.tapsK)
-		layer.VConvProj.MatvecInto(value, &s.tapsV)
+		layer.KConvProj.MatvecInto(s.inputs[1], &s.tapsK)
+		layer.VConvProj.MatvecInto(s.inputs[2], &s.tapsV)
 		tapsK, tapsV = s.tapsK, s.tapsV
 	}
 	taps := w.ConvWidth
@@ -277,13 +338,12 @@ func inklingLayerForward(cfg Config, w *inklingWeights, layer *inklingLayer, phy
 		start: max(0, pos-window+1), pos: pos, dim: headDim, relDim: w.RelativeWidth, width: kvWidth,
 		groups: cfg.NHeads / cfg.NKVHeads, scale: float32(1 / math.Sqrt(float64(headDim))),
 	}
-	if pos < 16 {
+	if pos-s.attention.start+1 < 64 {
 		s.attention.runRows(0, cfg.NHeads)
 	} else {
 		parallelChunksTask(cfg.NHeads, &s.attention)
 	}
 	s.attention = inklingAttentionTask{}
-	layer.Gate.MatvecInto(query, &buf.AttnGate)
 	for i, gate := range buf.AttnGate {
 		buf.AttnOut[i] *= nemotronSigmoid(gate)
 	}
@@ -305,23 +365,28 @@ func inklingLayerForward(cfg Config, w *inklingWeights, layer *inklingLayer, phy
 		s.control(ffn, s.messages[3], layer.Controls[3])
 	}
 	rmsNormInto(ffn, layer.FFNNorm, cfg.RMSNormEps, &ffn)
-	sparseMoEForward(layer.MoE, ffn, buf)
-	inklingConvolve(buf.Proj, layer.FFNConv, nil, visit.conv[attnHistoryEnd:], taps, dim, pos)
-	addInPlace(cur, buf.Proj)
 	return blockCount
+}
+
+func inklingLayerFinishFFN(w *inklingWeights, layer *inklingLayer, visit *inklingVisitCache, kvWidth, pos int, cur, ffn []float32) {
+	taps := w.ConvWidth
+	attnHistoryEnd := (2*kvWidth + len(cur)) * (taps - 1)
+	inklingConvolve(ffn, layer.FFNConv, nil, visit.conv[attnHistoryEnd:], taps, len(cur), pos)
+	addInPlace(cur, ffn)
 }
 
 func (r *Runner) forwardInklingBody(cache *KVCache, buf *DecodeBuffer, token uint32, pos int) {
 	cfg, w := r.config, &r.inkling
 	s := &buf.inkling
-	s.prepare(cfg.Dim, (len(w.Layers)+w.BlockSize-1)/w.BlockSize)
-	w.TokenEmbd.RowInto(int(token), cfg.Dim, &buf.X)
-	rmsNormInto(buf.X, w.TokNorm, cfg.RMSNormEps, &buf.X)
-	tau := 1 + w.LogScaleAlpha*float32(math.Log(max(1, float64(pos+1)/float64(w.LogScaleFloor))))
+	blocks := (len(w.Layers) + w.BlockSize - 1) / w.BlockSize
+	s.prepare(cfg.Dim, blocks)
+	s.inklingResidualScratch.prepare(cfg.Dim, blocks)
+	r.inklingEmbedding(token, &buf.X)
+	tau := w.positionScale(pos)
 	visit, bank, count := 0, 0, 0
 	step := func(physical int, withMessages bool) {
 		count = inklingLayerForward(cfg, w, &w.Layers[physical], physical, pos, cache.MaxLen,
-			&cache.inkling.visits[visit], s.blocks[bank], count, withMessages, tau, buf)
+			&cache.inkling.visits[visit], buf.X, s.blocks[bank], count, withMessages, tau, buf)
 		visit++
 	}
 	for i := 0; i < w.LoopStart; i++ {
@@ -335,20 +400,13 @@ func (r *Runner) forwardInklingBody(cache *KVCache, buf *DecodeBuffer, token uin
 			// The first block begins at the common prelude and adds no
 			// information to the prior-pass bank; include the prior output.
 			priorBlocks = s.blocks[bank][preludeCount+1 : count]
-			rmsNormInto(buf.X, nil, inklingResidualEpsilon, &s.prior)
 			bank = 1 - bank
-			for i := range preludeCount {
-				copy(s.blocks[bank][i], s.blocks[1-bank][i])
-			}
+			s.resetLoopPass(buf.X, bank, preludeCount)
 			count = preludeCount
-			copy(buf.X, s.prelude)
 		}
 		for i := w.LoopStart; i < w.LoopEnd; i++ {
 			if pass > 0 {
-				for j := range s.messages {
-					q := w.Layers[i].LoopQueries[j*cfg.Dim : (j+1)*cfg.Dim]
-					inklingMix(priorBlocks, s.prior, q, s.messages[j], s.mixScores)
-				}
+				s.loopMessages(w.Layers[i].LoopQueries, priorBlocks, s.prior)
 			}
 			step(i, pass > 0)
 		}
@@ -356,8 +414,22 @@ func (r *Runner) forwardInklingBody(cache *KVCache, buf *DecodeBuffer, token uin
 	for i := w.LoopEnd; i < len(w.Layers); i++ {
 		step(i, false)
 	}
-	rmsNormInto(buf.X, nil, inklingResidualEpsilon, &s.stateNorm)
-	inklingMix(s.blocks[bank][:count], s.stateNorm, w.OutputResQuery, s.inputs[0], s.mixScores)
+	r.finishInklingBody(buf, buf.X, s.blocks[bank][:count])
+}
+
+func (w *inklingWeights) positionScale(pos int) float32 {
+	return 1 + w.LogScaleAlpha*float32(math.Log(max(1, float64(pos+1)/float64(w.LogScaleFloor))))
+}
+
+func (r *Runner) inklingEmbedding(token uint32, out *[]float32) {
+	r.inkling.TokenEmbd.RowInto(int(token), r.config.Dim, out)
+	rmsNormInto(*out, r.inkling.TokNorm, r.config.RMSNormEps, out)
+}
+
+func (r *Runner) finishInklingBody(buf *DecodeBuffer, x []float32, blocks [][]float32) {
+	s, w, cfg := &buf.inkling, &r.inkling, r.config
+	rmsNormInto(x, nil, inklingResidualEpsilon, &s.stateNorm)
+	inklingMix(blocks, s.stateNorm, w.OutputResQuery, s.inputs[0], s.mixScores)
 	rmsNormInto(s.inputs[0], w.OutputNorm, cfg.RMSNormEps, &buf.XN)
 }
 

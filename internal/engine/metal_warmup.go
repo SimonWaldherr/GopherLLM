@@ -51,7 +51,11 @@ func (r *Runner) warmupMetalPipelines(useMetal bool) {
 	defer r.genLock.Unlock()
 	cache, buf := r.generationWorkspace(warmupTokens + 1)
 	var logits []float32
-	if err := r.prefillBatchedAt(context.Background(), cache, buf, tokens, 0, &logits); err == nil {
+	prefill := r.prefillBatchedAt
+	if r.kind == loadedInkling {
+		prefill = r.prefillInklingAt
+	}
+	if err := prefill(context.Background(), cache, buf, tokens, 0, &logits); err == nil {
 		r.forwardTokenInto(cache, buf, tokens[0], warmupTokens, &logits)
 	}
 	r.clearPrefixCache()

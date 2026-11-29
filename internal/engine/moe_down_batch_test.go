@@ -21,26 +21,43 @@ func moeDownWeightForTest(typ GGMLType, input, output, experts int) ExpertWeight
 
 func TestExpertDownBatchMatchesIndependentExperts(t *testing.T) {
 	enableExpertDownBatchForTest(t)
-	const input, output, experts = 512, 37, 8
+	const output, experts = 37, 8
 	selected := []ExpertScore{{Index: 7}, {Index: 0}, {Index: 3}, {Index: 1}, {Index: 7}}
-	for _, typ := range []GGMLType{GGMLTypeF32, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeQ8_0, GGMLTypeMXFP4, GGMLTypeIQ4_NL} {
+	for _, shape := range []struct {
+		typ   GGMLType
+		input int
+	}{
+		{GGMLTypeF32, 512},
+		{GGMLTypeQ4_K, 512},
+		{GGMLTypeQ5_K, 512},
+		{GGMLTypeQ6_K, 512},
+		{GGMLTypeQ8_0, 2304},
+		{GGMLTypeQ8_0, 1152},
+		{GGMLTypeMXFP4, 512},
+		{GGMLTypeIQ4_NL, 512},
+		{GGMLTypeNVFP4, 1152},
+		{GGMLTypeIQ2_XS, 512},
+		{GGMLTypeIQ2_S, 512},
+		{GGMLTypeIQ3_XXS, 512},
+		{GGMLTypeIQ3_S, 512},
+	} {
 		for _, q8 := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/q8=%t", typ, q8), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/width=%d/q8=%t", shape.typ, shape.input, q8), func(t *testing.T) {
 				if q8 && !q8ActivationsAvailable() {
 					t.Skip("Q8 activation instructions unavailable")
 				}
 				withQ8Activations(q8, func() {
 					for _, offset := range []int{0, output} {
-						w := moeDownWeightForTest(typ, input, 2*output, experts)
+						w := moeDownWeightForTest(shape.typ, shape.input, 2*output, experts)
 						w.StorageOutput, w.Output, w.RowOffset = 2*output, output, offset
-						scratch := moeDownBatchScratch{hidden: randomExpertInput(len(selected)*input, 33001)}
+						scratch := moeDownBatchScratch{hidden: randomExpertInput(len(selected)*shape.input, 33001)}
 						if !expertDownBatchReady(w, selected) {
 							t.Fatal("valid expert planes declined")
 						}
 						expertDownBatchInto(w, selected, &scratch)
 						for j, choice := range selected {
 							var want, row []float32
-							expertMatvecInto(w, choice.Index, scratch.hidden[j*input:(j+1)*input], &want, &row)
+							expertMatvecInto(w, choice.Index, scratch.hidden[j*shape.input:(j+1)*shape.input], &want, &row)
 							got := scratch.down[j*output : (j+1)*output]
 							for i := range want {
 								if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
@@ -214,14 +231,23 @@ func BenchmarkSparseMoEDownBatch(b *testing.B) {
 }
 
 func BenchmarkInklingIQ4NLExperts(b *testing.B) {
+	benchmarkInklingExperts(b, GGMLTypeIQ4_NL)
+}
+
+func BenchmarkInklingQ8Experts(b *testing.B) {
+	benchmarkInklingExperts(b, GGMLTypeQ8_0)
+}
+
+func benchmarkInklingExperts(b *testing.B, typ GGMLType) {
+	b.Helper()
 	const dim, hidden, experts = 2304, 1152, 8
-	fused := quantExpertWeightForTest(GGMLTypeIQ4_NL, dim, hidden*2, experts, 35010)
+	fused := quantExpertWeightForTest(typ, dim, hidden*2, experts, 35010)
 	fused.StorageOutput, fused.Output = hidden*2, hidden
 	up := fused
 	up.RowOffset = hidden
 	w := &SparseMoEWeights{
 		Router: Weight{F32: randomExpertInput(experts*dim, 35011)},
-		Gate:   fused, Up: up, Down: quantExpertWeightForTest(GGMLTypeIQ4_NL, hidden, dim, experts, 35012),
+		Gate:   fused, Up: up, Down: quantExpertWeightForTest(typ, hidden, dim, experts, 35012),
 		NormalizeTopK: true, Scale: 2, ExpertUsed: experts, RoutingSigmoid: true, SituGateCap: 4, SituUpCap: 25,
 	}
 	x := randomExpertInput(dim, 35013)

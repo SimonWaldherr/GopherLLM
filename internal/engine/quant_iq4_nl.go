@@ -39,5 +39,36 @@ func dotIQ4NLScalar(row []byte, x []float32, cols int) float32 {
 }
 
 func matvecIQ4NLInto(data []byte, x []float32, rows, cols int, out *[]float32) {
-	matvecScalarRows(cols/iq4NLBlockSize*iq4NLBlockBytes, dotIQ4NLRow)(data, x, rows, cols, out)
+	rowBytes := cols / iq4NLBlockSize * iq4NLBlockBytes
+	if !useIQ4NLQ8(cols) {
+		matvecScalarRows(rowBytes, dotIQ4NLRow)(data, x, rows, cols, out)
+		return
+	}
+	q8, scales, lease := acquireQ8Block32(x[:cols])
+	ensureLenNoClear(out, rows)
+	dst := *out
+	parallelRows(rows, func(lo, hi int) {
+		dotIQ4NLRowsQ8(data, q8, scales, rowBytes, lo, hi, dst)
+	})
+	releaseQ8(q8, scales, lease)
+}
+
+func dotIQ4NLQ8Scalar(row []byte, q8 []int8, scales []float32) float32 {
+	var sum float32
+	for i, scale := range scales {
+		block := row[i*iq4NLBlockBytes : (i+1)*iq4NLBlockBytes]
+		x := q8[i*iq4NLBlockSize : (i+1)*iq4NLBlockSize]
+		var dot int32
+		for j, packed := range block[2:] {
+			dot += int32(iq4NLValues[packed&15])*int32(x[j]) + int32(iq4NLValues[packed>>4])*int32(x[j+16])
+		}
+		sum += float32(dot) * scale * F16ToF32(binaryLE16(block))
+	}
+	return sum
+}
+
+func dotIQ4NLRowsQ8(data []byte, q8 []int8, scales []float32, rowBytes, lo, hi int, out []float32) {
+	for row := lo; row < hi; row++ {
+		out[row] = dotIQ4NLQ8Row(data[row*rowBytes:(row+1)*rowBytes], q8, scales)
+	}
 }

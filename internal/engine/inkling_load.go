@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
+	"strconv"
 	"strings"
+	"unsafe"
 )
 
 const (
@@ -22,6 +25,7 @@ type inklingWeights struct {
 	VocabPadded, LogScaleFloor                                  int
 	QKClip, RelativeClip, SituBeta, SituLinearBeta, ExpertScale float32
 	LogScaleAlpha, LogitSoftcap                                 float32
+	metalDecodeExperts                                          bool
 }
 
 type inklingLayer struct {
@@ -30,6 +34,8 @@ type inklingLayer struct {
 	AttnNorm, QNorm, KNorm, VNorm, AttnResQuery, FFNResQuery  []float32
 	FFNNorm, LoopQueries                                      []float32
 	MoE                                                       *SparseMoEWeights
+	MetalExperts                                              *inklingMetalExpertWeight
+	MetalAttention                                            *inklingMetalAttentionWeight
 	SWA                                                       bool
 	Controls                                                  [4]inklingControl
 }
@@ -93,26 +99,40 @@ func inklingTensorTypeSupported(dtype GGMLType) bool {
 	switch dtype {
 	case GGMLTypeF32, GGMLTypeF16, GGMLTypeBF16,
 		GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_0, GGMLTypeIQ4_NL,
-		GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K:
+		GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K,
+		GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeNVFP4:
 		return true
 	}
 	return false
 }
 
-// Validate the advertised format without accessing tensor bytes, so model
-// discovery can distinguish the NVFP4 release from the supported GGUFs.
+// Model discovery can reject unsupported external scales from the header,
+// before any weight bytes are accessed.
 func validateInklingTensorEncodings(gguf *GGUFFile) error {
+	layers, _ := inklingInteger(gguf.Metadata[inklingArch+".block_count"])
 	for _, t := range gguf.Tensors {
 		if !inklingTensorTypeSupported(t.DType) {
 			return fmt.Errorf("inkling2: tensor %s uses unsupported GGML type %s", t.Name, t.DType)
 		}
-		for _, suffix := range [...]string{".scale", ".input_scale", ".weight_scale"} {
-			if strings.HasSuffix(t.Name, suffix) {
-				return fmt.Errorf("inkling2: external quantization scale %s is unsupported", t.Name)
-			}
+		if strings.HasSuffix(t.Name, ".scale") && t.DType == GGMLTypeF32 && inklingExpertScaleName(t.Name, layers) {
+			continue
+		}
+		if strings.HasSuffix(t.Name, ".scale") || strings.HasSuffix(t.Name, ".input_scale") || strings.HasSuffix(t.Name, ".weight_scale") {
+			return fmt.Errorf("inkling2: external quantization scale %s is unsupported", t.Name)
 		}
 	}
 	return nil
+}
+
+func inklingExpertScaleName(name string, layers int) bool {
+	rest, ok := strings.CutPrefix(name, "blk.")
+	if !ok {
+		return false
+	}
+	id, leaf, _ := strings.Cut(rest, ".")
+	layer, err := strconv.Atoi(id)
+	return err == nil && layer >= 0 && layer < layers && strconv.Itoa(layer) == id &&
+		(leaf == "ffn_gate_up_exps.scale" || leaf == "ffn_down_exps.scale")
 }
 
 type inklingMetadata struct {
@@ -355,6 +375,20 @@ func (l *inklingTensorLoader) matrix(name string, in, out int) Weight {
 	return w
 }
 
+func (l *inklingTensorLoader) controlMatrix(name string, in, out int) Weight {
+	w := l.matrix(name, in, out)
+	if w.Type == GGMLTypeF32 && w.F32 == nil && len(w.Raw) >= 4 && len(w.Raw)%4 == 0 &&
+		binary.NativeEndian.Uint32([]byte{1, 0, 0, 0}) == 1 {
+		ptr := unsafe.Pointer(unsafe.SliceData(w.Raw))
+		if uintptr(ptr)%unsafe.Alignof(float32(0)) == 0 {
+			// The loader checked the byte range. Keep a read-only view of the
+			// borrowed tensor so the loop control can use the F32 SIMD kernel.
+			w.F32 = unsafe.Slice((*float32)(ptr), len(w.Raw)/4)
+		}
+	}
+	return w
+}
+
 func (l *inklingTensorLoader) vector(name string, shape ...int) []float32 {
 	if !l.check(name, true, shape...) {
 		return nil
@@ -412,9 +446,9 @@ func (l *inklingTensorLoader) layer(cfg Config, w *inklingWeights, layer int) in
 		for i, control := range [...]string{"q", "k", "v", "ffn"} {
 			src := p + "loop_" + control + "_ctrl_"
 			x.Controls[i] = inklingControl{
-				Down:   l.matrix(src+"down.weight", 2*dim, w.GateRank),
-				Gain:   l.matrix(src+"gain.weight", w.GateRank, dim),
-				Forget: l.matrix(src+"forget.weight", w.GateRank, dim),
+				Down:   l.controlMatrix(src+"down.weight", 2*dim, w.GateRank),
+				Gain:   l.controlMatrix(src+"gain.weight", w.GateRank, dim),
+				Forget: l.controlMatrix(src+"forget.weight", w.GateRank, dim),
 			}
 		}
 	}
@@ -440,5 +474,21 @@ func (l *inklingTensorLoader) moe(prefix string, cfg Config, w *inklingWeights) 
 	if l.check(down, false, inner, dim, experts) {
 		moe.Down, l.err = loadExpertWeight(l.data, l.offset, down, l.tensors, l.inferred, l.borrow, l.borrow)
 	}
+	moe.GateUpScale = l.expertScale(prefix+"ffn_gate_up_exps.scale", experts)
+	moe.DownScale = l.expertScale(prefix+"ffn_down_exps.scale", experts)
 	return moe
+}
+
+func (l *inklingTensorLoader) expertScale(name string, experts int) []float32 {
+	if _, exists := l.tensors[name]; !exists {
+		return nil
+	}
+	scales := l.vector(name, experts)
+	for _, scale := range scales {
+		if !finite32(scale) || scale < 0 {
+			l.err = fmt.Errorf("inkling2: tensor %s has a non-finite or negative expert scale", name)
+			return nil
+		}
+	}
+	return scales
 }

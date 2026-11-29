@@ -3,14 +3,16 @@ package engine
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func inklingGGUFFixture(t testing.TB) ([]byte, *GGUFFile) {
+func inklingGGUFFixture(t testing.TB, extras ...ggufTensor) ([]byte, *GGUFFile) {
 	t.Helper()
 	const (
 		dim       = 4
@@ -140,12 +142,35 @@ func inklingGGUFFixture(t testing.TB) ([]byte, *GGUFFile) {
 			}
 		}
 	}
-	data := buildGGUF(3, metadata, tensors)
+	data := buildGGUF(3, metadata, append(tensors, extras...))
 	gguf, err := ParseGGUFQuiet(data)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return data, gguf
+}
+
+func TestLoadInklingExpertScales(t *testing.T) {
+	gate := []float32{0.125, 0.25, 0.5}
+	down := []float32{4, 8, 2}
+	spec := []ggufTensor{
+		{"blk.2.ffn_gate_up_exps.scale", []uint64{3}, GGMLTypeF32, f32Bytes(gate)},
+		{"blk.2.ffn_down_exps.scale", []uint64{3}, GGMLTypeF32, f32Bytes(down)},
+	}
+	data, gguf := inklingGGUFFixture(t, spec...)
+	_, w, err := loadInklingModel(data, gguf, true, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := w.Layers[2].MoE; !slices.Equal(m.GateUpScale, gate) || !slices.Equal(m.DownScale, down) {
+		t.Fatalf("expert scales = %v and %v", m.GateUpScale, m.DownScale)
+	}
+	spec[0].data = f32Bytes([]float32{1, float32(math.NaN()), 1})
+	data, gguf = inklingGGUFFixture(t, spec...)
+	_, _, err = loadInklingModel(data, gguf, true, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "non-finite or negative expert scale") {
+		t.Fatalf("non-finite expert scale: %v", err)
+	}
 }
 
 func TestLoadInklingGGUF(t *testing.T) {
@@ -326,10 +351,10 @@ func TestLoadInklingRejectsInvalidGGUF(t *testing.T) {
 			findInklingFixtureTensor(g, "blk.2.ffn_gate_up_exps.weight").DType = GGMLTypeQ8_0
 		}},
 		{"unsupported quantization", "uses unsupported GGML type", func(g *GGUFFile) {
-			findInklingFixtureTensor(g, "blk.2.ffn_down_exps.weight").DType = ggmlTypeFromUint32(40)
+			findInklingFixtureTensor(g, "blk.2.ffn_down_exps.weight").DType = GGMLTypeIQ2_XXS
 		}},
 		{"external scale", "external quantization scale", func(g *GGUFFile) {
-			findInklingFixtureTensor(g, "blk.2.exp_probs_b.bias").Name = "blk.2.ffn_down_exps.scale"
+			findInklingFixtureTensor(g, "blk.2.exp_probs_b.bias").Name = "blk.2.ffn_down_exps.input_scale"
 		}},
 		{"tensor overlap", "is truncated or overlaps", func(g *GGUFFile) {
 			findInklingFixtureTensor(g, "output_norm.weight").Offset = findInklingFixtureTensor(g, "output.weight").Offset + 1

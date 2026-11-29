@@ -1,15 +1,34 @@
 package engine
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestInklingExpertScaleOrder(t *testing.T) {
+	scalar := func(value float32) ExpertWeight {
+		return ExpertWeight{Weight: Weight{F32: []float32{value}}, Input: 1, Output: 1, Experts: 1}
+	}
+	w := &SparseMoEWeights{
+		Router: Weight{F32: []float32{1}}, Gate: scalar(1), Up: scalar(2), Down: scalar(3),
+		ExpertUsed: 1, NormalizeTopK: true, RoutingSigmoid: true, Scale: 2,
+		SituGateCap: 4, SituUpCap: 25, GateUpScale: []float32{0.25}, DownScale: []float32{0.5},
+	}
+	var buf DecodeBuffer
+	sparseMoEForward(w, []float32{2}, &buf)
+	want := 4 * math.Tanh(0.5/4) * (1 / (1 + math.Exp(-0.5))) * 25 * math.Tanh(1.0/25) * 3 * 0.5 * 2
+	if got := float64(buf.Proj[0]); math.Abs(got-want) > 1e-6 {
+		t.Fatalf("scaled expert = %g, want %g", got, want)
+	}
+}
 
 func TestInklingConvolutionHistory(t *testing.T) {
 	weights := []float32{2, 3, 5, -1, 2, 4}
@@ -138,13 +157,37 @@ func TestInklingRealGGUF(t *testing.T) {
 	if path == "" {
 		t.Skip("set GOPHERLLM_INKLING_TEST_MODEL to the published Inkling 2 Mini GGUF")
 	}
-	r, _, err := RunnerFromPathWithOptions(path, LoadOptions{OutOfCore: true, LogWriter: os.Stderr})
+	useMetal := os.Getenv("GOPHERLLM_INKLING_TEST_METAL") == "1"
+	repeats := 1
+	if raw := os.Getenv("GOPHERLLM_INKLING_TEST_REPEAT"); raw != "" {
+		var err error
+		repeats, err = strconv.Atoi(raw)
+		if err != nil || repeats < 1 || repeats > 20 {
+			t.Fatal("GOPHERLLM_INKLING_TEST_REPEAT must be an integer from 1 to 20")
+		}
+	}
+	r, info, err := RunnerFromPathWithOptions(path, LoadOptions{
+		OutOfCore: !useMetal, UseMetal: useMetal, Prefault: MmapPrefaultCore, LogWriter: os.Stderr,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
+	t.Logf("model setup %s, %.2f GiB", info.LoadTime, float64(info.FileSizeBytes)/(1<<30))
 	if r.kind != loadedInkling || r.config.NLayers != 24 || r.inkling.LoopCount != 3 {
 		t.Fatalf("unexpected Inkling 2 Mini graph: architecture=%s layers=%d passes=%d", r.arch, r.config.NLayers, r.inkling.LoopCount)
+	}
+	if useMetal {
+		layers := 0
+		for _, layer := range r.inkling.Layers {
+			if layer.MetalExperts != nil {
+				layers++
+			}
+		}
+		if layers == 0 {
+			t.Fatal("Metal requested but no Inkling expert banks were bound")
+		}
+		t.Logf("Metal expert banks bound for %d of %d physical layers", layers, len(r.inkling.Layers))
 	}
 	prompt := r.renderInklingMessages([]ChatMessage{UserMessage("Answer with one word. What is the capital of France?")}, "", nil)
 	wantPrompt := []uint32{
@@ -162,18 +205,29 @@ func TestInklingRealGGUF(t *testing.T) {
 		}
 		defer reference.Close()
 	}
+	for range repeats {
+		if reference != nil {
+			if _, err := reference.Seek(0, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runInklingRealGGUF(t, r, prompt, reference)
+	}
+}
+
+func runInklingRealGGUF(t *testing.T, r *Runner, prompt []uint32, reference *os.File) {
+	t.Helper()
 	const steps = 12
 	cache, buf := r.generationWorkspace(len(prompt) + steps)
 	start := time.Now()
-	for pos, tok := range prompt {
-		r.forwardPrefillToken(cache, buf, tok, pos)
+	if err := r.prefillInklingAt(context.Background(), cache, buf, prompt, 0, &buf.Logits); err != nil {
+		t.Fatal(err)
 	}
-	r.projectInklingLogits(buf, &buf.Logits)
 	t.Logf("prefill %d tokens in %s, KV and convolution storage %d bytes", len(prompt), time.Since(start), kvCacheStorageBytes(cache))
-	start = time.Now()
 	var generated strings.Builder
 	referenceLogits := make([]float32, r.config.VocabSize)
 	evaluated := 0
+	var decodeTime, outputTime time.Duration
 	for i := 0; i < steps; i++ {
 		for _, logit := range buf.Logits {
 			if !finite32(logit) {
@@ -210,9 +264,14 @@ func TestInklingRealGGUF(t *testing.T) {
 			break
 		}
 		if i+1 < steps {
-			r.forwardTokenInto(cache, buf, next, len(prompt)+i, &buf.Logits)
+			start = time.Now()
+			r.forwardInklingBody(cache, buf, next, len(prompt)+i)
+			decodeTime += time.Since(start)
+			start = time.Now()
+			r.projectInklingLogits(buf, &buf.Logits)
+			outputTime += time.Since(start)
 			evaluated++
 		}
 	}
-	t.Logf("decode %d steps in %s: %q", evaluated, time.Since(start), generated.String())
+	t.Logf("decode %d steps in %s (output projection %s): %q", evaluated, decodeTime+outputTime, outputTime, generated.String())
 }

@@ -61,6 +61,10 @@ type SparseMoEWeights struct {
 	GateBias             ExpertBias
 	UpBias               ExpertBias
 	DownBias             ExpertBias
+	// Fused gate/up and down banks may each carry an external per-expert
+	// scale in addition to the encoded weight-block scales.
+	GateUpScale []float32
+	DownScale   []float32
 
 	// NormalizeTopK changes full-router softmax weights into a softmax over
 	// just the selected experts. This is algebraically equivalent to
@@ -679,33 +683,14 @@ func sparseMoEForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) {
 				gateVals = buf.Gate
 				upVals = buf.Up
 			}
-			w.GateBias.addTo(choice.Index, gateVals)
-			w.UpBias.addTo(choice.Index, upVals)
 			hidden := buf.Hidden
 			if batchedDown {
 				hidden = buf.moeDown.hidden[i*out : (i+1)*out]
 			}
-			if w.SituGateCap > 0 {
-				for j := range out {
-					gate, up := gateVals[j], upVals[j]
-					if w.SituUpCap > 0 {
-						up = w.SituUpCap * float32(math.Tanh(float64(up/w.SituUpCap)))
-					}
-					hidden[j] = w.SituGateCap * float32(math.Tanh(float64(gate/w.SituGateCap))) * nemotronSigmoid(gate) * up
-				}
-			} else if w.OAIActivation {
-				for j := range out {
-					gate := min(gateVals[j], float32(7))
-					up := clamp(upVals[j], -7, 7)
-					hidden[j] = gate * nemotronSigmoid(1.702*gate) * (up + 1)
-				}
-			} else {
-				siluMulF32(gateVals, upVals, hidden)
-			}
+			sparseMoEActivate(w, choice.Index, gateVals, upVals, hidden)
 			if !batchedDown {
 				expertMatvecInto(w.Down, choice.Index, hidden, &buf.MOE, &buf.ExpertRow)
-				w.DownBias.addTo(choice.Index, buf.MOE)
-				AxpyF32(buf.Proj[:w.Down.Output], routing[i]*w.Scale, buf.MOE)
+				sparseMoEAccumulate(w, choice.Index, routing[i], buf.Proj, buf.MOE)
 			}
 		}
 	}
@@ -713,18 +698,51 @@ func sparseMoEForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) {
 		expertDownBatchInto(w.Down, selected, &buf.moeDown)
 		for i, choice := range selected {
 			result := buf.moeDown.down[i*w.Down.Output : (i+1)*w.Down.Output]
-			w.DownBias.addTo(choice.Index, result)
-			AxpyF32(buf.Proj[:w.Down.Output], routing[i]*w.Scale, result)
+			sparseMoEAccumulate(w, choice.Index, routing[i], buf.Proj, result)
 		}
 	}
 	sparseMoESharedForward(w, x, buf)
+}
+
+func sparseMoEActivate(w *SparseMoEWeights, expert int, gate, up, hidden []float32) {
+	if len(w.GateUpScale) != 0 {
+		ScaleF32(gate, w.GateUpScale[expert])
+		ScaleF32(up, w.GateUpScale[expert])
+	}
+	w.GateBias.addTo(expert, gate)
+	w.UpBias.addTo(expert, up)
+	if w.SituGateCap > 0 {
+		for j, g := range gate {
+			u := up[j]
+			if w.SituUpCap > 0 {
+				u = w.SituUpCap * float32(math.Tanh(float64(u/w.SituUpCap)))
+			}
+			hidden[j] = w.SituGateCap * float32(math.Tanh(float64(g/w.SituGateCap))) * nemotronSigmoid(g) * u
+		}
+	} else if w.OAIActivation {
+		for j, g := range gate {
+			g = min(g, float32(7))
+			u := clamp(up[j], -7, 7)
+			hidden[j] = g * nemotronSigmoid(1.702*g) * (u + 1)
+		}
+	} else {
+		siluMulF32(gate, up, hidden)
+	}
+}
+
+func sparseMoEAccumulate(w *SparseMoEWeights, expert int, probability float32, out, result []float32) {
+	if len(w.DownScale) != 0 {
+		ScaleF32(result, w.DownScale[expert])
+	}
+	w.DownBias.addTo(expert, result)
+	AxpyF32(out, probability*w.Scale, result)
 }
 
 // Bias-free expert rows can share one SIMD call. Preserve row boundaries
 // unless every row fills both ARM64's four- and AMD64's eight-lane vectors;
 // otherwise batching would move scalar tails onto a different rounding path.
 func sparseMoEActivateBatch(w *SparseMoEWeights, gate, up, hidden []float32) bool {
-	if w.OAIActivation || w.SituGateCap > 0 || len(w.GateBias.Values) != 0 || len(w.UpBias.Values) != 0 ||
+	if w.OAIActivation || w.SituGateCap > 0 || len(w.GateUpScale) != 0 || len(w.GateBias.Values) != 0 || len(w.UpBias.Values) != 0 ||
 		w.Gate.Output <= 0 || w.Gate.Output%8 != 0 {
 		return false
 	}

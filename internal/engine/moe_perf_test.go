@@ -42,6 +42,12 @@ func quantExpertWeightForTest(typ GGMLType, input, output, experts int, seed int
 			case GGMLTypeIQ4_NL:
 				row[off+1] = 0x20
 				off += iq4NLBlockBytes
+			case GGMLTypeNVFP4:
+				off += nvfp4BlockBytes
+			case GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+				row[off+1] = 0x20
+				blockBytes, _ := typ.DataSize(iqBlockSize)
+				off += blockBytes
 			case GGMLTypeMXFP4:
 				// MXFP4's exponent is the last byte of each 32-value block.
 				// Keep scale at 2^(127-127)=1 so random mantissas stay finite.

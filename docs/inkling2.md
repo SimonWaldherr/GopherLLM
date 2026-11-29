@@ -1,10 +1,10 @@
 # Inkling 2 Mini
 
-GopherLLM runs the fixed-loop Inkling 2 Mini text model with a native Go CPU
-decoder. The published IQ4_NL GGUF is 17.63 GB (16.42 GiB). The decoder reads
-the quantized expert banks directly from mmap. Once the model is cached,
-inference runs offline. Thinking Machines releases the model weights under
-Apache 2.0.
+GopherLLM runs the fixed-loop Inkling 2 Mini text model with a native Go
+decoder. The published IQ4_NL GGUF is 17.63 GB (16.42 GiB). Unsloth's
+UD-Q3_K_XL is 13.63 GB (12.70 GiB). Both keep their quantized expert banks
+in mmap. Once the model is cached, inference runs offline. Thinking
+Machines releases the model weights under Apache 2.0.
 [Model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini) ·
 [GGUF weights](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/blob/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-IQ4_NL.gguf)
 
@@ -23,6 +23,30 @@ already-downloaded GGUF in the local Ollama store. Choose the explicit
 checkpoint exceeds the browser-only loader's addressable memory.
 [Ollama GGUF blob](https://ollama.com/library/inkling-2-mini:26b-a5b-iq4_NL/blobs/cbdf3fa9dc50)
 
+For UD-Q3_K_XL, download the `inkling2_loop` file in Unsloth's
+`Mainline_Support` directory and rename `.gguf_file` to `.gguf`.
+Its expert banks mix NVFP4, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q3_K and IQ4_NL.
+The GGUF supplies per-expert multipliers for gate/up and down banks. They
+are applied to the corresponding projection before SiTU and the routing
+reduction, respectively.
+[Unsloth format notes](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Mainline_Support/README.md) ·
+[UD-Q3_K_XL GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/07fb508609f0652b3f3b2dca32129fa2b8083260/Mainline_Support/Inkling-2-Mini-UD-Q3_K_XL.gguf_file)
+
+On Apple Silicon, build with `make build-metal` and pass `--metal` to
+the Metal binary. The hybrid path runs grouped attention projections, the
+vocabulary projection, and batches of routed prompt experts on Metal. The
+CPU handles recurrent state and single-token expert matvecs. To measure
+single-token Metal experts separately, set
+`GOPHERLLM_INKLING_METAL_DECODE_EXPERTS=1`. `--out-of-core` selects the
+CPU path.
+
+```sh
+make build-metal
+bin/gopherllm-metal --metal --prefault core /path/to/Inkling-2-Mini-UD-Q3_K_XL.gguf \
+  --threads 8 --prompt 'What is the capital of France? Answer in one word.' \
+  --max-tokens 128
+```
+
 ## Decoder
 
 The GGUF declares `inkling2_loop`. The model stores 24 physical layers and
@@ -40,10 +64,19 @@ streaming, and Ollama streaming separate the model's thinking from its
 visible answer. The Go generation result exposes both separately.
 [Released chat template](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja)
 
-The first backend is CPU text inference for fixed-pass GGUFs, including
-IQ4_NL and Q8_0 weight layouts. Metal, the vision projector, NVFP4/MLX,
-variable loops, and DSpark decoding are unsupported. Prompt prefill is
-sequential and prefix reuse is disabled for this model.
+Prefill visits each layer for a chunk of prompt tokens in order, keeping
+independent attention and convolution histories for each loop pass. Each
+chunk has at most 32 tokens. The expert stage can group routed tokens by
+expert and apply the FFN convolution in position order. The vision
+projector, MLX layout, variable loops, and DSpark decoding remain unsupported.
+`GOPHERLLM_NO_BATCH_PREFILL=1` switches to token-by-token prefill. Prefix
+reuse is disabled for this model.
+
+On ARM64 with dot-product instructions, IQ4_NL projections can use int8
+activations with one FP32 scale per 32 values. Q8_0 projections
+also use that path when their width is a multiple of 32 outside the existing
+256-element activation layout. Set
+`GOPHERLLM_Q8_ACTIVATIONS=0` to use float activations.
 
 ## Local validation
 
@@ -77,3 +110,61 @@ A separate CLI run with the default system prompt returned `Paris` on
 stdout and reported the reasoning on stderr. It processed 36 prompt tokens
 in 28.05 s and generated 53 tokens, including reasoning and control tokens,
 in 68.91 s (0.77 tokens/s).
+
+Repeating that CLI prompt on the same M2 Max with eight threads produced
+53 tokens in both builds. The visible answer and reasoning text matched.
+
+| CPU build | 36-token prefill | Decode time | Decode tokens/s | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Before IQ4_NL activation quantization and attention fusion | 27.13 s | 51.13 s | 1.04 | 78.27 s |
+| With both optimizations | 15.46 s | 22.00 s | 2.41 | 37.46 s |
+
+Each row is one CLI run. The optimized build also matched all 12 greedy
+token IDs in the separate llama.cpp comparison.
+
+### CPU and Metal comparison
+
+The short-prompt comparison uses an Apple M2 Max with eight CPU threads,
+27 identical TML prompt token IDs and 11 decode steps. Rates exclude model
+setup, tokenization, and reference checking. Each backend replays the
+prompt three times on its loaded model with the inference state reset.
+The reported rate is the median. GopherLLM uses core-only mmap prefaulting
+and FP32 KV. llama.cpp build `171527522` uses CPU weight repacking and
+FP32 KV in the CPU test, and all supported layers on Metal with FP16 KV
+and Flash Attention in the Metal test.
+
+| Checkpoint | Backend | Prefill tokens/s | Decode tokens/s |
+| --- | --- | ---: | ---: |
+| IQ4_NL | GopherLLM CPU mmap | 8.46 | 6.17 |
+| IQ4_NL | GopherLLM Metal hybrid | 3.11 | 3.56 |
+| IQ4_NL | llama.cpp CPU with repacking | 13.26 | 4.92 |
+| IQ4_NL | llama.cpp Metal | 76.90 | 28.70 |
+| UD-Q3_K_XL | GopherLLM CPU mmap | 5.71 | 4.22 |
+| UD-Q3_K_XL | GopherLLM Metal hybrid | 3.19 | 2.35 |
+| UD-Q3_K_XL | llama.cpp CPU with repacking | 17.97 | 5.79 |
+| UD-Q3_K_XL | llama.cpp Metal | 65.24 | 24.84 |
+
+Both GopherLLM backends matched all 12 greedy token IDs from llama.cpp
+for each checkpoint. The CPU path was faster than the Metal hybrid on
+these two short workloads.
+
+The UD-Q3_K_XL CLI run on CPU also returned `Paris` with the default
+system prompt and greedy sampling. It processed 36 prompt tokens in 8.38 s
+and generated 79 tokens in 17.21 s (4.59 tokens/s), including thinking
+and control tokens.
+
+In a separate single-thread microbenchmark, decoding signs as eight bytes
+at once cut the median time for a synthetic 1152 × 2304 expert matvec by
+20–26% across IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. The decoded values match
+the GGML codebook fixtures bit for bit.
+
+```sh
+GOMAXPROCS=8 GOPHERLLM_INKLING_TEST_MODEL=/path/to/model.gguf \
+  GOPHERLLM_INKLING_TEST_REPEAT=3 \
+  go test ./internal/engine -run '^TestInklingRealGGUF$' -count=1 -v
+
+GOMAXPROCS=8 GOPHERLLM_INKLING_TEST_MODEL=/path/to/model.gguf \
+  GOPHERLLM_INKLING_TEST_REPEAT=3 GOPHERLLM_INKLING_TEST_METAL=1 \
+  GOPHERLLM_NO_METAL_WARMUP=1 \
+  go test -tags metal ./internal/engine -run '^TestInklingRealGGUF$' -count=1 -v
+```

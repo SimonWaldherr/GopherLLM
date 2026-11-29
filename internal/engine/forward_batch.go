@@ -462,6 +462,16 @@ func dequantRowInto(w Weight, cols int) func(row []byte, cols int, out []float32
 		if cols%iq4NLBlockSize == 0 {
 			return dequantRowIQ4NLInto
 		}
+	case GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+		if cols%iqBlockSize == 0 {
+			return func(row []byte, cols int, out []float32) {
+				dequantIQRow(w.Type, row, cols, out)
+			}
+		}
+	case GGMLTypeNVFP4:
+		if cols%nvfp4BlockSize == 0 {
+			return dequantRowNVFP4Into
+		}
 	case GGMLTypeQ5_0:
 		if cols%32 == 0 {
 			return DequantRowQ5_0Into

@@ -120,6 +120,7 @@ func TestGGMLTypeDataSize(t *testing.T) {
 		{GGMLTypeTQ1_0, 256, 54},
 		{GGMLTypeTQ2_0, 256, 66},
 		{GGMLTypeMXFP4, 32, 17},
+		{GGMLTypeNVFP4, 64, 36},
 		{GGMLTypeQ1_0, 128, 18},
 		{GGMLTypeQ2_0, 64, 18},
 	}
@@ -131,6 +132,9 @@ func TestGGMLTypeDataSize(t *testing.T) {
 	}
 	if _, ok := GGMLTypeUnknown.DataSize(10); ok {
 		t.Fatal("unknown type DataSize should not be ok")
+	}
+	if _, ok := GGMLTypeNVFP4.DataSize(63); ok {
+		t.Fatal("partial NVFP4 block should not have a byte size")
 	}
 }
 
@@ -199,6 +203,7 @@ func TestGGMLTypeFromUint32RecognizesIQS(t *testing.T) {
 	for raw, want := range map[uint32]GGMLType{
 		21: GGMLTypeIQ3_S,
 		22: GGMLTypeIQ2_S,
+		40: GGMLTypeNVFP4,
 	} {
 		if got := ggmlTypeFromUint32(raw); got != want {
 			t.Fatalf("ggmlTypeFromUint32(%d) = %s, want %s", raw, got, want)

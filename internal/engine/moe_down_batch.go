@@ -38,11 +38,12 @@ func expertDownBatchReady(w ExpertWeight, selected []ExpertScore) bool {
 	}
 	if w.Weight.F32 == nil {
 		switch w.Weight.Type {
-		case GGMLTypeIQ4_NL:
-			if w.Input%iq4NLBlockSize != 0 {
+		case GGMLTypeQ8_0, GGMLTypeIQ4_NL, GGMLTypeNVFP4:
+			if w.Input%w.Weight.Type.BlockSize() != 0 {
 				return false
 			}
-		case GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeQ8_0, GGMLTypeMXFP4:
+		case GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeMXFP4,
+			GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
 			if w.Input%256 != 0 {
 				return false
 			}
@@ -63,15 +64,16 @@ func expertDownBatchReady(w ExpertWeight, selected []ExpertScore) bool {
 }
 
 type expertDownTask struct {
-	w        ExpertWeight
-	selected []ExpertScore
-	x, out   []float32
-	sums     []float32
-	rowBytes int
-	sumWidth int
-	useQ8    bool
-	q8       []int8
-	scales   []float32
+	w           ExpertWeight
+	selected    []ExpertScore
+	x, out      []float32
+	sums        []float32
+	rowBytes    int
+	sumWidth    int
+	useQ8       bool
+	q8BlockSize int
+	q8          []int8
+	scales      []float32
 }
 
 func (t *expertDownTask) runRows(start, end int) {
@@ -90,7 +92,8 @@ func (t *expertDownTask) runRows(start, end int) {
 		plane, _ := expertPlaneWeight(t.w, t.selected[j].Index)
 		sums := t.sums[j*t.sumWidth : (j+1)*t.sumWidth]
 		if t.useQ8 {
-			q8, scales := t.q8[j*cols:(j+1)*cols], t.scales[j*(cols/256):(j+1)*(cols/256)]
+			blocks := cols / t.q8BlockSize
+			q8, scales := t.q8[j*cols:(j+1)*cols], t.scales[j*blocks:(j+1)*blocks]
 			switch t.w.Weight.Type {
 			case GGMLTypeQ4_K:
 				dotQ4KRowsQ8(plane.Raw, q8, scales, sums, cols, t.rowBytes, lo, hi, out)
@@ -99,7 +102,13 @@ func (t *expertDownTask) runRows(start, end int) {
 			case GGMLTypeQ6_K:
 				dotQ6KRowsQ8(plane.Raw, q8, scales, sums, cols, t.rowBytes, lo, hi, out)
 			case GGMLTypeQ8_0:
-				dotQ8_0RowsQ8(plane.Raw, q8, scales, cols, t.rowBytes, lo, hi, out)
+				if t.q8BlockSize == 256 {
+					dotQ8_0RowsQ8(plane.Raw, q8, scales, cols, t.rowBytes, lo, hi, out)
+				} else {
+					dotQ8_0RowsQ8Block32(plane.Raw, q8, scales, t.rowBytes, lo, hi, out)
+				}
+			case GGMLTypeIQ4_NL:
+				dotIQ4NLRowsQ8(plane.Raw, q8, scales, t.rowBytes, lo, hi, out)
 			case GGMLTypeMXFP4:
 				dotMXFP4RowsQ8(plane.Raw, q8, scales, cols, t.rowBytes, lo, hi, out)
 			}
@@ -110,6 +119,8 @@ func (t *expertDownTask) runRows(start, end int) {
 			dotQ4KRowsWithXSums(plane.Raw, x, sums, cols, t.rowBytes, lo, hi, out)
 		case GGMLTypeQ6_K:
 			dotQ6KRowsWithXSums(plane.Raw, x, sums, cols, t.rowBytes, lo, hi, out)
+		case GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+			dotIQRows(plane, x, lo, hi, out)
 		default:
 			for row := lo; row < hi; row++ {
 				raw := plane.Raw[row*t.rowBytes : (row+1)*t.rowBytes]
@@ -122,6 +133,8 @@ func (t *expertDownTask) runRows(start, end int) {
 					out[row] = DotMXFP4F32(raw, x, cols)
 				case GGMLTypeIQ4_NL:
 					out[row] = dotIQ4NLRow(raw, x, cols)
+				case GGMLTypeNVFP4:
+					out[row] = dotNVFP4Row(raw, x, cols)
 				}
 			}
 		}
@@ -141,9 +154,23 @@ func expertDownBatchInto(w ExpertWeight, selected []ExpertScore, scratch *moeDow
 	task.x, task.out = scratch.hidden[:n*cols], scratch.down
 	var lease q8ScratchLease
 	if w.Weight.F32 == nil {
-		task.rowBytes, _ = w.Weight.Type.DataSize(cols)
-		task.useQ8 = w.Weight.Type != GGMLTypeIQ4_NL && useQ8Activations.Load()
-		lease = task.prepareInputs(&scratch.sums)
+		dtype := w.Weight.Type
+		task.rowBytes, _ = dtype.DataSize(cols)
+		switch {
+		case dtype == GGMLTypeNVFP4 || iqBlockDecoderFor(dtype) != nil:
+			// These formats use the same float-activation kernel as the single expert.
+		case dtype == GGMLTypeIQ4_NL || dtype == GGMLTypeQ8_0 && cols%256 != 0:
+			task.useQ8 = dtype == GGMLTypeIQ4_NL && useIQ4NLQ8(cols) ||
+				dtype == GGMLTypeQ8_0 && useQ8_0Block32(cols)
+			if task.useQ8 {
+				task.q8BlockSize = q8Block32Size
+				task.q8, task.scales, lease = acquireQ8Block32(task.x)
+			}
+		default:
+			task.useQ8 = useQ8Activations.Load()
+			task.q8BlockSize = 256
+			lease = task.prepareInputs(&scratch.sums)
+		}
 	}
 	parallelRowsTask(n*w.Output, task)
 	if task.useQ8 {

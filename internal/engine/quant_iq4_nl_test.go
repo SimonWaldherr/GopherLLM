@@ -87,6 +87,36 @@ func TestIQ4NLExpertRow(t *testing.T) {
 	}
 }
 
+func TestIQ4NLExpertQ8Row(t *testing.T) {
+	const cols, rows = 1152, 8
+	withQ8Activations(true, func() {
+		if !useIQ4NLQ8(cols) {
+			t.Skip("ARM64 dot product unavailable")
+		}
+		data, x := iq4NLTestMatrix(rows, cols)
+		clear(x[32:64])
+		q8, scales, lease := acquireQ8Block32(x)
+		defer releaseQ8(q8, scales, lease)
+		if scales[1] != 0 {
+			t.Fatal("zero activation block has a nonzero scale")
+		}
+		for i, v := range x {
+			scale := scales[i/iq4NLBlockSize]
+			if err := math.Abs(float64(v - float32(q8[i])*scale)); err > 0.501*float64(scale) {
+				t.Fatalf("activation %d exceeds half a quantization step: %g", i, err)
+			}
+		}
+		rowBytes := len(data) / rows
+		for row := range rows {
+			raw := data[row*rowBytes : (row+1)*rowBytes]
+			got, want := dotIQ4NLQ8Row(raw, q8, scales), dotIQ4NLQ8Scalar(raw, q8, scales)
+			if !finite32(got) || math.Abs(float64(got-want)) > 1e-5*max(1, math.Abs(float64(want))) {
+				t.Fatalf("IQ4_NL × Q8 row %d = %g, want %g", row, got, want)
+			}
+		}
+	})
+}
+
 func iq4NLTestMatrix(rows, cols int) ([]byte, []float32) {
 	rng := rand.New(rand.NewSource(37))
 	packed := make([]byte, rows*cols/iq4NLBlockSize*iq4NLBlockBytes)
@@ -116,6 +146,7 @@ func BenchmarkIQ4NLExpertMatvec(b *testing.B) {
 		matvec func([]byte, []float32, int, int, *[]float32)
 	}{
 		{"Reference", matvecScalarRows(rowBytes, dotIQ4NLScalar)},
+		{"NEONFloat", matvecScalarRows(rowBytes, dotIQ4NLRow)},
 		{"Native", matvecIQ4NLInto},
 	} {
 		b.Run(test.name, func(b *testing.B) {

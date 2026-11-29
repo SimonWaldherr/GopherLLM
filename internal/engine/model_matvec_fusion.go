@@ -14,7 +14,7 @@ func tryMatvec3Into(wq, wk, wv Weight, x []float32, q4kXSums *[]float32, q, k, v
 	}
 	switch wq.Type {
 	case GGMLTypeQ8_0:
-		if useQ8Activations.Load() && wq.Cols > 0 && wq.Cols%256 == 0 {
+		if useQ8Activations.Load() && wq.Cols > 0 && (wq.Cols%256 == 0 || useQ8_0Block32(wq.Cols)) {
 			return matvecQ8_0GroupInto([]Weight{wq, wk, wv}, x, []*[]float32{q, k, v})
 		}
 		return matvecSameType3Into(wq, wk, wv, x, q, k, v)
@@ -109,7 +109,7 @@ func tryMatvec2Into(a, b Weight, x []float32, q4kXSums *[]float32, aOut, bOut *[
 	}
 	switch a.Type {
 	case GGMLTypeQ8_0:
-		if useQ8Activations.Load() && a.Cols > 0 && a.Cols%256 == 0 {
+		if useQ8Activations.Load() && a.Cols > 0 && (a.Cols%256 == 0 || useQ8_0Block32(a.Cols)) {
 			return matvecQ8_0GroupInto([]Weight{a, b}, x, []*[]float32{aOut, bOut})
 		}
 		return matvecSameType2Into(a, b, x, aOut, bOut)

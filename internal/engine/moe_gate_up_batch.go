@@ -48,10 +48,31 @@ func (t *expertGateUpTask) runRows(start, end int) {
 			} else {
 				dotQ6KRowsWithXSums(plane.Raw, t.x, t.sums, cols, t.rowBytes, lo, hi, dst)
 			}
-		case GGMLTypeIQ4_NL:
-			for row := lo; row < hi; row++ {
-				dst[row] = dotIQ4NLRow(plane.Raw[row*t.rowBytes:(row+1)*t.rowBytes], t.x, cols)
+		case GGMLTypeQ8_0:
+			switch {
+			case !t.useQ8:
+				for row := lo; row < hi; row++ {
+					dst[row] = DotQ8_0F32(plane.Raw[row*t.rowBytes:(row+1)*t.rowBytes], t.x, cols)
+				}
+			case cols%256 == 0:
+				dotQ8_0RowsQ8(plane.Raw, t.q8, t.scales, cols, t.rowBytes, lo, hi, dst)
+			default:
+				dotQ8_0RowsQ8Block32(plane.Raw, t.q8, t.scales, t.rowBytes, lo, hi, dst)
 			}
+		case GGMLTypeIQ4_NL:
+			if t.useQ8 {
+				dotIQ4NLRowsQ8(plane.Raw, t.q8, t.scales, t.rowBytes, lo, hi, dst)
+			} else {
+				for row := lo; row < hi; row++ {
+					dst[row] = dotIQ4NLRow(plane.Raw[row*t.rowBytes:(row+1)*t.rowBytes], t.x, cols)
+				}
+			}
+		case GGMLTypeNVFP4:
+			for row := lo; row < hi; row++ {
+				dst[row] = dotNVFP4Row(plane.Raw[row*t.rowBytes:(row+1)*t.rowBytes], t.x, cols)
+			}
+		case GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+			dotIQRows(plane, t.x, lo, hi, dst)
 		}
 	}
 }
@@ -70,9 +91,11 @@ func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, 
 	f32 := gate.Weight.F32 != nil && up.Weight.F32 != nil
 	dtype := gate.Weight.Type
 	kQuant := dtype == GGMLTypeQ4_K || dtype == GGMLTypeQ6_K
-	iq4NL := dtype == GGMLTypeIQ4_NL
+	q8Weight := dtype == GGMLTypeQ8_0
+	supported := kQuant && cols%256 == 0 ||
+		(q8Weight || dtype == GGMLTypeIQ4_NL || dtype == GGMLTypeNVFP4 || iqBlockDecoderFor(dtype) != nil) && cols%dtype.BlockSize() == 0
 	if !f32 && (gate.Weight.F32 != nil || up.Weight.F32 != nil || gate.Weight.Type != up.Weight.Type ||
-		!(kQuant && cols%256 == 0 || iq4NL && cols%iq4NLBlockSize == 0)) {
+		!supported) {
 		return false
 	}
 	for _, w := range []ExpertWeight{gate, up} {
@@ -108,10 +131,13 @@ func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, 
 				ScaleF32(task.sums, 32)
 			}
 		}
-		task.useQ8 = useQ8Activations.Load()
-		if task.useQ8 {
-			task.q8, task.scales, lease = acquireQ8(x, cols)
-		}
+	}
+	if !f32 && (kQuant || q8Weight && cols%256 == 0) && useQ8Activations.Load() {
+		task.useQ8 = true
+		task.q8, task.scales, lease = acquireQ8(x, cols)
+	} else if !f32 && (q8Weight && useQ8_0Block32(cols) || dtype == GGMLTypeIQ4_NL && useIQ4NLQ8(cols)) {
+		task.useQ8 = true
+		task.q8, task.scales, lease = acquireQ8Block32(x)
 	}
 	parallelRowsTask(n*2*rows, task)
 	if task.useQ8 {

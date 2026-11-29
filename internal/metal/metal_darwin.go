@@ -1501,7 +1501,9 @@ static void gllm_metal_release_weight(void* handle) {
 	}
 }
 #include "q8_0.h"
+#include "inkling_experts.h"
 #include "bf16_head.h"
+#include "inkling_attention.h"
 #include "decode.h"
 #include "geglu.h"
 
@@ -1749,9 +1751,11 @@ import "C"
 
 import (
 	"context"
+	_ "embed"
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"unsafe"
 )
@@ -1760,6 +1764,162 @@ type Weight struct {
 	ptr  unsafe.Pointer
 	rows int
 	cols int
+}
+
+//go:embed inkling_experts.metal
+var inklingExpertsSource string
+
+var inklingExpertsInit = sync.OnceValue(func() bool {
+	source := C.CString(inklingExpertsSource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_metal_init_inkling(source))
+})
+
+type InklingExperts struct {
+	ptr                  unsafe.Pointer
+	dim, hidden, experts int
+}
+
+type InklingExpertChoice struct {
+	Expert                         int
+	Weight, GateUpScale, DownScale float32
+}
+
+type InklingExpertBanks struct {
+	GateUp, Down           []byte
+	GateUpTable, DownTable []byte
+	GateUpType, DownType   uint32
+	Dim, Hidden, Experts   int
+	GateCap, UpCap         float32
+}
+
+func inklingQuantLayout(typ uint32) (block, bytes int) {
+	switch typ {
+	case 8: // Q8_0
+		return 32, 34
+	case 10: // Q2_K
+		return 256, 84
+	case 11: // Q3_K
+		return 256, 110
+	case 12: // Q4_K
+		return 256, 144
+	case 13: // Q5_K
+		return 256, 176
+	case 14: // Q6_K
+		return 256, 210
+	case 17: // IQ2_XS
+		return 256, 74
+	case 18: // IQ3_XXS
+		return 256, 98
+	case 20: // IQ4_NL
+		return 32, 18
+	case 21: // IQ3_S
+		return 256, 110
+	case 22: // IQ2_S
+		return 256, 82
+	case 40: // NVFP4
+		return 64, 36
+	}
+	return 0, 0
+}
+
+func inklingTableBytes(typ uint32) int {
+	switch typ {
+	case 17:
+		return 512 * 8
+	case 18:
+		return 256 * 4
+	case 21:
+		return 512 * 4
+	case 22:
+		return 1024 * 8
+	}
+	return 0
+}
+
+// PrepareInklingExperts binds a paired gate/up bank and a down bank. With
+// noCopy, both slices must refer to OS mappings held until release.
+func PrepareInklingExperts(banks InklingExpertBanks, noCopy bool) *InklingExperts {
+	if banks.Dim <= 0 || banks.Dim > 16384 || banks.Hidden <= 0 || banks.Hidden > 32768 ||
+		banks.Experts <= 0 || banks.Experts > 4096 || !(banks.GateCap > 0 && banks.UpCap > 0) ||
+		math.IsInf(float64(banks.GateCap), 0) || math.IsInf(float64(banks.UpCap), 0) ||
+		len(banks.GateUpTable) != inklingTableBytes(banks.GateUpType) || len(banks.DownTable) != inklingTableBytes(banks.DownType) {
+		return nil
+	}
+	gateBlock, gateBytes := inklingQuantLayout(banks.GateUpType)
+	downBlock, downBytes := inklingQuantLayout(banks.DownType)
+	if gateBlock == 0 || downBlock == 0 {
+		return nil
+	}
+	gateUp := quantizedWeightData(banks.GateUp, 2*banks.Hidden*banks.Experts, banks.Dim, gateBlock, gateBytes)
+	down := quantizedWeightData(banks.Down, banks.Dim*banks.Experts, banks.Hidden, downBlock, downBytes)
+	if len(gateUp) == 0 || len(down) == 0 || !inklingExpertsInit() {
+		return nil
+	}
+	p := C.GLLMInklingParams{
+		dim: C.uint32_t(banks.Dim), hidden: C.uint32_t(banks.Hidden),
+		gate_up_row_bytes: C.uint32_t(banks.Dim / gateBlock * gateBytes), down_row_bytes: C.uint32_t(banks.Hidden / downBlock * downBytes),
+		gate_up_type: C.uint32_t(banks.GateUpType), down_type: C.uint32_t(banks.DownType),
+		gate_cap: C.float(banks.GateCap), up_cap: C.float(banks.UpCap),
+	}
+	ptr := C.gllm_metal_new_inkling(unsafe.Pointer(&gateUp[0]), C.long(len(gateUp)), unsafe.Pointer(&down[0]), C.long(len(down)),
+		unsafe.Pointer(unsafe.SliceData(banks.GateUpTable)), C.long(len(banks.GateUpTable)),
+		unsafe.Pointer(unsafe.SliceData(banks.DownTable)), C.long(len(banks.DownTable)),
+		C.uint32_t(banks.Experts), &p, C.bool(noCopy))
+	if ptr == nil {
+		return nil
+	}
+	w := &InklingExperts{ptr: ptr, dim: banks.Dim, hidden: banks.Hidden, experts: banks.Experts}
+	runtime.SetFinalizer(w, ReleaseInklingExperts)
+	return w
+}
+
+func ReleaseInklingExperts(w *InklingExperts) {
+	if w == nil || w.ptr == nil {
+		return
+	}
+	C.gllm_metal_release_inkling(w.ptr)
+	w.ptr = nil
+	runtime.SetFinalizer(w, nil)
+}
+
+func (w *InklingExperts) CanBatch(batch, expertsUsed int) bool {
+	if w == nil || w.ptr == nil || batch < 1 || batch > C.GLLM_INKLING_BATCH || expertsUsed < 1 || expertsUsed > C.GLLM_INKLING_MAX_EXPERTS {
+		return false
+	}
+	pairs := batch * expertsUsed
+	return 8*batch*w.dim+pairs*(4*(w.dim+w.hidden)+C.sizeof_GLLMInklingChoice) <= C.GLLM_INKLING_SCRATCH
+}
+
+var inklingRoutePool = sync.Pool{New: func() any {
+	return new([C.GLLM_INKLING_MAX_EXPERTS * C.GLLM_INKLING_BATCH]C.GLLMInklingChoice)
+}}
+
+// MatvecInklingExperts batches routed expert work while keeping each token's
+// reduction in its original expert rank order.
+func MatvecInklingExperts(w *InklingExperts, x []float32, batch, expertsUsed int, choices []InklingExpertChoice, out []float32) bool {
+	if !w.CanBatch(batch, expertsUsed) || len(x) != batch*w.dim || len(out) < batch*w.dim || len(choices) != batch*expertsUsed {
+		return false
+	}
+	storage := inklingRoutePool.Get().(*[C.GLLM_INKLING_MAX_EXPERTS * C.GLLM_INKLING_BATCH]C.GLLMInklingChoice)
+	defer inklingRoutePool.Put(storage)
+	route := storage[:len(choices)]
+	for i, c := range choices {
+		if c.Expert < 0 || c.Expert >= w.experts {
+			return false
+		}
+		route[i] = C.GLLMInklingChoice{expert: C.uint32_t(c.Expert), slot: C.uint32_t(i), weight: C.float(c.Weight),
+			gate_up_scale: C.float(c.GateUpScale), down_scale: C.float(c.DownScale)}
+	}
+	if batch > 1 {
+		// Consecutive dispatch rows for the same expert can reuse packed
+		// planes from cache. Slot preserves the original reduction order.
+		slices.SortFunc(route, func(a, b C.GLLMInklingChoice) int { return int(a.expert) - int(b.expert) })
+	}
+	ok := C.gllm_metal_inkling_experts(w.ptr, (*C.float)(unsafe.Pointer(&x[0])), &route[0], C.uint32_t(expertsUsed), C.uint32_t(batch),
+		(*C.float)(unsafe.Pointer(&out[0])))
+	runtime.KeepAlive(w)
+	return bool(ok)
 }
 
 type LittleBitScaleKind uint32
@@ -2369,6 +2529,36 @@ func MatvecQ8_0(w *Weight, x, out []float32) bool {
 	ok := C.gllm_metal_q8_0_matvec(w.ptr, (*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&out[0])))
 	runtime.KeepAlive(w)
 	return ok != 0
+}
+
+// MatvecInklingAttention submits Q, K, V, relative, sink and gate together.
+// Empty key and value inputs reuse the query activation buffer.
+func MatvecInklingAttention(weights [6]*Weight, types [6]uint32, query, key, value []float32, outputs [6][]float32) bool {
+	var handles [6]unsafe.Pointer
+	var quant [6]C.uint32_t
+	for i, w := range weights {
+		if w == nil || w.ptr == nil || w.cols <= 0 || len(query) != w.cols || w.rows <= 0 || len(outputs[i]) < w.rows {
+			return false
+		}
+		handles[i], quant[i] = w.ptr, C.uint32_t(types[i])
+	}
+	if len(key) != 0 && len(key) != len(query) || len(value) != 0 && len(value) != len(query) {
+		return false
+	}
+	ptr := func(x []float32) *C.float {
+		return (*C.float)(unsafe.Pointer(unsafe.SliceData(x)))
+	}
+	var keyPtr, valuePtr *C.float
+	if len(key) > 0 {
+		keyPtr = ptr(key)
+	}
+	if len(value) > 0 {
+		valuePtr = ptr(value)
+	}
+	ok := C.gllm_metal_inkling_attention(&handles[0], &quant[0], ptr(query), keyPtr, valuePtr,
+		ptr(outputs[0]), ptr(outputs[1]), ptr(outputs[2]), ptr(outputs[3]), ptr(outputs[4]), ptr(outputs[5]))
+	runtime.KeepAlive(weights)
+	return bool(ok)
 }
 
 func ArgmaxQ8_0Penalized(w *Weight, x []float32, recent []uint32, repeatPenalty float32) (uint32, bool) {

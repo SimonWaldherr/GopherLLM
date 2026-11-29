@@ -22,7 +22,11 @@ func (t *q8_0RowsTask) runRows(start, end int) {
 	base := 0
 	for _, projection := range t.projections {
 		if s, e := clippedRange(start, end, base, base+projection.rows); s < e {
-			dotQ8_0RowsQ8(projection.data, t.q8, t.scales, t.cols, t.rowBytes, s-base, e-base, projection.out)
+			if t.cols%256 == 0 {
+				dotQ8_0RowsQ8(projection.data, t.q8, t.scales, t.cols, t.rowBytes, s-base, e-base, projection.out)
+			} else {
+				dotQ8_0RowsQ8Block32(projection.data, t.q8, t.scales, t.rowBytes, s-base, e-base, projection.out)
+			}
 		}
 		base += projection.rows
 	}
@@ -30,15 +34,21 @@ func (t *q8_0RowsTask) runRows(start, end int) {
 
 var q8_0RowsTaskPool = sync.Pool{New: func() any { return new(q8_0RowsTask) }}
 
-func acquireQ8_0RowsTask(projections, cols int, q8 []int8, scales []float32) *q8_0RowsTask {
+func acquireQ8_0ProjectionTask(projections int, x []float32, cols int) (*q8_0RowsTask, q8ScratchLease) {
 	task := q8_0RowsTaskPool.Get().(*q8_0RowsTask)
 	ensureLenNoClear(&task.projections, projections)
-	task.q8, task.scales = q8, scales
+	var lease q8ScratchLease
+	if cols%256 == 0 {
+		task.q8, task.scales, lease = acquireQ8(x, cols)
+	} else {
+		task.q8, task.scales, lease = acquireQ8Block32(x[:cols])
+	}
 	task.cols, task.rowBytes = cols, cols/32*34
-	return task
+	return task, lease
 }
 
-func releaseQ8_0RowsTask(task *q8_0RowsTask) {
+func releaseQ8_0ProjectionTask(task *q8_0RowsTask, lease q8ScratchLease) {
+	releaseQ8(task.q8, task.scales, lease)
 	clear(task.projections)
 	task.projections = task.projections[:0]
 	task.q8, task.scales = nil, nil

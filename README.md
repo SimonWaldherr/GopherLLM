@@ -1489,9 +1489,10 @@ inkling2_loop,
 gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, command-r, minicpm
 ```
 
-**Inkling 2 Mini** runs locally with the native Go CPU text decoder. Use the
-published IQ4_NL GGUF for a compact download. See the [Inkling 2 Mini guide](docs/inkling2.md)
-for launch commands and supported features.
+**Inkling 2 Mini** runs locally in the native Go text decoder, with optional
+Metal offload on Apple Silicon. The published IQ4_NL and Unsloth
+UD-Q3_K_XL GGUFs use the fixed-loop layout. See the
+[Inkling 2 Mini guide](docs/inkling2.md) for checkpoints and launch commands.
 
 The architecture value is only accepted when its execution graph and expected
 tensor layout are implemented; an unknown GGUF is not treated as Llama merely

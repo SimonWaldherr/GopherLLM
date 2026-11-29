@@ -331,7 +331,11 @@ func RunnerFromGGUFBytesWithOptions(data []byte, options LoadOptions) (*Runner, 
 	if options.UseMetal {
 		options.BorrowQuantized = false
 	}
-	return runnerFromGGUFBytes(data, options.BorrowQuantized, options)
+	r, err := runnerFromGGUFBytes(data, options.BorrowQuantized, options)
+	if err == nil {
+		r.prepareInklingMetal(options)
+	}
+	return r, err
 }
 
 // RunnerFromGGUFBytesWithVision loads a text-decoder GGUF plus a paired
@@ -424,9 +428,6 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 			return nil, err
 		}
 		r.config, r.inkling, r.kind = config, weights, loadedInkling
-		if options.UseMetal {
-			fmt.Fprintln(logw, "Inkling 2: using the native CPU text decoder (Metal is unavailable for this architecture)")
-		}
 	case "bert", "nomic-bert":
 		config, weights, err := LoadBERTModel(data, gguf, borrowQuantized, options.PrepareQuantized, options.UseMetal, logw, options.OutOfCore)
 		if err != nil {
@@ -588,6 +589,7 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 		return nil, LoadInfo{}, err
 	}
 	r.mappedFile = mmap
+	r.prepareInklingMetal(options)
 	return r, LoadInfo{FileSizeBytes: mmap.Len(), LoadTime: time.Since(t0), OutOfCore: options.OutOfCore}, nil
 }
 
@@ -701,6 +703,8 @@ func (r *Runner) releaseMetalWeights() {
 		return
 	}
 	switch r.kind {
+	case loadedInkling:
+		releaseInklingMetalWeights(&r.inkling)
 	case loadedBERT:
 		releaseBERTMetalWeights(&r.bert)
 	case loadedGptOss:

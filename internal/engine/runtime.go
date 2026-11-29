@@ -363,7 +363,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		if mtpDraftTokens > 0 && r.config.Arch == "qwen35moe" {
 			qwenBatch = false
 		}
-		if qwenBatch || r.canBatchPrefill() || r.canBatchNativeGemma4() {
+		if qwenBatch || r.canBatchPrefill() || r.canBatchNativeGemma4() || r.kind == loadedInkling {
 			// Greedy output needs only the final normalized hidden state. Asking
 			// the batch graph to omit its vocabulary projection lets
 			// greedyOutputToken retain a direct Metal Q6_K reduction on-device;
@@ -382,6 +382,8 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 				} else {
 					prefillErr = r.prefillQwen35At(ctx, cache, buf, tokens[prefillOffset:], prefillOffset, batchLogits)
 				}
+			} else if r.kind == loadedInkling {
+				prefillErr = r.prefillInklingAt(ctx, cache, buf, tokens[prefillOffset:], prefillOffset, batchLogits)
 			} else {
 				prefillErr = r.prefillBatchedAt(ctx, cache, buf, tokens[prefillOffset:], prefillOffset, batchLogits)
 			}

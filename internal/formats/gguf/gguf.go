@@ -56,6 +56,7 @@ const (
 	GGMLTypeTQ1_0   GGMLType = 34
 	GGMLTypeTQ2_0   GGMLType = 35
 	GGMLTypeMXFP4   GGMLType = 39
+	GGMLTypeNVFP4   GGMLType = 40
 	GGMLTypeQ1_0    GGMLType = 41
 	GGMLTypeQ2_0    GGMLType = 42
 	GGMLTypeUnknown GGMLType = 255
@@ -72,7 +73,7 @@ func TypeFromID(v uint32) GGMLType {
 		GGMLTypeQ8_0, GGMLTypeQ8_1, GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K,
 		GGMLTypeQ6_K, GGMLTypeQ8_K, GGMLTypeIQ4_NL, GGMLTypeIQ3_S, GGMLTypeIQ2_S, GGMLTypeIQ4_XS,
 		GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ3_XXS, GGMLTypeIQ1_S, GGMLTypeIQ1_M,
-		GGMLTypeI32, GGMLTypeF64, GGMLTypeBF16, GGMLTypeTQ1_0, GGMLTypeTQ2_0, GGMLTypeMXFP4, GGMLTypeQ1_0, GGMLTypeQ2_0:
+		GGMLTypeI32, GGMLTypeF64, GGMLTypeBF16, GGMLTypeTQ1_0, GGMLTypeTQ2_0, GGMLTypeMXFP4, GGMLTypeNVFP4, GGMLTypeQ1_0, GGMLTypeQ2_0:
 		return GGMLType(v)
 	default:
 		return GGMLTypeUnknown
@@ -139,6 +140,8 @@ func (t GGMLType) String() string {
 		return "TQ2_0"
 	case GGMLTypeMXFP4:
 		return "MXFP4"
+	case GGMLTypeNVFP4:
+		return "NVFP4"
 	case GGMLTypeQ1_0:
 		return "Q1_0"
 	case GGMLTypeQ2_0:
@@ -159,7 +162,7 @@ func (t GGMLType) BlockSize() int {
 	switch t {
 	case GGMLTypeQ1_0:
 		return 128
-	case GGMLTypeQ2_0:
+	case GGMLTypeQ2_0, GGMLTypeNVFP4:
 		return 64
 	case GGMLTypeTQ1_0, GGMLTypeTQ2_0,
 		GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeQ8_K,
@@ -238,6 +241,7 @@ func (t GGMLType) BlockBytes() (int, bool) {
 //	TQ2_0:  66 B / 256 elems = 64 packed 2-bit ternary values + f16 d
 //	MXFP4: 17 B / 32 elems  = 16 nibble-packed FP4 values + 1 shared
 //	       power-of-two exponent byte
+//	NVFP4: 36 B / 64 elems  = 4 UE4M3 scales + 32 nibble-packed FP4 values
 //	Q1_0:  18 B / 128 elems = f16 scale + 128 packed sign bits
 //	Q2_0:  18 B / 64 elems  = f16 scale + 64 packed 2-bit values
 //
@@ -296,6 +300,11 @@ func (t GGMLType) DataSize(n int) (int, bool) {
 		return (n / 256) * 66, true
 	case GGMLTypeMXFP4:
 		return (n / 32) * 17, true
+	case GGMLTypeNVFP4:
+		if n < 0 || n%64 != 0 {
+			return 0, false
+		}
+		return (n / 64) * 36, true
 	case GGMLTypeQ1_0:
 		return (n / 128) * 18, true
 	case GGMLTypeQ2_0:

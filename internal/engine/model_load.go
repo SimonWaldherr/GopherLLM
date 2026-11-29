@@ -627,14 +627,15 @@ func loadWeight(data []byte, dataOffset int, name string, tensors map[string]Ten
 		return Weight{}, fmt.Errorf("missing tensor: %s", name)
 	}
 	var numel int
-	if info.DType == GGMLTypeIQ4_NL {
-		if len(info.Dims) == 0 || info.Dims[0]%iq4NLBlockSize != 0 {
-			return Weight{}, fmt.Errorf("tensor %s has invalid IQ4_NL dimensions %v", name, info.Dims)
+	blockChecked := info.DType == GGMLTypeIQ4_NL || info.DType == GGMLTypeNVFP4 || iqBlockDecoderFor(info.DType) != nil
+	if blockChecked {
+		if len(info.Dims) == 0 || info.Dims[0]%uint64(info.DType.BlockSize()) != 0 {
+			return Weight{}, fmt.Errorf("tensor %s has invalid %s dimensions %v", name, info.DType, info.Dims)
 		}
 		numel = 1
 		for _, dim := range info.Dims {
 			if dim == 0 || dim > uint64(math.MaxInt/numel) {
-				return Weight{}, fmt.Errorf("tensor %s has invalid IQ4_NL dimensions %v", name, info.Dims)
+				return Weight{}, fmt.Errorf("tensor %s has invalid %s dimensions %v", name, info.DType, info.Dims)
 			}
 			numel *= int(dim)
 		}
@@ -653,10 +654,10 @@ func loadWeight(data []byte, dataOffset int, name string, tensors map[string]Ten
 	if offset < 0 || offset > len(container) {
 		return Weight{}, fmt.Errorf("tensor %s offset out of range", name)
 	}
-	if info.DType == GGMLTypeIQ4_NL {
+	if blockChecked {
 		inferredSize, known := inferred[name]
 		if uint64(offset) < info.Offset || byteSize > len(container)-offset || (known && byteSize > inferredSize) {
-			return Weight{}, fmt.Errorf("tensor %s exceeds its IQ4_NL byte range", name)
+			return Weight{}, fmt.Errorf("tensor %s exceeds its %s byte range", name, info.DType)
 		}
 	} else if inferredSize := inferred[name]; inferredSize > 0 {
 		end := offset + byteSize
@@ -722,7 +723,8 @@ func loadWeight(data []byte, dataOffset int, name string, tensors map[string]Ten
 		return Weight{F32: f}, nil
 	case GGMLTypeQ8_0, GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_1, GGMLTypeQ8_K,
 		GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeTQ1_0, GGMLTypeTQ2_0,
-		GGMLTypeMXFP4, GGMLTypeQ1_0, GGMLTypeQ2_0, GGMLTypeIQ4_NL:
+		GGMLTypeMXFP4, GGMLTypeQ1_0, GGMLTypeQ2_0, GGMLTypeNVFP4, GGMLTypeIQ4_NL,
+		GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
 		if forceF32 {
 			f, ok := dequantTensor(info.DType, raw, numel)
 			if !ok {
@@ -772,6 +774,14 @@ func dequantTensor(t GGMLType, raw []byte, numel int) ([]float32, bool) {
 	case GGMLTypeIQ4_NL:
 		f := make([]float32, numel)
 		dequantRowIQ4NLInto(raw, numel, f)
+		return f, true
+	case GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+		f := make([]float32, numel)
+		dequantIQRow(t, raw, numel, f)
+		return f, true
+	case GGMLTypeNVFP4:
+		f := make([]float32, numel)
+		dequantRowNVFP4Into(raw, numel, f)
 		return f, true
 	case GGMLTypeQ5_0:
 		return DequantRowQ5_0(raw, numel), true

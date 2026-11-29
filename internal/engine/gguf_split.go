@@ -275,6 +275,7 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		for _, s := range byNo {
 			r.extraMappedFiles = append(r.extraMappedFiles, s.mmap)
 		}
+		r.prepareInklingMetal(options)
 		if !firstUsed {
 			_ = firstMmap.Close()
 		}
@@ -324,5 +325,6 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 	if err != nil {
 		return nil, 0, err
 	}
+	r.prepareInklingMetal(options)
 	return r, int64(len(merged)), nil
 }

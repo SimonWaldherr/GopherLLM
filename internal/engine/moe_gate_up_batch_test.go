@@ -9,22 +9,37 @@ import (
 )
 
 func TestExpertGateUpBatchFusedPlanes(t *testing.T) {
-	const input, output, experts = 512, 37, 8
+	const output, experts = 37, 8
 	selected := []ExpertScore{{Index: 7}, {Index: 0}, {Index: 3}, {Index: 1}, {Index: 7}}
 	for _, threads := range []int{1, 3, 8} {
-		for _, typ := range []GGMLType{GGMLTypeF32, GGMLTypeQ4_K, GGMLTypeQ6_K, GGMLTypeIQ4_NL} {
+		for _, shape := range []struct {
+			typ   GGMLType
+			input int
+		}{
+			{GGMLTypeF32, 512},
+			{GGMLTypeQ4_K, 512},
+			{GGMLTypeQ6_K, 512},
+			{GGMLTypeIQ4_NL, 512},
+			{GGMLTypeNVFP4, 1152},
+			{GGMLTypeIQ2_XS, 512},
+			{GGMLTypeIQ2_S, 512},
+			{GGMLTypeIQ3_XXS, 512},
+			{GGMLTypeIQ3_S, 512},
+			{GGMLTypeQ8_0, 2304},
+			{GGMLTypeQ8_0, 1152},
+		} {
 			for _, q8 := range []bool{false, true} {
-				t.Run(fmt.Sprintf("threads=%d/%s/q8=%t", threads, typ, q8), func(t *testing.T) {
+				t.Run(fmt.Sprintf("threads=%d/%s/width=%d/q8=%t", threads, shape.typ, shape.input, q8), func(t *testing.T) {
 					setPerformanceThreads(t, threads)
 					if q8 && !q8ActivationsAvailable() {
 						t.Skip("Q8 activation instructions unavailable")
 					}
 					withQ8Activations(q8, func() {
-						gate := moeDownWeightForTest(typ, input, 2*output, experts)
+						gate := moeDownWeightForTest(shape.typ, shape.input, 2*output, experts)
 						gate.StorageOutput, gate.Output = 2*output, output
 						up := gate
 						up.RowOffset = output
-						x := randomExpertInput(input, 41002)
+						x := randomExpertInput(shape.input, 41002)
 						var g, u []float32
 						if !expertMatvecGateUpBatchInto(gate, up, selected, x, nil, &g, &u) {
 							t.Fatal("fused planes declined")

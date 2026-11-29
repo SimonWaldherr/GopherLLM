@@ -39,6 +39,7 @@ const (
 	GGMLTypeTQ1_0   = ggufformat.GGMLTypeTQ1_0
 	GGMLTypeTQ2_0   = ggufformat.GGMLTypeTQ2_0
 	GGMLTypeMXFP4   = ggufformat.GGMLTypeMXFP4
+	GGMLTypeNVFP4   = ggufformat.GGMLTypeNVFP4
 	GGMLTypeQ1_0    = ggufformat.GGMLTypeQ1_0
 	GGMLTypeQ2_0    = ggufformat.GGMLTypeQ2_0
 	GGMLTypeUnknown = ggufformat.GGMLTypeUnknown

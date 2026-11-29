@@ -7,7 +7,7 @@ package engine
 // touching outputs. Exact float fusion remains available with Q8 disabled.
 func matvecQ8_0GroupInto(weights []Weight, x []float32, outputs []*[]float32) bool {
 	cols := len(x)
-	if cols == 0 || cols%256 != 0 || len(weights) != len(outputs) {
+	if cols == 0 || (cols%256 != 0 && !useQ8_0Block32(cols)) || len(weights) != len(outputs) {
 		return false
 	}
 	rowBytes := cols / 32 * 34
@@ -21,13 +21,11 @@ func matvecQ8_0GroupInto(weights []Weight, x []float32, outputs []*[]float32) bo
 	for i, w := range weights {
 		ensureLenNoClear(outputs[i], w.Rows)
 	}
-	q8, scales, lease := acquireQ8(x, cols)
-	task := acquireQ8_0RowsTask(len(weights), cols, q8, scales)
+	task, lease := acquireQ8_0ProjectionTask(len(weights), x, cols)
 	for i, w := range weights {
 		task.projections[i] = q8_0Projection{data: w.Raw, out: *outputs[i], rows: w.Rows}
 	}
 	parallelRowsTask(total, task)
-	releaseQ8_0RowsTask(task)
-	releaseQ8(q8, scales, lease)
+	releaseQ8_0ProjectionTask(task, lease)
 	return true
 }
