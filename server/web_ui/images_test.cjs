@@ -13,6 +13,7 @@ test('generation displays and downloads the returned PNG',async()=>{
   const png='iVBORw0KGgoAAA';
   const ui=setup(async(url,opts)=>{assert.equal(url,'/v1/images/generations');assert.deepEqual(JSON.parse(opts.body),{prompt:'A teapot',size:'256x256',seed:42,keep_alive:false});return {ok:true,json:async()=>({data:[{b64_json:png}]})};});
   await ui.submit();assert.equal(ui.el('result').src,'data:image/png;base64,'+png);assert.equal(ui.el('download').href,ui.el('result').src);assert.equal(ui.el('result').hidden,false);assert.equal(ui.el('generate').disabled,false);assert.match(ui.el('imageStatus').textContent,/Image ready/);
+  assert.equal(ui.el('imageDetails').textContent, '256 × 256 · Seed 42');
 });
 test('cancel aborts fetch and prevents overlapping submissions',async()=>{
   let calls=0;

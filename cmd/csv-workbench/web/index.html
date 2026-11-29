@@ -13,13 +13,13 @@
         <span class="eyebrow">GopherLLM</span>
         <h1>CSV-Arbeitsplatz</h1>
       </div>
-      <span id="models">Modelle werden geprüft …</span>
+      <span id="models" role="status">Modelle werden geprüft …</span>
     </header>
     <main>
-      <section class="model-panel" aria-label="Modellwahl">
+      <details class="model-panel" id="modelPanel">
+        <summary>Modelle verwalten</summary>
         <div class="model-heading">
           <div>
-            <h2>Modelle wählen</h2>
             <p>
               Laya klassifiziert. Der optionale Textassistent formuliert
               Vorschläge und Erläuterungen.
@@ -55,9 +55,9 @@
           angeboten. Bei einem Laya-Wechsel werden bestehende Ergebnisse
           zurückgesetzt; die CSV bleibt geladen.</small
         >
-      </section>
+      </details>
       <section class="setup" aria-label="Datei und Aufgabe">
-        <h2>1. Datei und Aufgabe</h2>
+        <h2>Daten vorbereiten</h2>
         <label
           >CSV-Datei<input
             id="file"
@@ -75,12 +75,12 @@
             ><input id="noHeader" type="checkbox" />Ohne Kopfzeile</label
           >
         </div>
-        <button id="import">Datei laden</button
+        <button id="import" disabled>Datei laden</button
         ><small
           >Bis 32 MiB und 10.000 Datensätze. CSV und TSV in UTF-8 werden
           unterstützt.</small
         >
-        <hr />
+        <h2 class="setup-divider">Aufgabe festlegen</h2>
         <label
           >Eingabespalte<select id="column">
             <option value="">Kompletter Datensatz</option>
@@ -116,8 +116,8 @@ Welcher Bereich soll diese Anfrage bearbeiten?</textarea>
           >Neue Ergebnisspalte<input id="resultColumn" value="kategorie"
         /></label>
         <div class="pair">
-          <button id="preview">5 Zeilen testen</button
-          ><button id="run">Alle verarbeiten</button>
+          <button id="preview" class="secondary" disabled>5 Zeilen testen</button
+          ><button id="run" disabled>Alle verarbeiten</button>
         </div>
         <button id="cancel" class="secondary" hidden>Abbrechen</button>
         <progress
@@ -138,7 +138,7 @@ Welcher Bereich soll diese Anfrage bearbeiten?</textarea>
       <section class="workspace" aria-label="Ergebnisse">
         <div class="toolbar">
           <div>
-            <h2>2. Ergebnisse prüfen</h2>
+            <h2>Ergebnisse prüfen</h2>
             <p id="summary">Noch keine Datei geladen.</p>
           </div>
           <button id="export" disabled>CSV exportieren</button>
@@ -162,20 +162,27 @@ Welcher Bereich soll diese Anfrage bearbeiten?</textarea>
             % Modellwahrscheinlichkeit</label
           >
         </div>
-        <div class="tablewrap">
+        <p id="tableEmpty">Lade eine CSV-Datei, um die Datensätze zu sehen.</p>
+        <div class="tablewrap" id="resultTable" role="region" aria-label="Ergebnistabelle" tabindex="0" hidden>
           <table>
             <thead id="thead"></thead>
             <tbody id="tbody"></tbody>
           </table>
         </div>
-        <div class="pagination">
+        <div class="pagination" id="pagination" hidden>
           <button id="prev" class="secondary">Zurück</button
           ><span id="page">0 Datensätze</span
           ><button id="next" class="secondary">Weiter</button>
         </div>
         <section id="detail" hidden>
-          <h2 id="detailTitle">Datensatz</h2>
-          <pre id="original"></pre>
+          <div class="toolbar detail-heading">
+            <h2 id="detailTitle" tabindex="-1">Datensatz</h2>
+            <button id="closeDetail" class="secondary" type="button">Schließen</button>
+          </div>
+          <details>
+            <summary>Originaldaten</summary>
+            <pre id="original"></pre>
+          </details>
           <div class="pair">
             <div>
               <h3>Laya-Modellantwort</h3>

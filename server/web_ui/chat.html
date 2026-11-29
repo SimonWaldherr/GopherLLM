@@ -84,18 +84,18 @@
         </div>
       </div>
       <div class="top">
-        {{if .HasImageGeneration}}<a class="text-button" href="/images">Generate image</a>{{end}}
+        {{if .HasImageGeneration}}<a class="icon-button image-workspace-link" href="/images" aria-label="Generate an image" title="Generate an image"><svg class="icon" aria-hidden="true"><use href="#i-image"/></svg></a>{{end}}
         <div id="status" class="status" role="status" aria-live="polite">
           <span class="status-dot" aria-hidden="true"></span>
           <span id="statusText">Ready</span>
         </div>
+        <button id="settingsToggle" class="icon-button" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
         <div class="action-menu-anchor">
-          <button id="workspaceMenuToggle" class="icon-button menu-toggle" type="button" aria-label="Chat actions and settings" title="Chat actions and settings" aria-haspopup="menu" aria-expanded="false" aria-controls="workspaceMenu"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
-          <div id="workspaceMenu" class="action-menu workspace-menu" role="menu" aria-label="Chat actions and settings" hidden>
+          <button id="workspaceMenuToggle" class="icon-button menu-toggle" type="button" aria-label="Chat actions" title="Chat actions" aria-haspopup="menu" aria-expanded="false" aria-controls="workspaceMenu"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
+          <div id="workspaceMenu" class="action-menu workspace-menu" role="menu" aria-label="Chat actions" hidden>
             <button id="briefChat" class="header-brief" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="briefing" title="Create chat briefing"><svg class="icon" aria-hidden="true"><use href="#i-brief"/></svg><span>Briefing</span></button>
             <button id="shareChat" class="header-share" type="button" title="Share chat"><svg class="icon" aria-hidden="true"><use href="#i-share"/></svg><span>Share</span></button>
             <button id="archToggle" class="icon-button" type="button" aria-label="Model architecture" title="Model architecture" aria-haspopup="dialog" aria-expanded="false" aria-controls="archViewer"><svg class="icon" aria-hidden="true"><use href="#i-layout"/></svg><span>Model architecture</span></button>
-            <button id="settingsToggle" class="icon-button" type="button" aria-label="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span>Settings</span></button>
             <button id="renameChat" class="rename-chat" type="button" aria-label="Rename this chat" title="Rename chat"><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg><span>Rename chat</span></button>
             <button id="deleteChat" class="delete-chat" type="button" aria-label="Delete this chat" title="Delete chat"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg><span>Delete chat</span></button>
           </div>
@@ -108,14 +108,14 @@
         <div class="empty" id="empty" data-has-model="{{.HasModel}}">
           <div class="empty-mark" aria-hidden="true">✦</div>
           <div class="empty-ready">
-            <div class="empty-title">{{if .BrowserOnly}}Your on-device workspace{{else if .AdminRequired}}Your GopherLLM workspace{{else}}Your private local workspace{{end}}</div>
-            <p>{{if .BrowserOnly}}The selected model runs in this browser tab. Your chat history stays in this browser.{{else if .AdminRequired}}Prompts are sent to this GopherLLM server. Your chat history stays in this browser.{{else}}Prompts are sent only to this GopherLLM server. Your chat history stays in this browser.{{end}}</p>
-            <details class="prompt-starters"><summary>Try a prompt</summary>
+            <div class="empty-title">Start a chat</div>
+            <p>{{if .BrowserOnly}}The model runs in this browser tab.{{else}}Prompts go to this GopherLLM server.{{end}} Chat history is saved in this browser by default.</p>
+            <details class="prompt-starters" open><summary>Try a prompt</summary>
             <div class="suggestions" aria-label="Try a prompt">
-              <button type="button" class="suggestion" data-prompt="Explain the key idea in simple terms."><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span class="suggestion-content"><strong>Explain a concept</strong><small>Make a complex idea clear</small></span></button>
-              <button type="button" class="suggestion" data-prompt="Help me draft a concise, friendly email."><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg><span class="suggestion-content"><strong>Draft an email</strong><small>Find the right words</small></span></button>
-              <button type="button" class="suggestion" data-prompt="Review this code and suggest improvements:\n\n"><svg class="icon" aria-hidden="true"><use href="#i-wrench"/></svg><span class="suggestion-content"><strong>Review code</strong><small>Spot bugs and improvements</small></span></button>
-              <button type="button" class="suggestion" data-prompt="Classify this support request, ask for the missing order details, and draft a short customer reply with first troubleshooting steps."><svg class="icon" aria-hidden="true"><use href="#i-brief"/></svg><span class="suggestion-content"><strong>Support ticket</strong><small>Turn a request into next steps</small></span></button>
+              <button type="button" class="suggestion" data-prompt="Explain this concept in simple terms: "><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg><span class="suggestion-content"><strong>Explain a concept</strong></span></button>
+              <button type="button" class="suggestion" data-prompt="Help me draft a concise, friendly email about "><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg><span class="suggestion-content"><strong>Draft an email</strong></span></button>
+              <button type="button" class="suggestion" data-prompt="Review this code and suggest improvements:&#10;&#10;"><svg class="icon" aria-hidden="true"><use href="#i-wrench"/></svg><span class="suggestion-content"><strong>Review code</strong></span></button>
+              <button type="button" class="suggestion" data-prompt="Classify this support request, ask for the missing order details, and draft a short customer reply with first troubleshooting steps."><svg class="icon" aria-hidden="true"><use href="#i-brief"/></svg><span class="suggestion-content"><strong>Draft a support reply</strong></span></button>
             </div>
             </details>
             <p class="hint"><kbd>Enter</kbd> to send <span aria-hidden="true">·</span> <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line</p>
@@ -171,7 +171,7 @@
           <div class="prompt-footer">
             <div class="prompt-footer-start">
               <div class="action-menu-anchor">
-                <button id="toolsMenuToggle" class="composer-icon-button menu-toggle" type="button" aria-label="Attachments and tools" title="Attachments and tools" aria-haspopup="menu" aria-expanded="false" aria-controls="toolsMenu"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+                <button id="toolsMenuToggle" class="composer-icon-button menu-toggle" type="button" aria-label="Attachments and tools" title="Attachments and tools" aria-haspopup="menu" aria-expanded="false" aria-controls="toolsMenu"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span class="tools-label">Tools</span></button>
                 <div id="toolsMenu" class="action-menu tools-menu" role="menu" aria-label="Attachments and tools" hidden>
                   <button id="attachFile" class="composer-icon-button" type="button" aria-label="Attach files" title="Attach files"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Attach files</span></button>
                   <input id="fileInput" type="file" multiple hidden>

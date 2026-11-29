@@ -104,6 +104,9 @@ test("unloaded classifier and busy state disable inference and model switching",
   ])
     assert.equal(nodes.get(id).disabled, true, id);
   run("setBusy(false)");
+  assert.equal(nodes.get("preview").disabled, true);
+  assert.equal(nodes.get("suggest").disabled, true);
+  run("data={headers:['text'],rows:[['hello']]};setBusy(false)");
   assert.equal(nodes.get("preview").disabled, false);
   assert.equal(nodes.get("suggest").disabled, false);
 });

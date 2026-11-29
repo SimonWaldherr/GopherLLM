@@ -15,9 +15,8 @@
     <div class="warning"><strong>Demo only.</strong> A human agent confirms every outcome. This UI does not make refunds, warranty, safety, or legal decisions.</div>
     <section class="layout">
       <form id="claimForm" class="card" novalidate>
-        <p class="kicker">1 · Customer intake</p>
         <h2>Which order needs help?</h2>
-        <div id="orders" class="orders" role="radiogroup" aria-label="Recent orders"></div>
+        <fieldset class="order-field"><legend>Recent orders</legend><div id="orders" class="orders"></div></fieldset>
         <label>Issue type
           <select id="issueType"><option>Does not work</option><option>Damaged on arrival</option><option>Charging / power</option><option>Wrong item</option><option>Other</option></select>
         </label>
@@ -29,9 +28,8 @@
         <p id="formError" class="error" role="alert"></p>
       </form>
       <section class="card result" aria-labelledby="resultTitle">
-        <p class="kicker">2 · Human review queue</p>
-        <h2 id="resultTitle">Draft response</h2>
-        <p id="status" class="status">Choose an order and describe the issue.</p>
+        <h2 id="resultTitle" tabindex="-1">Draft response</h2>
+        <p id="status" class="status" role="status">Choose an order and describe the issue.</p>
         <div id="result" hidden>
           <div class="badges"><span id="classification" class="badge"></span><span id="priority" class="badge"></span></div>
           <h3>Suggested next steps</h3><ul id="actions"></ul>

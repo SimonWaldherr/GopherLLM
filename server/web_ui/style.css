@@ -1691,6 +1691,7 @@ body.chat main { background: none; }
 body.chat .empty { margin-top: min(16vh, 140px); }
 .empty-mark { border: 0; background: transparent; box-shadow: none; color: var(--accent); }
 .prompt-starters { margin-top: 24px; }
+.prompt-starters .suggestions { margin-block: var(--sp-2h) var(--sp-3); }
 .prompt-starters summary { display: inline-block; cursor: pointer; padding: 8px 12px; border-radius: var(--r-pill); font-size: var(--fs-sm); color: var(--muted); }
 .prompt-starters summary:hover { background: var(--panel-2); color: var(--ink); }
 .prompt-starters[open] summary { color: var(--accent); }
@@ -1722,8 +1723,18 @@ body.chat .action-menu .capture-group-trigger-label { font: inherit; }
 body.chat .action-menu .capture-group-chevron { margin-left: auto; }
 body.chat .action-menu .capture-action-menu { position: static; width: 100%; min-width: 0; padding: 0 0 0 20px; border: 0; background: transparent; box-shadow: none; }
 body.chat .action-menu #composerProToggle { border-top: 1px solid var(--line); border-radius: 0; margin-top: 4px; }
+.image-workspace-link { text-decoration: none; }
+body.chat #toolsMenuToggle { display: inline-flex; width: auto; gap: var(--sp-1); padding-inline: var(--sp-2); }
+body.chat #toolsMenuToggle .tools-label {
+  position: static; width: auto; height: auto; margin: 0; overflow: visible; clip: auto;
+  font-size: var(--fs-xs); font-weight: 650;
+}
 @media (max-width: 520px) {
   body.chat header { padding: 10px 12px; }
   body.chat .empty { margin-top: 8vh; }
-  body.chat .model-name { max-width: 52vw; }
+  body.chat .model-name { max-width: 100%; }
+  body.chat .status > #statusText {
+    display: block; position: absolute; width: 1px; height: 1px;
+    overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+  }
 }

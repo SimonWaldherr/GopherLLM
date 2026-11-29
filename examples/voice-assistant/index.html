@@ -10,21 +10,34 @@
 <body>
 <main>
   <header><h1>Gopher Voice</h1><button id="reset" type="button">New conversation</button></header>
-  <section id="conversation" aria-label="Conversation" aria-live="polite"></section>
-  <section class="controls" aria-label="Voice and text input">
-    <p id="status" role="status">Ready</p>
-    <div class="actions">
-      <button id="record" class="primary" type="button">Start microphone</button>
-      <button id="stop" type="button" disabled>Cancel</button>
-      <label class="file">Upload audio<input id="file" type="file" accept="audio/*"></label>
-      <label><input id="speak" type="checkbox" checked> Speak replies</label>
-      <label><input id="handsfree" type="checkbox"> Hands-free follow-ups</label>
-    </div>
-    <form id="type">
-      <input id="text" aria-label="Message" placeholder="Type a message" maxlength="1000" required autocomplete="off">
-      <button id="send" type="submit">Send</button>
-    </form>
-  </section>
+  <div class="workspace">
+    <section class="controls panel" aria-labelledby="inputTitle">
+      <h2 id="inputTitle">Voice and text input</h2>
+      <p id="status" role="status">Ready</p>
+      <div class="actions">
+        <button id="record" class="primary" type="button">Start microphone</button>
+        <button id="stop" type="button" disabled>Cancel</button>
+        <label class="file">Upload audio<input id="file" type="file" accept="audio/*"></label>
+      </div>
+      <form id="type">
+        <label for="text">Message</label>
+        <div class="text-actions">
+          <input id="text" placeholder="Type a message" maxlength="1000" required autocomplete="off">
+          <button id="send" type="submit">Send</button>
+        </div>
+      </form>
+      <details class="options">
+        <summary>Voice settings</summary>
+        <label><input id="speak" type="checkbox" checked> Speak replies</label>
+        <label><input id="handsfree" type="checkbox"> Hands-free follow-ups</label>
+      </details>
+    </section>
+    <section class="transcript panel" aria-labelledby="conversationTitle">
+      <h2 id="conversationTitle">Conversation</h2>
+      <p id="conversationEmpty">Start with the microphone, an audio file, or a typed message.</p>
+      <div id="conversation" role="log" aria-labelledby="conversationTitle" aria-relevant="additions"></div>
+    </section>
+  </div>
 </main>
 </body>
 </html>

@@ -9,27 +9,37 @@
 </head>
 <body>
   <main>
-    <h1>Hestia</h1>
-    <form id="command">
-      <label for="text">Auftrag</label>
-      <div class="actions">
-        <input id="text" name="text" type="text" placeholder="Schalte die Stehlampe im Wohnzimmer ein" autocomplete="off" required autofocus>
-        <button id="send" type="submit">Senden</button>
-      </div>
-    </form>
-    <section class="voice" aria-label="Sprache">
-      <div class="actions">
-        <button id="mic" type="button" disabled>Aufnehmen</button>
-        <button id="cancelMic" type="button" hidden>Abbrechen</button>
-        <button id="listen" type="button" disabled aria-pressed="false">Zuhören aktivieren</button>
-      </div>
-      <p id="micStatus" role="status">Sprachfunktionen werden geprüft…</p>
-      <p id="listenHelp" class="hint" hidden></p>
-      <label id="speechLabel" hidden><input id="speak" type="checkbox" autocomplete="off"> Antworten mit einer lokalen Stimme vorlesen</label>
-    </section>
-    <p id="searchHelp" class="hint" hidden></p>
+    <header class="page-header">
+      <h1>Hestia</h1>
+      <p>Fragen stellen und Geräte steuern</p>
+    </header>
+    <div class="input-grid">
+      <form id="command" class="panel">
+        <label for="text">Auftrag eingeben</label>
+        <input id="text" name="text" type="text" placeholder="Schalte die Stehlampe im Wohnzimmer ein" autocomplete="off" required>
+        <div class="actions">
+          <button id="send" class="primary" type="submit">Senden</button>
+        </div>
+        <p id="searchHelp" class="hint" hidden></p>
+      </form>
+      <section class="voice panel" aria-labelledby="voiceTitle">
+        <h2 id="voiceTitle">Sprache</h2>
+        <p id="micStatus" role="status">Sprachfunktionen werden geprüft…</p>
+        <div class="actions">
+          <button id="mic" type="button" disabled>Aufnehmen</button>
+          <button id="cancelMic" type="button" hidden>Abbrechen</button>
+          <button id="listen" type="button" disabled aria-pressed="false">Zuhören aktivieren</button>
+        </div>
+        <p id="listenHelp" class="hint" hidden></p>
+        <label id="speechLabel" class="check" hidden><input id="speak" type="checkbox" autocomplete="off"> Antworten lokal vorlesen</label>
+      </section>
+    </div>
     <p id="error" role="alert" hidden></p>
-    <section id="turns" aria-label="Verlauf"></section>
+    <section class="history" aria-labelledby="historyTitle">
+      <h2 id="historyTitle">Verlauf</h2>
+      <p id="emptyTurns" class="hint">Deine Aufträge und Hestias Antworten erscheinen hier.</p>
+      <div id="turns" aria-live="polite" aria-relevant="additions"></div>
+    </section>
   </main>
 </body>
 </html>

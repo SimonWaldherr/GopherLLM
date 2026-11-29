@@ -34,6 +34,7 @@ function addTurn(role, text) {
   const paragraph = document.createElement("p");
   paragraph.textContent = text;
   tile.append(label, paragraph);
+  get("conversationEmpty").hidden = true;
   conversation.append(tile);
   conversation.scrollTop = conversation.scrollHeight;
   return paragraph;
@@ -343,6 +344,7 @@ get("reset").onclick = () => {
   history = [];
   input.value = "";
   conversation.replaceChildren();
+  get("conversationEmpty").hidden = false;
 };
 document.addEventListener("visibilitychange", () => {
   if (document.hidden && state !== "idle") cancelActivity("Paused while the tab was hidden.");

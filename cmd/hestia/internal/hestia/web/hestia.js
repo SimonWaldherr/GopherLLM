@@ -68,7 +68,7 @@ function sourceURL(raw) {
 
 function renderTurn(turn) {
   const item = element('article', '', 'turn');
-  if (turn.InputText) item.append(element('p', `„${turn.InputText}“`));
+  if (turn.InputText) item.append(element('p', turn.InputText, 'turn-request'));
   if (turn.Result) item.append(element('p', turn.Result));
   if (Array.isArray(turn.sources)) {
     const sources = element('ul');
@@ -100,6 +100,7 @@ function renderTurn(turn) {
     }
     item.append(choices);
   }
+  document.getElementById('emptyTurns').hidden = true;
   turns.prepend(item);
 }
 
@@ -130,6 +131,7 @@ form.addEventListener('submit', async event => {
   const text = textField.value.trim();
   if (!text || send.disabled) return;
   send.disabled = true;
+  send.textContent = 'Wird gesendet…';
   setError();
   try {
     const conv = await ensureConversation();
@@ -141,6 +143,7 @@ form.addEventListener('submit', async event => {
     setError(error.message);
   } finally {
     send.disabled = false;
+    send.textContent = 'Senden';
   }
 });
 

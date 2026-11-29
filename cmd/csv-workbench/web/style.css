@@ -119,12 +119,8 @@ footer,
   font-size: 12px;
   color: #5b6b61;
 }
-hr {
-  border: 0;
-  border-top: 1px solid var(--line);
-  width: 100%;
-  margin: 8px 0;
-}
+.setup-divider { border-top: 1px solid var(--line); margin: 8px 0 0; padding-top: 16px; }
+summary { cursor: pointer; font-weight: 650; }
 progress {
   width: 100%;
   accent-color: var(--green);
@@ -136,6 +132,7 @@ progress {
 }
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: start;
   gap: 20px;
@@ -165,6 +162,8 @@ progress {
   border-radius: 6px;
   background: white;
 }
+#tableEmpty { padding: 1rem; border: 1px dashed var(--line); border-radius: 8px; color: #5b6b61; }
+.detail-heading { align-items: center; margin-bottom: .75rem; }
 table {
   border-collapse: collapse;
   width: 100%;
@@ -186,15 +185,26 @@ th:nth-last-child(2) {
 th {
   position: sticky;
   top: 0;
+  z-index: 2;
   background: #eaf0ec;
   font-weight: 600;
 }
+:is(th, td):first-child {
+  position: sticky;
+  left: 0;
+  min-width: 64px;
+  border-right: 1px solid var(--line);
+}
+th:first-child { z-index: 3; }
+td:first-child { z-index: 1; background: white; }
+tr.selected td:first-child { background: #eef6f1; }
 td button {
   width: auto;
   background: none;
   color: var(--green);
   border: 0;
-  padding: 0;
+  min-height: 36px;
+  padding: 0 4px;
   text-align: left;
   text-decoration: underline;
 }
@@ -264,7 +274,7 @@ footer {
     flex-direction: column;
   }
   main {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     padding: 16px;
   }
   .setup {
@@ -282,17 +292,17 @@ footer {
 
 .model-panel {
   grid-column: 1/-1;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 24px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: white;
+  padding: 12px 16px;
 }
+.model-panel[open] > summary { margin-bottom: .8rem; }
 .model-heading {
   display: flex;
   justify-content: space-between;
   gap: 20px;
   align-items: start;
-}
-.model-heading h2 {
-  margin-bottom: 4px;
 }
 .model-heading p {
   font-size: 13px;

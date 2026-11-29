@@ -3,7 +3,6 @@ const orders = [
   { number: "NS-09831", product: "Northstar Orbit USB-C charger", purchased_at: "03 Mar 2026", price: "€29.00", warranty_ends: "03 Mar 2028" },
   { number: "NS-09117", product: "Northstar Beam desk lamp", purchased_at: "18 Dec 2025", price: "€49.00", warranty_ends: "18 Dec 2027" }
 ];
-let selectedOrder = null;
 const $ = (id) => document.getElementById(id);
 const ordersEl = $("orders"), form = $("claimForm"), submit = $("submit"), error = $("formError"), status = $("status"), result = $("result");
 
@@ -19,18 +18,17 @@ const PRIORITY_LABELS = {
 
 function renderOrders() {
   ordersEl.replaceChildren(...orders.map((order) => {
-    const button = document.createElement("button");
-    button.type = "button"; button.className = "order"; button.setAttribute("role", "radio");
-    button.setAttribute("aria-checked", String(selectedOrder === order.number));
-    const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true"); dot.textContent = selectedOrder === order.number ? "●" : "○";
+    const choice = document.createElement("label");
+    choice.className = "order";
+    const radio = document.createElement("input");
+    radio.type = "radio"; radio.name = "order"; radio.value = order.number;
     const label = document.createElement("span");
     const name = document.createElement("b"); name.textContent = order.product;
     const meta = document.createElement("small"); meta.textContent = order.number + " · bought " + order.purchased_at;
     label.append(name, meta);
     const price = document.createElement("span"); price.className = "price"; price.textContent = order.price;
-    button.replaceChildren(dot, label, price);
-    button.addEventListener("click", () => { selectedOrder = order.number; renderOrders(); });
-    return button;
+    choice.append(radio, label, price);
+    return choice;
   }));
 }
 
@@ -43,13 +41,19 @@ function showResult(data) {
   $("reply").textContent = data.customer_reply || "A human agent needs to prepare a reply.";
   const safety = $("safety"); safety.textContent = data.safety_notice || ""; safety.hidden = !data.safety_notice;
   result.hidden = false; status.hidden = true;
+  $("resultTitle").focus();
 }
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault(); error.textContent = "";
-  const order = orders.find((item) => item.number === selectedOrder);
+  const selected = form.querySelector('input[name="order"]:checked');
+  const order = orders.find((item) => item.number === selected?.value);
   const details = $("details").value.trim();
-  if (!order || !details) { error.textContent = "Choose an order and describe the issue."; return; }
+  if (!order || !details) {
+    error.textContent = !order ? "Choose an order." : "Describe the issue.";
+    (order ? $("details") : ordersEl.querySelector("input")).focus();
+    return;
+  }
   submit.disabled = true; submit.textContent = "Preparing local draft…"; status.hidden = false; status.textContent = "Contacting the local GopherLLM server…"; result.hidden = true;
   try {
     const response = await fetch("/api/assist", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ order, issue_type: $("issueType").value, details }) });

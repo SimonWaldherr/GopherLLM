@@ -9,33 +9,32 @@
 <body>
 <header>
   <h1>GopherLLM <span class="tag">in your browser</span></h1>
-  <div id="gpuBadge" class="badge badge-pending">checking WebGPU…</div>
+  <div id="gpuBadge" class="badge badge-pending" role="status">Checking WebGPU…</div>
 </header>
 
 <main>
   <section id="loadPanel" class="panel">
-    <h2>1. Load a model</h2>
+    <h2>Load a chat model</h2>
     <p class="hint">
-      Everything runs locally in this tab — no server, nothing uploaded.
-      Pick a GGUF text model (required) and, optionally, a matching
-      Pixtral-style vision projector GGUF to enable image input (from a
-      file, your webcam, or your screen — the browser asks permission for
-      each, and the captured frame never leaves this tab).
+      Text, images, and model files stay in this tab.
     </p>
     <label class="field">
       <span>Text model (.gguf)</span>
       <input type="file" id="textModelFile" accept=".gguf">
     </label>
-    <label class="field">
-      <span>Vision projector (optional, .gguf)</span>
-      <input type="file" id="visionModelFile" accept=".gguf">
-    </label>
+    <details class="optional" id="visionOptions">
+      <summary>Add image support</summary>
+      <label class="field">
+        <span>Matching Pixtral vision projector (.gguf)</span>
+        <input type="file" id="visionModelFile" accept=".gguf">
+      </label>
+    </details>
     <button id="loadButton" disabled>Load model</button>
-    <div id="loadStatus" class="status"></div>
+    <div id="loadStatus" class="status" role="status"></div>
   </section>
 
   <section id="chatPanel" class="panel hidden">
-    <h2>2. Chat</h2>
+    <h2>Chat</h2>
     <div id="messages"></div>
     <div id="imagePreviewRow" class="hidden">
       <img id="imagePreview" alt="attached image">
@@ -47,7 +46,7 @@
       <input type="file" id="imageFile" accept="image/*" class="hidden">
       <button id="webcamButton" type="button" class="hidden attach-button" title="Capture from webcam">📷</button>
       <button id="screenButton" type="button" class="hidden attach-button" title="Capture from screen">🖥️</button>
-      <textarea id="promptInput" placeholder="Ask something…" rows="2"></textarea>
+      <textarea id="promptInput" aria-label="Message" placeholder="Ask something…" rows="2"></textarea>
       <button id="sendButton" type="submit">Send</button>
       <button id="stopButton" type="button" class="hidden">Stop</button>
     </form>
@@ -59,7 +58,7 @@
     <label class="field"><span>Voxtral Realtime model (.gguf)</span><input type="file" id="voxtralModelFile" accept=".gguf"></label>
     <button id="voxtralLoadButton" type="button" disabled>Load speech model</button>
     <button id="voxtralRecordButton" type="button" disabled>🎤 Start transcription</button>
-    <div id="voxtralStatus" class="status"></div>
+    <div id="voxtralStatus" class="status" role="status"></div>
     <div id="voxtralTranscript" class="msg msg-assistant"></div>
   </section>
 </main>

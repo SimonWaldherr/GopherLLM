@@ -4,6 +4,8 @@
   const form = byID("imageForm"), status = byID("imageStatus");
   const generate = byID("generate"), cancel = byID("cancel");
   const keepAlive = byID("keepAlive"), unload = byID("unload");
+  const seed = byID("seed");
+  seed.addEventListener("invalid", () => { seed.closest("details").open = true; });
   let controller = null;
   function busy(value, cancellable = true) {
     generate.disabled = unload.disabled = keepAlive.disabled = value;
@@ -34,7 +36,7 @@
     if (controller || !form.reportValidity()) return;
     const prompt = byID("prompt").value.trim();
     if (!prompt) { status.textContent = "Describe the image first."; return; }
-    const request = {prompt, size: byID("size").value, seed: Number(byID("seed").value), keep_alive: keepAlive.checked};
+    const request = {prompt, size: byID("size").value, seed: Number(seed.value), keep_alive: keepAlive.checked};
     controller = new AbortController();
     busy(true);
     const started = performance.now();
@@ -55,9 +57,11 @@
       byID("empty").hidden = true;
       byID("download").href = url;
       byID("download").hidden = false;
+      byID("imageDetails").textContent = request.size.replace("x", " × ") + " · Seed " + request.seed;
+      byID("imageDetails").hidden = false;
       status.textContent = "Image ready in " + ((performance.now() - started) / 1000).toFixed(1) + " s · seed " + request.seed + (request.keep_alive ? ". Model kept loaded." : ". Model unloaded.");
     } catch (error) {
-      status.textContent = error.name === "AbortError" ? "Cancelled. The server is releasing the model; retry shortly." : error.message;
+      status.textContent = error.name === "AbortError" ? "Cancelled. The server is releasing the model. Try again shortly." : error.message;
     } finally {
       controller = null;
       busy(false);

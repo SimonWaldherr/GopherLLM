@@ -61,7 +61,6 @@ function current(i) {
 function setBusy(value) {
   busy = value;
   for (const id of [
-    "import",
     "file",
     "delimiter",
     "noHeader",
@@ -70,8 +69,6 @@ function setBusy(value) {
     "type",
     "criteria",
     "resultColumn",
-    "preview",
-    "run",
     "saveCorrection",
     "resetCorrection",
     "layaModel",
@@ -81,9 +78,10 @@ function setBusy(value) {
     "refreshModels",
   ])
     $(id).disabled = value;
-  $("preview").disabled = value || !modelState?.laya;
-  $("run").disabled = value || !modelState?.laya;
-  $("suggest").disabled = value || !ministral;
+  $("import").disabled = value || !$("file").files?.length;
+  $("preview").disabled = value || !data?.rows.length || !modelState?.laya;
+  $("run").disabled = value || !data?.rows.length || !modelState?.laya;
+  $("suggest").disabled = value || !data?.rows.length || !ministral;
   $("explain").disabled = value || !ministral || !results[selected];
   $("cancel").hidden = !value;
   $("export").disabled = value || !results.some(Boolean);
@@ -114,6 +112,8 @@ function render() {
     : "Noch keine Datei geladen.";
   $("thead").replaceChildren();
   $("tbody").replaceChildren();
+  $("tableEmpty").hidden = Boolean(data);
+  $("resultTable").hidden = $("pagination").hidden = !data;
   if (!data) return;
   const head = document.createElement("tr");
   for (const h of [
@@ -145,7 +145,13 @@ function render() {
     const cell = document.createElement("td"),
       open = text("button", String(i + 1));
     open.setAttribute("aria-label", "Datensatz " + (i + 1) + " öffnen");
-    open.onclick = () => showDetail(i);
+    open.setAttribute("data-row", String(i));
+    open.setAttribute("aria-controls", "detail");
+    open.setAttribute("aria-expanded", String(i === selected));
+    open.onclick = () => {
+      showDetail(i);
+      $("detailTitle").focus();
+    };
     cell.append(open);
     tr.append(cell);
     for (const v of data.rows[i])
@@ -253,6 +259,14 @@ $("import").onclick = async () => {
     controller = null;
     setBusy(false);
   }
+};
+$("file").addEventListener("change", () => { $("import").disabled = busy || !$("file").files.length; });
+$("closeDetail").onclick = () => {
+  const row = selected;
+  selected = -1;
+  $("detail").hidden = true;
+  render();
+  (document.querySelector(`#tbody button[data-row="${row}"]`) || $("resultTable")).focus();
 };
 for (const id of ["task", "type", "criteria", "column"])
   $(id).addEventListener("change", () => {
@@ -483,6 +497,7 @@ $("export").onclick = async () => {
 function applyModels(snapshot) {
   const previous = modelState;
   modelState = snapshot;
+  if (!previous && !snapshot.laya) $("modelPanel").open = true;
   ministral = snapshot.ministral;
   if (previous && previous.laya_version !== snapshot.laya_version)
     resetResults(
@@ -581,6 +596,8 @@ $("refreshModels").onclick = async () => {
 };
 setBusy(false);
 refreshModels().catch((e) => {
+  $("models").textContent = "Modellkatalog nicht verfügbar";
+  $("modelPanel").open = true;
   $("modelStatus").textContent = e.message;
   status(e.message);
 });

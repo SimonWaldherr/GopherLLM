@@ -132,8 +132,11 @@ main {
   box-shadow: var(--shadow-md);
   padding: 1.25rem;
 }
-.panel h2 { margin: 0 0 0.5rem; font-size: 0.95rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+.panel h2 { margin: 0 0 0.5rem; font-size: 1.15rem; font-weight: 650; }
 .hint { color: var(--muted); font-size: 0.9rem; margin: 0 0 1rem; }
+.optional { margin: .5rem 0 1rem; border-top: 1px solid var(--border); padding-top: .6rem; }
+.optional summary { cursor: pointer; color: var(--text); }
+.optional .field { margin: .65rem 0 0; }
 
 .field { display: block; margin-bottom: 0.75rem; }
 .field span { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 0.25rem; transition: color 0.15s ease; }
