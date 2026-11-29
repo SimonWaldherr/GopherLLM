@@ -3053,8 +3053,14 @@ func (d *Decoder) CacheAppend(layer, from, pos int, k, v []float32) bool {
 	runtime.KeepAlive(d)
 	return ok
 }
+
+// Step writes the current KV row and returns only the requested outputs.
+// A step with no outputs can stop after the final layer's K/V projections.
 func (d *Decoder) Step(input, sn, cs []float32, pairs, pos int, interleaved bool, temperature float32, residual, output []float32, logits []float32, recent []uint32, penalty float32, next *uint32) bool {
-	if d == nil || d.ptr == nil || pos < 0 || pos >= d.maxlen || pairs != 64 || len(input) < d.dim || len(residual) < d.dim || len(output) < d.dim || len(sn) < pairs || len(cs) < pairs {
+	if d == nil || d.ptr == nil || pos < 0 || pos >= d.maxlen || pairs != 64 || len(input) < d.dim || len(sn) < pairs || len(cs) < pairs {
+		return false
+	}
+	if (residual != nil && len(residual) < d.dim) || (output != nil && len(output) < d.dim) {
 		return false
 	}
 	var lp *C.float
@@ -3074,7 +3080,11 @@ func (d *Decoder) Step(input, sn, cs []float32, pairs, pos int, interleaved bool
 			rp = (*C.uint32_t)(unsafe.Pointer(&recent[0]))
 		}
 	}
-	ok := bool(C.gllm_decode_step(d.ptr, (*C.float)(unsafe.Pointer(&input[0])), (*C.float)(unsafe.Pointer(&sn[0])), (*C.float)(unsafe.Pointer(&cs[0])), C.int(pairs), C.int(pos), C.bool(interleaved), C.float(temperature), (*C.float)(unsafe.Pointer(&residual[0])), (*C.float)(unsafe.Pointer(&output[0])), lp, rp, C.uint32_t(len(recent)), C.float(penalty), np))
+	ok := bool(C.gllm_decode_step(d.ptr,
+		(*C.float)(unsafe.Pointer(&input[0])), (*C.float)(unsafe.Pointer(&sn[0])), (*C.float)(unsafe.Pointer(&cs[0])),
+		C.int(pairs), C.int(pos), C.bool(interleaved), C.float(temperature),
+		(*C.float)(unsafe.Pointer(unsafe.SliceData(residual))), (*C.float)(unsafe.Pointer(unsafe.SliceData(output))),
+		lp, rp, C.uint32_t(len(recent)), C.float(penalty), np))
 	runtime.KeepAlive(d)
 	return ok
 }

@@ -95,7 +95,7 @@ func TestRealMacDecode(t *testing.T) {
 				t.Fatal("Metal decoder inactive")
 			}
 			defer fast.Close() // Also release the decoder if a step fails.
-			prefill, elapsed, tokens := realMacVoxtralSteps(t, c, w, fast)
+			prefill, elapsed, tokens := realMacVoxtralSteps(t, c, w, fast.Step)
 			digest := specABDigest(tokens)
 			if reference != "" && digest != reference {
 				t.Fatal("repeated decoder tokens differ")
@@ -182,15 +182,17 @@ func TestRealMacDecode(t *testing.T) {
 
 // Both real-model protocols use the same decoder workload. Keep input IDs,
 // prefix length and timed vocabulary selections identical as the harness evolves.
-func realMacVoxtralSteps(t testing.TB, c VoxtralRealtimeConfig, w VoxtralRealtimeWeights, fast voxtralFastDecoder) (prefill, decode time.Duration, tokens []uint32) {
+const realMacVoxtralPrefixSteps = 32
+
+func realMacVoxtralSteps(t testing.TB, c VoxtralRealtimeConfig, w VoxtralRealtimeWeights, step func([]float32, int, bool) (int, error)) (prefill, decode time.Duration, tokens []uint32) {
 	t.Helper()
 	began := time.Now()
-	for pos := 0; pos < 32; pos++ {
+	for pos := range realMacVoxtralPrefixSteps {
 		x, e := EmbedVoxtralRealtimeToken(c, w, (pos+10)%c.Decoder.VocabSize)
 		if e != nil {
 			t.Fatal(e)
 		}
-		if _, e = fast.Step(x, pos, false); e != nil {
+		if _, e = step(x, pos, false); e != nil {
 			t.Fatal(e)
 		}
 	}
@@ -198,11 +200,12 @@ func realMacVoxtralSteps(t testing.TB, c VoxtralRealtimeConfig, w VoxtralRealtim
 	tokens = make([]uint32, 64)
 	began = time.Now()
 	for j := range tokens {
-		x, e := EmbedVoxtralRealtimeToken(c, w, j+42)
+		pos := j + realMacVoxtralPrefixSteps
+		x, e := EmbedVoxtralRealtimeToken(c, w, pos+10)
 		if e != nil {
 			t.Fatal(e)
 		}
-		token, e := fast.Step(x, j+32, true)
+		token, e := step(x, pos, true)
 		if e != nil {
 			t.Fatal(e)
 		}

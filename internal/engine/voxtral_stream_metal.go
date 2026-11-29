@@ -16,7 +16,7 @@ type voxtralMetalDecoder struct {
 	physical, capacity, window             int
 	borrowedWeightBytes, copiedWeightBytes int64
 	interleaved                            bool
-	inv, sin, cos, residual, normed        []float32
+	inv, sin, cos                          []float32
 }
 
 func newVoxtralFastDecoder(cfg VoxtralRealtimeConfig, w VoxtralRealtimeWeights, state *VoxtralRealtimeDecoderState, mapping ...[]byte) voxtralFastDecoder {
@@ -24,7 +24,7 @@ func newVoxtralFastDecoder(cfg VoxtralRealtimeConfig, w VoxtralRealtimeWeights, 
 	if !MetalAvailable() || dc.HeadDim != 128 || dc.SlidingWindow <= 1 || dc.SlidingWindow > 8192 {
 		return nil
 	}
-	s := &voxtralMetalDecoder{capacity: min(256, dc.SlidingWindow+256), window: dc.SlidingWindow, interleaved: cfg.RopeInterleaved, inv: standardRopeInvFreqSlice(128, dc.RopeTheta), residual: make([]float32, dc.HiddenSize), normed: make([]float32, dc.HiddenSize)}
+	s := &voxtralMetalDecoder{capacity: min(256, dc.SlidingWindow+256), window: dc.SlidingWindow, interleaved: cfg.RopeInterleaved, inv: standardRopeInvFreqSlice(128, dc.RopeTheta)}
 	s.decoder = metalbackend.NewDecoder(dc.HiddenSize, dc.IntermediateSize, dc.NHeads, dc.NKVHeads, len(w.Decoder.Layers), s.capacity, dc.Epsilon, float32(1/math.Sqrt(128)), w.Decoder.OutputNorm)
 	if s.decoder == nil {
 		return nil
@@ -103,6 +103,10 @@ func newVoxtralFastDecoder(cfg VoxtralRealtimeConfig, w VoxtralRealtimeWeights, 
 }
 
 func (s *voxtralMetalDecoder) Step(input []float32, pos int, generate bool) (int, error) {
+	return s.step(input, pos, generate, nil, nil)
+}
+
+func (s *voxtralMetalDecoder) step(input []float32, pos int, generate bool, residual, normed []float32) (int, error) {
 	if s.physical == s.capacity && s.capacity < s.window+256 {
 		capacity := min(2*s.capacity, s.window+256)
 		// Include compaction headroom on the last doubling, avoiding a second
@@ -128,7 +132,7 @@ func (s *voxtralMetalDecoder) Step(input []float32, pos int, generate bool) (int
 	if generate {
 		next = &token
 	}
-	if !s.decoder.Step(input, s.sin, s.cos, pairs, s.physical, s.interleaved, 1, s.residual, s.normed, nil, nil, 1, next) {
+	if !s.decoder.Step(input, s.sin, s.cos, pairs, s.physical, s.interleaved, 1, residual, normed, nil, nil, 1, next) {
 		return 0, fmt.Errorf("Voxtral GPU decoder failed")
 	}
 	s.physical++

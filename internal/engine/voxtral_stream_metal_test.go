@@ -58,6 +58,7 @@ func TestVoxtralMetalStreamingParityAndCompaction(t *testing.T) {
 	}
 	defer fast.Close()
 	gpu := fast.(*voxtralMetalDecoder)
+	normed := make([]float32, cfg.Decoder.HiddenSize)
 	for pos := 0; pos < gpu.capacity+9; pos++ {
 		input := make([]float32, 256)
 		for i := range input {
@@ -67,7 +68,7 @@ func TestVoxtralMetalStreamingParityAndCompaction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		token, err := gpu.Step(input, pos, true)
+		token, err := gpu.step(input, pos, true, nil, normed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,8 +82,8 @@ func TestVoxtralMetalStreamingParityAndCompaction(t *testing.T) {
 			t.Fatalf("position %d: token %d, want %d", pos, token, best)
 		}
 		for i, v := range state.scratch.finalNormed {
-			if math.Abs(float64(gpu.normed[i]-v)) > 2e-4 {
-				t.Fatalf("position %d dimension %d: GPU %g CPU %g", pos, i, gpu.normed[i], v)
+			if math.Abs(float64(normed[i]-v)) > 2e-4 {
+				t.Fatalf("position %d dimension %d: GPU %g CPU %g", pos, i, normed[i], v)
 			}
 		}
 	}
@@ -153,8 +154,8 @@ func TestVoxtralMetalDecoderCloseOwnership(t *testing.T) {
 	absent.Close()
 }
 
-// Multiple growth boundaries precede compaction. Absolute RoPE positions and
-// every retained K/V row must agree with the independently allocated CPU cache.
+// Cache-only steps must write the same K/V rows as a full CPU step, even when
+// the Metal cache grows or compacts before inserting the new position.
 func TestVoxtralMetalCacheGrowsWithoutLosingHistory(t *testing.T) {
 	cfg, w, state, rng := voxtralMetalDecoderFixture(t)
 	cfg.Decoder.SlidingWindow = 513
@@ -167,6 +168,9 @@ func TestVoxtralMetalCacheGrowsWithoutLosingHistory(t *testing.T) {
 	if gpu.capacity != 256 {
 		t.Fatalf("initial capacity %d", gpu.capacity)
 	}
+	normed := make([]float32, cfg.Decoder.HiddenSize)
+	cacheWidth := cfg.Decoder.NKVHeads * cfg.Decoder.HeadDim
+	key, value := make([]float32, cacheWidth), make([]float32, cacheWidth)
 	for pos := 0; pos < cfg.Decoder.SlidingWindow+256+17; pos++ {
 		input := make([]float32, cfg.Decoder.HiddenSize)
 		for i := range input {
@@ -176,7 +180,21 @@ func TestVoxtralMetalCacheGrowsWithoutLosingHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := fast.Step(input, pos, true)
+		// Mix real prefix-only calls with output steps. Positions that cross
+		// capacity boundaries also have to leave valid history behind.
+		if pos%4 != 3 {
+			if _, err := fast.Step(input, pos, false); err != nil {
+				t.Fatal(err)
+			}
+			layer := len(w.Decoder.Layers) - 1
+			if !gpu.decoder.Cache(layer, gpu.physical-1, key, value, false) {
+				t.Fatalf("position %d: cannot read final layer's KV row", pos)
+			}
+			assertMetalFiniteClose(t, key, state.KHistory[layer][len(state.KHistory[layer])-1])
+			assertMetalFiniteClose(t, value, state.VHistory[layer][len(state.VHistory[layer])-1])
+			continue
+		}
+		got, err := gpu.step(input, pos, true, nil, normed)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -184,7 +202,7 @@ func TestVoxtralMetalCacheGrowsWithoutLosingHistory(t *testing.T) {
 			t.Fatalf("position %d: token %d, want %d", pos, got, voxtralArgmax(want))
 		}
 		for i, expected := range state.scratch.finalNormed {
-			if math.Abs(float64(gpu.normed[i]-expected)) > 2e-4 {
+			if math.Abs(float64(normed[i]-expected)) > 2e-4 {
 				t.Fatalf("position %d normalized dimension %d differs", pos, i)
 			}
 		}

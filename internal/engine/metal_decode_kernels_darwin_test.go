@@ -75,23 +75,25 @@ func TestVoxtralMetalQ6FusedGateExact(t *testing.T) {
 	a, b := reference.(*voxtralMetalDecoder), optimized.(*voxtralMetalDecoder)
 	ka, va := make([]float32, 128), make([]float32, 128)
 	kb, vb := make([]float32, 128), make([]float32, 128)
+	ar, an := make([]float32, cfg.Decoder.HiddenSize), make([]float32, cfg.Decoder.HiddenSize)
+	br, bn := make([]float32, cfg.Decoder.HiddenSize), make([]float32, cfg.Decoder.HiddenSize)
 	for pos := 0; pos < a.capacity+9; pos++ {
 		input := make([]float32, cfg.Decoder.HiddenSize)
 		for i := range input {
 			input[i] = float32(rng.NormFloat64()) * .2
 		}
 		t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_GATE", "0")
-		want, err := a.Step(input, pos, true)
+		want, err := a.step(input, pos, true, ar, an)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_GATE", "1")
-		got, err := b.Step(input, pos, true)
+		got, err := b.step(input, pos, true, br, bn)
 		if err != nil || got != want {
 			t.Fatalf("position %d: token %d vs %d, error %v", pos, got, want, err)
 		}
-		metalDenseMemoryExact(t, "residual", b.residual, a.residual)
-		metalDenseMemoryExact(t, "normalized", b.normed, a.normed)
+		metalDenseMemoryExact(t, "residual", br, ar)
+		metalDenseMemoryExact(t, "normalized", bn, an)
 		for layer := range w.Decoder.Layers {
 			if !a.decoder.Cache(layer, a.physical-1, ka, va, false) || !b.decoder.Cache(layer, b.physical-1, kb, vb, false) {
 				t.Fatal("KV readback failed")

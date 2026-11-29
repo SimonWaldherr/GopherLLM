@@ -179,3 +179,35 @@ GOMAXPROCS=8 /tmp/voxtral.test -test.run '^$' \
 GOMAXPROCS=8 GOPHERLLM_VOXTRAL_MODEL=/path/to/Voxtral-Mini-4B-Realtime-2602-Q6_K.gguf \
   /tmp/voxtral.test -test.run 'TestVoxtralCausalConv|TestVoxtralConvActivation|TestVoxtralMetalDecoderCloseOwnership|TestVoxtralOfflineCPUFallback' -test.v
 ```
+
+## Voxtral Metal decoder startup (2026-11-29)
+
+For a supplied prefix token, later steps consume the final layer's K/V row.
+The Metal decoder writes that row and skips the final layer's query projection,
+attention and FFN. Streaming and offline transcription also omit host readback
+of the residual and normalized activations when they only request a token ID.
+
+The M2 Max used macOS 27.3, 32 GiB RAM, Go 1.27.4 and eight workers. Each
+Voxtral Mini 4B Realtime Q6_K comparison processes 32 supplied embeddings
+after warming both paths in one loaded process. All 64 subsequent token
+selections matched on every run. The table covers decoder startup alone.
+
+| 16 alternating pairs per process | Full final layer | Cache update only | Median paired throughput gain | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Initial | 353.67 ms | 340.03 ms | +3.95% | 14/16 |
+| Repeat | 347.67 ms | 335.53 ms | +3.25% | 15/16 |
+
+Both variants used 52 MiB of logical KV storage at 256 positions. Additional
+decoder handles borrowed 134,184,960 mapped weight bytes and copied zero.
+The repeat process peaked at 4.46 GiB RSS with both paths present. Host-wide
+swap I/O occurred in both runs. The initial process recorded 9 and 11
+page-ins across the measured control and shortcut requests, respectively.
+The repeat recorded zero for both.
+
+```sh
+CGO_ENABLED=1 go test -tags metal -c -o /tmp/voxtral.test ./internal/engine
+cd internal/engine
+GOPHERLLM_REAL_MAC_MODEL=/path/to/Voxtral-Mini-4B-Realtime-2602-Q6_K.gguf \
+  GOPHERLLM_REAL_MAC_KIND=voxtral-prefix GOPHERLLM_REAL_MAC_PAIRS=16 \
+  /tmp/voxtral.test -test.run '^TestRealMacDecodeKernels$' -test.v
+```

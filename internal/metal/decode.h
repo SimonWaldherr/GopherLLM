@@ -746,6 +746,8 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
  @autoreleasepool {
  GLLMDecoder* d=ptr;
  if((logits!=NULL || next!=NULL) && d->outputWeight==NULL)return false;
+ bool need_output=output!=NULL || logits!=NULL || next!=NULL;
+ bool cache_only=!need_output && residual==NULL;
  if(next!=NULL && recent_count>0)memcpy([d->recent contents],recent,recent_count*sizeof(uint32_t));
  memcpy([d->x contents],input,d->dim*sizeof(float));memcpy([d->sn contents],sn,pairs*sizeof(float));memcpy([d->cs contents],cs,pairs*sizeof(float));
  // Keep one schedule for the submission instead of reading environment
@@ -777,15 +779,24 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
    gllm_decode_barrier(e,concurrent);
   }
   bool littleBit=l->littleBit[0]!=NULL;
+  // Only the final layer's new K/V row can affect later positions when the
+  // caller discards the token's output.
+  bool cache_tail=cache_only && fused_rope_kv && layer==d->layers-1 && !littleBit && l->kNorm==nil;
   if(littleBit) {
    id<MTLBuffer> qkv[3]={d->q,d->k,d->v};
    for(int i=0;i<3;i++)gllm_encode_littlebit_latent(e,l->littleBit[i],d->xn,d->littleBitZ,i*d->littleBitStride,1);
    gllm_decode_barrier(e,concurrent);
    for(int i=0;i<3;i++)gllm_encode_littlebit_project(e,l->littleBit[i],d->littleBitZ,i*d->littleBitStride,qkv[i],1);
   } else {
-   gllm_decode_matvec(e,l,0,d->xn,d->q,schedule,separate);gllm_decode_matvec(e,l,1,d->xn,d->k,schedule,separate);gllm_decode_matvec(e,l,2,d->xn,d->v,schedule,separate);
+   if(!cache_tail)gllm_decode_matvec(e,l,0,d->xn,d->q,schedule,separate);
+   gllm_decode_matvec(e,l,1,d->xn,d->k,schedule,separate);
+   gllm_decode_matvec(e,l,2,d->xn,d->v,schedule,separate);
   }
   gllm_decode_barrier(e,concurrent);
+  if(cache_tail) {
+   gllm_decode_rope_kv(e,d->q,d->qr,d->k,l->k,d->v,l->v,d->sn,d->cs,0,d->kvheads,pairs,pos,interleaved,1);
+   break;
+  }
   uint32_t stride=d->kvheads*128;
   id<MTLBuffer> q=d->qr;
   if(fused_rope_kv && (l->qNorm!=nil || l->kNorm!=nil)) {
@@ -873,7 +884,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
    gllm_decode_barrier(e,concurrent);
   }
  }
- if(!fused_norm)gllm_decode_norm(e,d->x,d->outputNorm,d->xn,d->dim,1,d->eps);
+ if(!fused_norm && need_output)gllm_decode_norm(e,d->x,d->outputNorm,d->xn,d->dim,1,d->eps);
  if(logits!=NULL || next!=NULL) {
   gllm_decode_barrier(e,concurrent);
   if(d->outputQuant==16) {
@@ -893,7 +904,9 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   if(result.index>=(uint32_t)d->outputWeight->rows)return false;*next=result.index;
  }
  if(logits!=NULL)memcpy(logits,[d->logits contents],d->outputWeight->rows*sizeof(float));
- memcpy(residual,[d->x contents],d->dim*sizeof(float));memcpy(output,[d->xn contents],d->dim*sizeof(float));return true;
+ if(residual!=NULL)memcpy(residual,[d->x contents],d->dim*sizeof(float));
+ if(output!=NULL)memcpy(output,[d->xn contents],d->dim*sizeof(float));
+ return true;
  }
 }
 
