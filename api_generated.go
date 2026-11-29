@@ -2874,3 +2874,13 @@ func SetWebGPUForceDisabled(disabled bool) {
 func WebGPUAvailable() bool {
 	return engineimpl.WebGPUAvailable()
 }
+
+// WhisperModel is a local, text-only Whisper encoder-decoder. Model tensors
+// stored as F16 borrow the read-only checkpoint mapping.
+type WhisperModel = engineimpl.WhisperModel
+
+// OpenWhisper loads a local legacy GGML Whisper checkpoint with F32/F16 weights.
+// The container is parsed by Go. No external inference runtime is required.
+func OpenWhisper(ctx context.Context, path, language string) (*WhisperModel, error) {
+	return engineimpl.OpenWhisper(ctx, path, language)
+}
