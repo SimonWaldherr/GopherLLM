@@ -24,6 +24,8 @@ typedef struct {
 static id<MTLComputePipelineState> gllm_inkling_gate_up = nil;
 static id<MTLComputePipelineState> gllm_inkling_down = nil;
 static id<MTLComputePipelineState> gllm_inkling_reduce = nil;
+static id<MTLComputePipelineState> gllm_inkling_router_scores = nil;
+static id<MTLComputePipelineState> gllm_inkling_router_choices = nil;
 static id<MTLBuffer> gllm_inkling_x = nil;
 static id<MTLBuffer> gllm_inkling_hidden = nil;
 static id<MTLBuffer> gllm_inkling_down_out = nil;
@@ -43,9 +45,9 @@ static bool gllm_metal_init_inkling(const char* source) {
         id<MTLLibrary> lib = [gllm_device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
         [options release];
         if (lib == nil) { gllm_set_error(@"failed to compile Inkling Metal kernels", error); return false; }
-        NSString* names[] = {@"inkling_gate_up", @"inkling_down", @"inkling_reduce"};
-        id<MTLComputePipelineState> states[3] = {nil, nil, nil};
-        for (int i = 0; i < 3; ++i) {
+        NSString* names[] = {@"inkling_gate_up", @"inkling_down", @"inkling_reduce", @"inkling_router_scores", @"inkling_router_choices"};
+        id<MTLComputePipelineState> states[5] = {nil};
+        for (int i = 0; i < 5; ++i) {
             id<MTLFunction> function = [lib newFunctionWithName:names[i]];
             if (function != nil) states[i] = [gllm_device newComputePipelineStateWithFunction:function error:&error];
             [function release];
@@ -60,6 +62,8 @@ static bool gllm_metal_init_inkling(const char* source) {
         gllm_inkling_gate_up = states[0];
         gllm_inkling_down = states[1];
         gllm_inkling_reduce = states[2];
+        gllm_inkling_router_scores = states[3];
+        gllm_inkling_router_choices = states[4];
         return true;
     }
 }
@@ -106,18 +110,34 @@ static bool gllm_inkling_buffer(id<MTLBuffer>* slot, NSUInteger length) {
 }
 
 static void gllm_inkling_encode_projection(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> pipeline,
-        id<MTLBuffer> weights, NSUInteger offset, id<MTLBuffer> in, id<MTLBuffer> out, id<MTLBuffer> table,
-        const GLLMInklingParams* p, uint32_t rows) {
+        id<MTLBuffer> weights, NSUInteger offset, id<MTLBuffer> in, NSUInteger in_offset, id<MTLBuffer> out,
+        id<MTLBuffer> choices, id<MTLBuffer> table, const GLLMInklingParams* p, uint32_t rows) {
     [enc setComputePipelineState:pipeline];
     [enc setBuffer:weights offset:offset atIndex:0];
-    [enc setBuffer:in offset:0 atIndex:1];
+    [enc setBuffer:in offset:in_offset atIndex:1];
     [enc setBuffer:out offset:0 atIndex:2];
     [enc setBytes:p length:sizeof(*p) atIndex:3];
-    [enc setBuffer:gllm_inkling_choices offset:0 atIndex:4];
+    [enc setBuffer:choices offset:0 atIndex:4];
     // All function parameters need a Metal binding. Non-IQ kernels never
     // read from this address.
     [enc setBuffer:table != nil ? table : in offset:0 atIndex:5];
     [enc dispatchThreadgroups:MTLSizeMake((rows + 3) / 4, p->count * p->batch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gllm_inkling_encode_packed_experts(id<MTLComputeCommandEncoder> enc, const GLLMInklingExperts* w,
+        const GLLMInklingParams* p, id<MTLBuffer> x, NSUInteger x_offset, id<MTLBuffer> choices,
+        id<MTLBuffer> hidden, id<MTLBuffer> down, id<MTLBuffer> out, NSUInteger out_offset) {
+    gllm_inkling_encode_projection(enc, gllm_inkling_gate_up, w->gate_up, w->gate_up_offset,
+        x, x_offset, hidden, choices, w->gate_up_table, p, p->hidden);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gllm_inkling_encode_projection(enc, gllm_inkling_down, w->down, w->down_offset,
+        hidden, 0, down, choices, w->down_table, p, p->dim);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setComputePipelineState:gllm_inkling_reduce];
+    [enc setBuffer:down offset:0 atIndex:0];
+    [enc setBuffer:out offset:out_offset atIndex:1];
+    [enc setBytes:p length:sizeof(*p) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((p->dim + 127) / 128, p->batch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 static bool gllm_metal_inkling_experts(void* handle, const float* x, const GLLMInklingChoice* choices,
@@ -154,17 +174,8 @@ static bool gllm_metal_inkling_experts(void* handle, const float* x, const GLLMI
             id<MTLCommandBuffer> cb = gllm_metal_new_command_buffer();
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             if (enc == nil) return false;
-            gllm_inkling_encode_projection(enc, gllm_inkling_gate_up, w->gate_up, w->gate_up_offset,
-                gllm_inkling_x, gllm_inkling_hidden, w->gate_up_table, &p, p.hidden);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            gllm_inkling_encode_projection(enc, gllm_inkling_down, w->down, w->down_offset,
-                gllm_inkling_hidden, gllm_inkling_down_out, w->down_table, &p, p.dim);
-            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            [enc setComputePipelineState:gllm_inkling_reduce];
-            [enc setBuffer:gllm_inkling_down_out offset:0 atIndex:0];
-            [enc setBuffer:gllm_inkling_out offset:0 atIndex:1];
-            [enc setBytes:&p length:sizeof(p) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((p.dim + 127) / 128, p.batch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            gllm_inkling_encode_packed_experts(enc, w, &p, gllm_inkling_x, 0, gllm_inkling_choices,
+                gllm_inkling_hidden, gllm_inkling_down_out, gllm_inkling_out, 0);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];

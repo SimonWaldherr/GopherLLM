@@ -33,12 +33,19 @@ reduction, respectively.
 [UD-Q3_K_XL GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/07fb508609f0652b3f3b2dca32129fa2b8083260/Mainline_Support/Inkling-2-Mini-UD-Q3_K_XL.gguf_file)
 
 On Apple Silicon, build with `make build-metal` and pass `--metal` to
-the Metal binary. The hybrid path runs grouped attention projections, the
-vocabulary projection, and batches of routed prompt experts on Metal. The
-CPU handles recurrent state and single-token expert matvecs. To measure
-single-token Metal experts separately, set
-`GOPHERLLM_INKLING_METAL_DECODE_EXPERTS=1`. `--out-of-core` selects the
-CPU path.
+the Metal binary. With supported weights, attention, the KV cache, short
+convolutions, loop controls, expert routing and expert projections stay on
+the GPU throughout the prompt and decode. GopherLLM submits up to four
+prompt tokens together and submits one Metal command per generated token.
+The CPU prepares embeddings, reads the unpadded logits and samples tokens.
+Packed weights remain backed by the GGUF mapping.
+
+The resident KV and convolution budget is 768 MiB per request. Larger
+requests use the demand-grown CPU cache. If a Metal command fails after
+earlier tokens succeeded, the CPU replays those tokens before resuming.
+`GOPHERLLM_NO_INKLING_RESIDENT_PREFILL=1` keeps the CPU prompt path and
+uploads its cache once for GPU decode. `GOPHERLLM_NO_INKLING_RESIDENT=1`
+restores the previous hybrid path. `--out-of-core` selects the CPU path.
 
 ```sh
 make build-metal
@@ -64,10 +71,10 @@ streaming, and Ollama streaming separate the model's thinking from its
 visible answer. The Go generation result exposes both separately.
 [Released chat template](https://huggingface.co/thinkingmachines/Inkling-2-Mini/blob/main/chat_template.jinja)
 
-Prefill visits each layer for a chunk of prompt tokens in order, keeping
-independent attention and convolution histories for each loop pass. Each
-chunk has at most 32 tokens. The expert stage can group routed tokens by
-expert and apply the FFN convolution in position order. The vision
+CPU prefill visits each layer for up to 32 prompt tokens at a time. The
+expert stage can group routed tokens by expert and applies the FFN
+convolution in position order. Both backends keep independent attention
+and convolution histories for each loop pass. The vision
 projector, MLX layout, variable loops, and DSpark decoding remain unsupported.
 `GOPHERLLM_NO_BATCH_PREFILL=1` switches to token-by-token prefill. Prefix
 reuse is disabled for this model.
@@ -136,22 +143,37 @@ and Flash Attention in the Metal test.
 | Checkpoint | Backend | Prefill tokens/s | Decode tokens/s |
 | --- | --- | ---: | ---: |
 | IQ4_NL | GopherLLM CPU mmap | 8.46 | 6.17 |
-| IQ4_NL | GopherLLM Metal hybrid | 3.11 | 3.56 |
+| IQ4_NL | GopherLLM previous Metal hybrid | 3.11 | 3.56 |
+| IQ4_NL | GopherLLM resident Metal | 23.31 | 20.07 |
 | IQ4_NL | llama.cpp CPU with repacking | 13.26 | 4.92 |
 | IQ4_NL | llama.cpp Metal | 76.90 | 28.70 |
 | UD-Q3_K_XL | GopherLLM CPU mmap | 5.71 | 4.22 |
-| UD-Q3_K_XL | GopherLLM Metal hybrid | 3.19 | 2.35 |
+| UD-Q3_K_XL | GopherLLM previous Metal hybrid | 3.19 | 2.35 |
+| UD-Q3_K_XL | GopherLLM resident Metal | 19.76 | 17.25 |
 | UD-Q3_K_XL | llama.cpp CPU with repacking | 17.97 | 5.79 |
 | UD-Q3_K_XL | llama.cpp Metal | 65.24 | 24.84 |
 
-Both GopherLLM backends matched all 12 greedy token IDs from llama.cpp
-for each checkpoint. The CPU path was faster than the Metal hybrid on
-these two short workloads.
+The resident graph ran all 27 prompt tokens and 11 decode steps on Metal
+and matched all 12 greedy token IDs from llama.cpp for both checkpoints.
+With Metal warmup disabled, the first prefill took 10.23 s for IQ4_NL
+and 11.41 s for UD-Q3_K_XL. The following prefills took 1.13–1.16 s and
+1.36–1.37 s respectively. The three decode timings stayed within
+0.55 s for IQ4_NL and 0.65 s for UD-Q3_K_XL.
 
 The UD-Q3_K_XL CLI run on CPU also returned `Paris` with the default
 system prompt and greedy sampling. It processed 36 prompt tokens in 8.38 s
 and generated 79 tokens in 17.21 s (4.59 tokens/s), including thinking
 and control tokens.
+
+With the same 36-token CLI prompt and Metal warmup enabled, both models
+returned `Paris`. IQ4_NL generated 62 tokens in 5.06 s including prefill,
+after 10.42 s of model load and warmup. UD-Q3_K_XL generated 79 tokens in
+7.06 s including prefill, after 11.09 s of model load and warmup.
+
+In separate single-token Metal kernel tests, vector loads reduced the
+median expert layer time from 0.96 to 0.44 ms for IQ4_NL and from 0.83 to
+0.46 ms for NVFP4. These tests used synthetic packed weights at Inkling's
+2304 × 1152 expert dimensions with eight active experts.
 
 In a separate single-thread microbenchmark, decoding signs as eight bytes
 at once cut the median time for a synthetic 1152 × 2304 expert matvec by
@@ -165,6 +187,7 @@ GOMAXPROCS=8 GOPHERLLM_INKLING_TEST_MODEL=/path/to/model.gguf \
 
 GOMAXPROCS=8 GOPHERLLM_INKLING_TEST_MODEL=/path/to/model.gguf \
   GOPHERLLM_INKLING_TEST_REPEAT=3 GOPHERLLM_INKLING_TEST_METAL=1 \
+  GOPHERLLM_INKLING_TEST_RESIDENT=1 GOPHERLLM_INKLING_TEST_RESIDENT_PREFILL=1 \
   GOPHERLLM_NO_METAL_WARMUP=1 \
   go test -tags metal ./internal/engine -run '^TestInklingRealGGUF$' -count=1 -v
 ```

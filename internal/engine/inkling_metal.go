@@ -51,16 +51,25 @@ func (r *Runner) prepareInklingMetal(options LoadOptions) {
 			}
 		}
 	}
-	if metalLayers == 0 && attentionLayers == 0 && w.Output.Metal == nil {
+	if os.Getenv("GOPHERLLM_NO_INKLING_RESIDENT") != "1" {
+		w.resident = prepareInklingResident(r.config, w, canBorrow)
+	}
+	w.metalPrefill = w.resident != nil && os.Getenv("GOPHERLLM_NO_INKLING_RESIDENT_PREFILL") != "1"
+	if metalLayers == 0 && attentionLayers == 0 && w.Output.Metal == nil && w.resident == nil {
 		fmt.Fprintln(logw, "Inkling 2: no mapped tensors eligible for Metal; using CPU")
 		return
 	}
 	fmt.Fprintf(logw, "Inkling 2 Metal: %d/%d expert banks, %d/%d attention groups, vocabulary projection %t, expert decode %t\n",
-		metalLayers, len(w.Layers), attentionLayers, len(w.Layers), w.Output.Metal != nil, metalLayers > 0 && w.metalDecodeExperts)
+		metalLayers, len(w.Layers), attentionLayers, len(w.Layers), w.Output.Metal != nil, w.resident == nil && metalLayers > 0 && w.metalDecodeExperts)
+	if w.resident != nil {
+		fmt.Fprintf(logw, "Inkling 2 Metal: resident decode graph available, resident prefill %t\n", w.metalPrefill)
+	}
 	r.warmupMetalPipelines(true)
 }
 
 func releaseInklingMetalWeights(w *inklingWeights) {
+	w.resident.close()
+	w.resident = nil
 	if w.Output.Metal != nil {
 		releaseMetalWeight(w.Output.Metal)
 		w.Output.Metal = nil

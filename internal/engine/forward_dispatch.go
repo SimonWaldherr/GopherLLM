@@ -12,8 +12,7 @@ import (
 func (r *Runner) forwardTokenInto(cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) {
 	switch r.kind {
 	case loadedInkling:
-		r.forwardInklingBody(cache, buf, token, pos)
-		r.projectInklingLogits(buf, logits)
+		r.forwardInklingToken(cache, buf, token, pos, logits)
 	case loadedNemotronH:
 		ForwardNemotronHInto(r.config, r.nemotronH, cache, buf, token, pos, logits)
 	case loadedMamba2:
@@ -113,7 +112,8 @@ func (r *Runner) forwardGreedyToken(cache *KVCache, buf *DecodeBuffer, token uin
 	}
 	switch r.kind {
 	case loadedInkling:
-		r.forwardInklingBody(cache, buf, token, pos)
+		r.forwardInklingToken(cache, buf, token, pos, logits)
+		return 0, false
 	case loadedNemotronH:
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:

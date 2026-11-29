@@ -1502,8 +1502,10 @@ static void gllm_metal_release_weight(void* handle) {
 }
 #include "q8_0.h"
 #include "inkling_experts.h"
+#include "inkling_graph_moe.h"
 #include "bf16_head.h"
 #include "inkling_attention.h"
+#include "inkling_graph.h"
 #include "decode.h"
 #include "geglu.h"
 
@@ -1920,6 +1922,268 @@ func MatvecInklingExperts(w *InklingExperts, x []float32, batch, expertsUsed int
 		(*C.float)(unsafe.Pointer(&out[0])))
 	runtime.KeepAlive(w)
 	return bool(ok)
+}
+
+//go:embed inkling_graph.metal
+var inklingGraphSource string
+
+//go:embed inkling_graph_attention.metal
+var inklingGraphAttentionSource string
+
+//go:embed inkling_graph_residual.metal
+var inklingGraphResidualSource string
+
+var inklingGraphInit = sync.OnceValue(func() bool {
+	if !inklingExpertsInit() {
+		return false
+	}
+	source := C.CString(inklingGraphSource + "\n" + inklingGraphAttentionSource + "\n" + inklingGraphResidualSource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_ig_init(source))
+})
+
+type InklingGraphConfig struct {
+	Dim, Heads, KVHeads, HeadDim, RelDim, ConvWidth, Window int
+	Layers, LoopStart, LoopEnd, LoopCount, BlockSize        int
+	Hidden, Experts, TopK, Vocab                            int
+	Epsilon, QKClip, RelClip                                float32
+}
+
+type InklingGraphLayer struct {
+	Matrices                      [9]*Weight
+	MatrixTypes                   [9]uint32
+	Controls                      [12]*Weight
+	Local                         bool
+	Extent                        int
+	Vectors                       []float32
+	Offsets                       [14]uint32
+	Experts                       *InklingExperts
+	Router, Correction, GateScale []float32
+	DownScale                     []float32
+	Scale                         float32
+}
+
+type InklingGraph struct {
+	ptr    unsafe.Pointer
+	cfg    InklingGraphConfig
+	visits int
+	ready  int
+	// The native graph borrows these Go-owned handles. Hold references
+	// until the graph is released, including while encoding a command.
+	weights []*Weight
+	banks   []*InklingExperts
+}
+
+func PrepareInklingF32(data []float32, rows, cols int, borrow bool) *Weight {
+	if rows <= 0 || cols <= 0 || rows > math.MaxInt32 || cols > math.MaxInt32/4 ||
+		len(data)%cols != 0 || len(data)/cols != rows || !inklingGraphInit() {
+		return nil
+	}
+	ptr := C.gllm_ig_f32_weight(unsafe.Pointer(&data[0]), C.size_t(len(data)*4), C.uint32_t(rows), C.uint32_t(cols), C.bool(borrow))
+	if ptr == nil {
+		return nil
+	}
+	w := &Weight{ptr: ptr, rows: rows, cols: cols}
+	runtime.SetFinalizer(w, Release)
+	return w
+}
+
+func inklingGraphProjection(typ uint32) bool {
+	switch typ {
+	case 0, 8, 12, 13, 14, 30:
+		return true
+	}
+	return false
+}
+
+func NewInklingGraph(cfg InklingGraphConfig, head *Weight, headType uint32, finalWeights []float32) *InklingGraph {
+	if head == nil || head.ptr == nil || !inklingGraphProjection(headType) ||
+		cfg.Dim <= 0 || cfg.Dim > 16384 || cfg.Heads <= 0 || cfg.Heads > 256 || cfg.KVHeads <= 0 ||
+		cfg.Heads%cfg.KVHeads != 0 || cfg.HeadDim <= 0 || cfg.HeadDim > 256 || cfg.RelDim <= 0 || cfg.RelDim > 256 ||
+		cfg.ConvWidth < 2 || cfg.ConvWidth > 64 || cfg.Window <= 0 || cfg.Window > math.MaxInt32 ||
+		cfg.Layers <= 0 || cfg.Layers > 512 || cfg.LoopStart <= 0 || cfg.LoopStart >= cfg.LoopEnd ||
+		cfg.LoopEnd > cfg.Layers || cfg.LoopCount <= 0 || cfg.LoopCount > 512 || cfg.BlockSize <= 0 ||
+		cfg.BlockSize > cfg.Layers || cfg.LoopStart%cfg.BlockSize != 0 ||
+		cfg.Hidden <= 0 || cfg.Hidden > 32768 || cfg.Experts <= 0 || cfg.Experts > 4096 ||
+		cfg.TopK <= 0 || cfg.TopK > 32 || cfg.TopK > cfg.Experts ||
+		cfg.Vocab <= 0 || cfg.Vocab > head.rows || cfg.Dim != head.cols || len(finalWeights) != 2*cfg.Dim ||
+		!(cfg.Epsilon > 0 && cfg.QKClip > 0 && cfg.RelClip > 0) || !inklingGraphInit() {
+		return nil
+	}
+	visits := cfg.Layers + (cfg.LoopCount-1)*(cfg.LoopEnd-cfg.LoopStart)
+	if visits > 512 {
+		return nil
+	}
+	p := C.GLLMInklingGraphConfig{
+		dim: C.uint32_t(cfg.Dim), heads: C.uint32_t(cfg.Heads), kv_heads: C.uint32_t(cfg.KVHeads),
+		head_dim: C.uint32_t(cfg.HeadDim), rel_dim: C.uint32_t(cfg.RelDim), conv_width: C.uint32_t(cfg.ConvWidth),
+		window: C.uint32_t(cfg.Window), layers: C.uint32_t(cfg.Layers), loop_start: C.uint32_t(cfg.LoopStart),
+		loop_end: C.uint32_t(cfg.LoopEnd), loop_count: C.uint32_t(cfg.LoopCount), block_size: C.uint32_t(cfg.BlockSize),
+		hidden: C.uint32_t(cfg.Hidden), experts: C.uint32_t(cfg.Experts), top_k: C.uint32_t(cfg.TopK),
+		vocab: C.uint32_t(cfg.Vocab), epsilon: C.float(cfg.Epsilon), qk_clip: C.float(cfg.QKClip), rel_clip: C.float(cfg.RelClip),
+	}
+	ptr := C.gllm_ig_new(&p, head.ptr, C.uint32_t(headType), inklingFloatPtr(finalWeights))
+	if ptr == nil {
+		return nil
+	}
+	g := &InklingGraph{ptr: ptr, cfg: cfg, visits: visits, weights: []*Weight{head}}
+	runtime.SetFinalizer(g, ReleaseInklingGraph)
+	return g
+}
+
+func inklingFloatPtr(v []float32) *C.float {
+	if len(v) == 0 {
+		return nil
+	}
+	return (*C.float)(unsafe.Pointer(&v[0]))
+}
+
+func (g *InklingGraph) SetLayer(index int, layer InklingGraphLayer) bool {
+	if g == nil || g.ptr == nil || index != g.ready || index >= g.cfg.Layers {
+		return false
+	}
+	c := g.cfg
+	nq, nk := c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
+	taps := c.KVHeads * c.ConvWidth
+	qCols := [9]int{c.Dim, c.Dim, c.Dim, c.Dim, c.Dim, c.Dim, nq, c.Dim, c.Dim}
+	qRows := [9]int{nq, nk, nk, c.Heads * c.RelDim, c.Heads, nq, c.Dim, taps, taps}
+	controlled := c.LoopCount > 1 && index >= c.LoopStart && index < c.LoopEnd
+	if layer.Extent <= 0 || layer.Extent > math.MaxInt32/c.RelDim || layer.Experts == nil || layer.Experts.ptr == nil ||
+		layer.Experts.dim != c.Dim || layer.Experts.hidden != c.Hidden || layer.Experts.experts != c.Experts ||
+		len(layer.Router) != c.Dim*c.Experts ||
+		(len(layer.Correction) != 0 && len(layer.Correction) != c.Experts) ||
+		(len(layer.GateScale) != 0 && len(layer.GateScale) != c.Experts) ||
+		(len(layer.DownScale) != 0 && len(layer.DownScale) != c.Experts) ||
+		!(layer.Scale > 0) || math.IsInf(float64(layer.Scale), 0) {
+		return false
+	}
+	lengths := [14]int{nq, c.Heads * c.RelDim, c.RelDim * layer.Extent,
+		nk * c.ConvWidth, nk * c.ConvWidth, c.Dim * c.ConvWidth, c.Dim * c.ConvWidth, c.Dim, c.Dim, c.Dim,
+		3 * c.Dim, c.Dim, c.Dim, 4 * c.Dim}
+	if layer.Local {
+		lengths[10] = c.Dim
+	}
+	for i, n := range lengths {
+		offset := layer.Offsets[i]
+		if offset == math.MaxUint32 && (i == 10 || (i == 13 && !controlled)) {
+			continue
+		}
+		if n > len(layer.Vectors) || uint64(offset) > uint64(len(layer.Vectors)-n) {
+			return false
+		}
+	}
+	var matrices [9]unsafe.Pointer
+	for i, w := range layer.Matrices {
+		if layer.Local && i >= 7 {
+			continue
+		}
+		if w == nil || w.ptr == nil || w.cols != qCols[i] || w.rows != qRows[i] || !inklingGraphProjection(layer.MatrixTypes[i]) {
+			return false
+		}
+		matrices[i] = w.ptr
+	}
+	var controls [12]unsafe.Pointer
+	if controlled {
+		for i := 0; i < 12; i += 3 {
+			d, gain, forget := layer.Controls[i], layer.Controls[i+1], layer.Controls[i+2]
+			if d == nil || d.ptr == nil || gain == nil || gain.ptr == nil || forget == nil || forget.ptr == nil ||
+				d.cols != 2*c.Dim || gain.cols != d.rows || forget.cols != d.rows || gain.rows != c.Dim || forget.rows != c.Dim {
+				return false
+			}
+			controls[i], controls[i+1], controls[i+2] = d.ptr, gain.ptr, forget.ptr
+		}
+	}
+	ok := C.gllm_ig_layer(g.ptr, C.uint32_t(index), &matrices[0],
+		(*C.uint32_t)(unsafe.Pointer(&layer.MatrixTypes[0])), &controls[0],
+		C.bool(layer.Local), C.uint32_t(layer.Extent), inklingFloatPtr(layer.Vectors), C.size_t(len(layer.Vectors)),
+		(*C.uint32_t)(unsafe.Pointer(&layer.Offsets[0])), layer.Experts.ptr, inklingFloatPtr(layer.Router),
+		inklingFloatPtr(layer.Correction), inklingFloatPtr(layer.GateScale), inklingFloatPtr(layer.DownScale), C.float(layer.Scale))
+	if !bool(ok) {
+		return false
+	}
+	g.weights = append(g.weights, layer.Matrices[:]...)
+	g.weights = append(g.weights, layer.Controls[:]...)
+	g.banks = append(g.banks, layer.Experts)
+	g.ready++
+	return true
+}
+
+func ReleaseInklingGraph(g *InklingGraph) {
+	if g == nil || g.ptr == nil {
+		return
+	}
+	C.gllm_ig_release(g.ptr)
+	g.ptr, g.weights, g.banks = nil, nil, nil
+	runtime.SetFinalizer(g, nil)
+}
+
+type InklingGraphState struct {
+	ptr unsafe.Pointer
+	g   *InklingGraph
+}
+
+func (g *InklingGraph) NewState(length, next int) *InklingGraphState {
+	if g == nil || g.ptr == nil || g.ready != g.cfg.Layers || next < 0 || next >= length || length > math.MaxInt32 {
+		return nil
+	}
+	ptr := C.gllm_ig_state_new(g.ptr, C.uint32_t(length), C.uint32_t(next))
+	if ptr == nil {
+		return nil
+	}
+	s := &InklingGraphState{ptr: ptr, g: g}
+	runtime.SetFinalizer(s, (*InklingGraphState).Close)
+	return s
+}
+
+func (s *InklingGraphState) Upload(visit int, key, value, conv []float32) bool {
+	if s == nil || s.ptr == nil || visit < 0 || visit >= s.g.visits || len(key) != len(value) {
+		return false
+	}
+	width := s.g.cfg.KVHeads * s.g.cfg.HeadDim
+	if len(key)%width != 0 || len(key)/width > math.MaxInt32 || len(conv) > math.MaxInt32 {
+		return false
+	}
+	ok := C.gllm_ig_upload(s.ptr, C.uint32_t(visit), inklingFloatPtr(key), inklingFloatPtr(value), C.uint32_t(len(key)/width),
+		inklingFloatPtr(conv), C.uint32_t(len(conv)))
+	runtime.KeepAlive(s)
+	return bool(ok)
+}
+
+func (s *InklingGraphState) Step(pos int, tau float32, embedding, logits []float32) bool {
+	if s == nil || s.ptr == nil || s.g.ptr == nil || pos < 0 || pos > math.MaxInt32 || len(embedding) != s.g.cfg.Dim || len(logits) < s.g.cfg.Vocab {
+		return false
+	}
+	ok := C.gllm_ig_step(s.g.ptr, s.ptr, C.uint32_t(pos), C.float(tau), inklingFloatPtr(embedding), inklingFloatPtr(logits))
+	runtime.KeepAlive(s)
+	return bool(ok)
+}
+
+// InklingGraphPrefillChunk bounds both the staged input and command size.
+const InklingGraphPrefillChunk = int(C.GLLM_INKLING_PREFILL_CHUNK)
+
+// Prefill advances a contiguous prompt slice and optionally reads the final
+// position's logits or normalized hidden state. Omit both outputs when the
+// next prompt chunk only needs this chunk's recurrent state.
+func (s *InklingGraphState) Prefill(pos int, taus, embeddings, logits, hidden []float32) bool {
+	count := len(taus)
+	if s == nil || s.ptr == nil || s.g.ptr == nil || pos < 0 || pos > math.MaxInt32 ||
+		count == 0 || count > InklingGraphPrefillChunk || len(embeddings) != count*s.g.cfg.Dim ||
+		(len(logits) != 0 && len(logits) < s.g.cfg.Vocab) || (len(hidden) != 0 && len(hidden) < s.g.cfg.Dim) {
+		return false
+	}
+	ok := C.gllm_ig_prefill(s.g.ptr, s.ptr, C.uint32_t(pos), C.uint32_t(count), inklingFloatPtr(taus),
+		inklingFloatPtr(embeddings), inklingFloatPtr(logits), inklingFloatPtr(hidden))
+	runtime.KeepAlive(s)
+	return bool(ok)
+}
+
+func (s *InklingGraphState) Close() {
+	if s == nil || s.ptr == nil {
+		return
+	}
+	C.gllm_ig_state_release(s.ptr)
+	s.ptr, s.g = nil, nil
+	runtime.SetFinalizer(s, nil)
 }
 
 type LittleBitScaleKind uint32

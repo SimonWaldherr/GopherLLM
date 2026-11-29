@@ -1,6 +1,9 @@
 package engine
 
-import "math"
+import (
+	"context"
+	"math"
+)
 
 const inklingResidualEpsilon = 1e-6
 
@@ -14,9 +17,11 @@ type inklingVisitCache struct {
 
 type inklingCache struct {
 	visits []inklingVisitCache
+	decode inklingDecode
 }
 
 func (r *Runner) inklingWorkspace(cacheLen int) (*KVCache, *DecodeBuffer) {
+	releaseInklingDecode(r.workspaceCache)
 	if r.workspaceBuf == nil {
 		cfg := r.config
 		r.workspaceBuf = NewDecodeBuffer(cfg, cfg.HeadDim, cfg.NKVHeads, cfg.ValueDim)
@@ -241,6 +246,10 @@ func projectInklingAttention(layer *inklingLayer, sharedInput bool, buf *DecodeB
 	if inklingMetalAttention(layer.MetalAttention, sharedInput, buf) {
 		return
 	}
+	projectInklingAttentionCPU(layer, sharedInput, buf)
+}
+
+func projectInklingAttentionCPU(layer *inklingLayer, sharedInput bool, buf *DecodeBuffer) {
 	s := &buf.inkling
 	query, key, value := s.inputs[0], s.inputs[1], s.inputs[2]
 	q8 := useQ8Activations.Load()
@@ -271,7 +280,7 @@ func inklingLayerForward(cfg Config, w *inklingWeights, layer *inklingLayer, phy
 	cur []float32, blocks [][]float32, blockCount int, withMessages bool, logScale float32, buf *DecodeBuffer) int {
 	count := inklingLayerPrepareFFN(cfg, w, layer, physical, pos, maxLen, visit, cur, blocks, blockCount, withMessages, logScale, buf)
 	ffn := buf.inkling.inputs[0]
-	if !w.metalDecodeExperts || !inklingMetalExperts(layer.MetalExperts, layer.MoE, ffn, buf) {
+	if w.resident != nil || !w.metalDecodeExperts || !inklingMetalExperts(layer.MetalExperts, layer.MoE, ffn, buf) {
 		sparseMoEForward(layer.MoE, ffn, buf)
 	}
 	inklingLayerFinishFFN(w, layer, visit, cfg.NKVHeads*cfg.HeadDim, pos, cur, buf.Proj)
@@ -310,7 +319,11 @@ func inklingLayerPrepareFFN(cfg Config, w *inklingWeights, layer *inklingLayer, 
 			rmsNormInto(s.inputs[i], norms[i], cfg.RMSNormEps, &s.inputs[i])
 		}
 	}
-	projectInklingAttention(layer, layer.SWA && !withMessages, buf)
+	if w.resident != nil {
+		projectInklingAttentionCPU(layer, layer.SWA && !withMessages, buf)
+	} else {
+		projectInklingAttention(layer, layer.SWA && !withMessages, buf)
+	}
 
 	window, tau := maxLen, logScale
 	var tapsK, tapsV []float32
@@ -415,6 +428,23 @@ func (r *Runner) forwardInklingBody(cache *KVCache, buf *DecodeBuffer, token uin
 		step(i, false)
 	}
 	r.finishInklingBody(buf, buf.X, s.blocks[bank][:count])
+}
+
+func (r *Runner) forwardInklingToken(cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) bool {
+	resident, _ := r.forwardInklingTokenContext(context.Background(), cache, buf, token, pos, logits)
+	return resident
+}
+
+func (r *Runner) forwardInklingTokenContext(ctx context.Context, cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if resident, err := r.tryInklingResident(ctx, cache, buf, token, pos, logits); resident || err != nil {
+		return resident, err
+	}
+	r.forwardInklingBody(cache, buf, token, pos)
+	r.projectInklingLogits(buf, logits)
+	return false, nil
 }
 
 func (w *inklingWeights) positionScale(pos int) float32 {

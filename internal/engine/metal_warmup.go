@@ -54,6 +54,7 @@ func (r *Runner) warmupMetalPipelines(useMetal bool) {
 	prefill := r.prefillBatchedAt
 	if r.kind == loadedInkling {
 		prefill = r.prefillInklingAt
+		defer releaseInklingDecode(cache)
 	}
 	if err := prefill(context.Background(), cache, buf, tokens, 0, &logits); err == nil {
 		r.forwardTokenInto(cache, buf, tokens[0], warmupTokens, &logits)

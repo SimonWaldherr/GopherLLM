@@ -26,6 +26,8 @@ type inklingWeights struct {
 	QKClip, RelativeClip, SituBeta, SituLinearBeta, ExpertScale float32
 	LogScaleAlpha, LogitSoftcap                                 float32
 	metalDecodeExperts                                          bool
+	resident                                                    *inklingResidentGraph
+	metalPrefill                                                bool
 }
 
 type inklingLayer struct {

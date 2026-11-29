@@ -219,15 +219,21 @@ func runInklingRealGGUF(t *testing.T, r *Runner, prompt []uint32, reference *os.
 	t.Helper()
 	const steps = 12
 	cache, buf := r.generationWorkspace(len(prompt) + steps)
+	defer releaseInklingDecode(cache)
+	requireResident := os.Getenv("GOPHERLLM_INKLING_TEST_RESIDENT") == "1"
 	start := time.Now()
 	if err := r.prefillInklingAt(context.Background(), cache, buf, prompt, 0, &buf.Logits); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("prefill %d tokens in %s, KV and convolution storage %d bytes", len(prompt), time.Since(start), kvCacheStorageBytes(cache))
+	prefilled := cache.inkling.decode.prefilled()
+	if os.Getenv("GOPHERLLM_INKLING_TEST_RESIDENT_PREFILL") == "1" && prefilled != len(prompt) {
+		t.Fatalf("resident Metal prefilled %d of %d tokens: %s", prefilled, len(prompt), MetalError())
+	}
+	t.Logf("prefill %d tokens in %s (%d resident Metal), CPU KV and convolution storage %d bytes", len(prompt), time.Since(start), prefilled, kvCacheStorageBytes(cache))
 	var generated strings.Builder
 	referenceLogits := make([]float32, r.config.VocabSize)
-	evaluated := 0
-	var decodeTime, outputTime time.Duration
+	evaluated, resident := 0, 0
+	var decodeTime time.Duration
 	for i := 0; i < steps; i++ {
 		for _, logit := range buf.Logits {
 			if !finite32(logit) {
@@ -265,13 +271,15 @@ func runInklingRealGGUF(t *testing.T, r *Runner, prompt []uint32, reference *os.
 		}
 		if i+1 < steps {
 			start = time.Now()
-			r.forwardInklingBody(cache, buf, next, len(prompt)+i)
+			if r.forwardInklingToken(cache, buf, next, len(prompt)+i, &buf.Logits) {
+				resident++
+			}
 			decodeTime += time.Since(start)
-			start = time.Now()
-			r.projectInklingLogits(buf, &buf.Logits)
-			outputTime += time.Since(start)
 			evaluated++
 		}
 	}
-	t.Logf("decode %d steps in %s (output projection %s): %q", evaluated, decodeTime+outputTime, outputTime, generated.String())
+	if requireResident && (evaluated != steps-1 || resident != evaluated) {
+		t.Fatalf("resident Metal executed %d of %d steps: %s", resident, evaluated, MetalError())
+	}
+	t.Logf("decode %d steps in %s (%d resident Metal): %q", evaluated, decodeTime, resident, generated.String())
 }

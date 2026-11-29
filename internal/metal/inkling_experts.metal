@@ -12,6 +12,64 @@ struct InklingExpertChoice {
     float weight, gate_up_scale, down_scale;
 };
 
+struct InklingRouterParams {
+    uint dim, experts, count;
+    float scale;
+};
+
+kernel void inkling_router_scores(const device float* weights [[buffer(0)]],
+    const device float* input [[buffer(1)]], device float* scores [[buffer(2)]],
+    constant InklingRouterParams& p [[buffer(3)]], uint group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint expert = group * 4 + simd;
+    if (expert >= p.experts) return;
+    const device float* row = weights + ulong(expert) * p.dim;
+    float dot = 0.0f;
+    for (uint i = lane; i < p.dim; i += 32) dot += row[i] * input[i];
+    float logit = simd_sum(dot);
+    if (lane == 0) {
+        float e = precise::exp(-abs(logit));
+        scores[expert] = (logit >= 0.0f ? 1.0f : e) / (1.0f + e);
+    }
+}
+
+kernel void inkling_router_choices(const device float* weights [[buffer(0)]],
+    const device float* scores [[buffer(1)]], device InklingExpertChoice* choices [[buffer(2)]],
+    constant InklingRouterParams& p [[buffer(3)]]) {
+    const device float* correction = weights + ulong(p.experts) * p.dim;
+    const device float* gate_scales = correction + p.experts;
+    const device float* down_scales = gate_scales + p.experts;
+    uint indices[32];
+    float ranking[32];
+    for (uint i = 0; i < p.count; ++i) {
+        indices[i] = i;
+        ranking[i] = scores[i] + correction[i];
+    }
+    // Match the CPU selection exactly, including rank order and ties. The
+    // correction participates in selection only, never in mixture weights.
+    uint minimum = 0;
+    for (uint i = 1; i < p.count; ++i) {
+        if (ranking[i] < ranking[minimum]) minimum = i;
+    }
+    for (uint i = p.count; i < p.experts; ++i) {
+        float score = scores[i] + correction[i];
+        if (!(score > ranking[minimum])) continue;
+        indices[minimum] = i;
+        ranking[minimum] = score;
+        minimum = 0;
+        for (uint j = 1; j < p.count; ++j) {
+            if (ranking[j] < ranking[minimum]) minimum = j;
+        }
+    }
+    float sum = 0.0f;
+    for (uint i = 0; i < p.count; ++i) sum += scores[indices[i]];
+    float inverse = 1.0f / (sum + 1e-20f);
+    for (uint i = 0; i < p.count; ++i) {
+        uint expert = indices[i];
+        choices[i] = {expert, i, (scores[expert] * inverse) * p.scale, gate_scales[expert], down_scales[expert]};
+    }
+}
+
 // GGUF blocks store their binary16 scales little-endian. Expert planes and
 // quantized blocks need not start at an aligned half address.
 static inline float read_scale(const device uchar* p) {
@@ -23,9 +81,17 @@ constant char iq4_nl_values[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+static inline float4 iq4_nl_lookup(uchar4 code) {
+    return float4(iq4_nl_values[code.x], iq4_nl_values[code.y], iq4_nl_values[code.z], iq4_nl_values[code.w]);
+}
+
 constant char fp4_doubled_values[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
+
+static inline float4 nvfp4_lookup(uchar4 code) {
+    return float4(fp4_doubled_values[code.x], fp4_doubled_values[code.y], fp4_doubled_values[code.z], fp4_doubled_values[code.w]);
+}
 
 // Half the E4M3 scale pairs with the doubled E2M1 codebook above. GGUF
 // treats the reserved positive NaN code as zero.
@@ -124,18 +190,32 @@ static inline float packed_row_dot(const device uchar* row, const device float* 
             acc += read_scale(block) * float(as_type<char>(block[2 + lane])) * x[i];
         }
     } else if (type == 20) { // IQ4_NL
-        for (uint i = lane; i < cols; i += 32) {
-            const device uchar* block = row + (i / 32) * 18;
-            uint q = (block[2 + lane % 16] >> (4 * (lane / 16))) & 15;
-            acc += read_scale(block) * float(iq4_nl_values[q]) * x[i];
+        // Four lanes consume one block. Each lane loads four packed bytes
+        // and the two corresponding activation vectors, then scales once.
+        // 18-byte blocks alternate between aligned and unaligned addresses.
+        const uint quarter = lane & 3u;
+        const device float4* x4 = reinterpret_cast<const device float4*>(x);
+        for (uint b = lane / 4; b < cols / 32; b += 8) {
+            const device uchar* block = row + b * 18;
+            uchar4 packed = *reinterpret_cast<const device packed_uchar4*>(block + 2 + quarter * 4);
+            float4 lo = iq4_nl_lookup(packed & uchar4(15));
+            float4 hi = iq4_nl_lookup(packed >> uchar4(4));
+            uint input = b * 8 + quarter;
+            acc += read_scale(block) * (dot(lo, x4[input]) + dot(hi, x4[input + 4]));
         }
     } else if (type == 40) { // NVFP4
-        for (uint i = lane; i < cols; i += 32) {
-            const device uchar* block = row + (i / 64) * 36;
-            uint subgroup = (i % 64) / 16;
-            uint packed = block[4 + subgroup * 8 + lane % 8];
-            uint q = (packed >> (4 * ((lane / 8) % 2))) & 15;
-            acc += read_nvfp4_scale(block[subgroup]) * float(fp4_doubled_values[q]) * x[i];
+        // Two lanes share a UE4M3 scale and cover both nibble halves of
+        // their 16-weight subgroup. Four such groups make a 64-weight block.
+        const uint pair_lane = lane & 1u;
+        const device float4* x4 = reinterpret_cast<const device float4*>(x);
+        for (uint group = lane / 2; group < cols / 16; group += 16) {
+            const device uchar* block = row + (group / 4) * 36;
+            const uint subgroup = group & 3u;
+            uchar4 packed = *reinterpret_cast<const device packed_uchar4*>(block + 4 + subgroup * 8 + pair_lane * 4);
+            float4 lo = nvfp4_lookup(packed & uchar4(15));
+            float4 hi = nvfp4_lookup(packed >> uchar4(4));
+            uint input = group * 4 + pair_lane;
+            acc += read_nvfp4_scale(block[subgroup]) * (dot(lo, x4[input]) + dot(hi, x4[input + 2]));
         }
     } else if (type == 17 || type == 18 || type == 21 || type == 22) {
         uint stride = type == 17 ? 74 : type == 18 ? 98 : type == 21 ? 110 : 82;

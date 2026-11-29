@@ -14,6 +14,24 @@ type inklingPromptToken struct {
 }
 
 func (r *Runner) prefillInklingAt(ctx context.Context, cache *KVCache, buf *DecodeBuffer, tokens []uint32, startPos int, logits *[]float32) error {
+	if len(tokens) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.inkling.metalPrefill {
+		if handled, err := r.tryPrefillInklingResident(ctx, cache, buf, tokens, startPos, logits); handled || err != nil {
+			return err
+		}
+	}
+	if err := r.restoreInklingDecode(ctx, cache, buf); err != nil {
+		return err
+	}
+	return r.prefillInklingCPU(ctx, cache, buf, tokens, startPos, logits)
+}
+
+func (r *Runner) prefillInklingCPU(ctx context.Context, cache *KVCache, buf *DecodeBuffer, tokens []uint32, startPos int, logits *[]float32) error {
 	w := &r.inkling
 	blockCount := (len(w.Layers) + w.BlockSize - 1) / w.BlockSize
 	bytesPerToken := 4*int64(r.config.Dim)*int64(2*blockCount+5) + 48*int64(blockCount)
@@ -66,7 +84,7 @@ func (r *Runner) forwardInklingChunk(ctx context.Context, cache *KVCache, buf *D
 		}
 		layer := &w.Layers[physical]
 		stateCache := &cache.inkling.visits[visit]
-		metalGrouped := groupExperts && inklingMetalExpertsPrefillReady(layer.MetalExperts, layer.MoE, len(prompt))
+		metalGrouped := groupExperts && w.resident == nil && inklingMetalExpertsPrefillReady(layer.MetalExperts, layer.MoE, len(prompt))
 		grouped := metalGrouped || groupExperts && moePrefillReady(layer.MoE, len(prompt))
 		if grouped {
 			reuseBatchViews(&s.inputData, &s.promptInputs, len(prompt), cfg.Dim)

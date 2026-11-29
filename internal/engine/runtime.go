@@ -166,6 +166,9 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	}
 	cacheLen := generationCacheLen(r.config.MaxSeqLen, len(tokens), options.MaxTokens)
 	cache, buf := r.generationChatWorkspace(cacheLen, mtpDraftTokens > 0)
+	if r.kind == loadedInkling {
+		defer releaseInklingDecode(cache)
+	}
 	defer releaseTransientMetalCache(buf, cache, r.workspaceCache)
 	if r.kind == loadedQwen35 && mtpDraftTokens == 0 && options.PromptLookupTokens == 0 {
 		// Serial requests need neither a recurrent verification checkpoint nor
@@ -372,7 +375,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 				logits = logits[:0]
 			}
 			var batchLogits *[]float32
-			if !greedyFastPath {
+			if !greedyFastPath || r.kind == loadedInkling {
 				batchLogits = &logits
 			}
 			var prefillErr error
@@ -405,7 +408,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 				}
 			}
 		}
-		if greedyFastPath {
+		if greedyFastPath && r.kind != loadedInkling {
 			if next, ok := r.greedyOutputToken(buf, recent, options.Sampler.RepeatPenalty, &logits); ok {
 				initialNextToken = next
 				haveInitialNextToken = true
@@ -732,6 +735,13 @@ decode:
 			}
 		}
 		if mtpDraftTokens == 0 {
+			if r.kind == loadedInkling {
+				if _, err := r.forwardInklingTokenContext(ctx, cache, buf, token, pos, &logits); err != nil {
+					return buildResult(), err
+				}
+				pos++
+				continue
+			}
 			var serialBegan time.Time
 			if options.PromptLookupTokens > 0 {
 				serialBegan = time.Now()
