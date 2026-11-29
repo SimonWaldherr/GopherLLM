@@ -16,6 +16,8 @@ they are not a current cross-model leaderboard or additive speedups.
 - [Environment variables](../README.md#environment-variables)
 
 For complete recent experiments with raw data and reproduction commands, see
+[the llama.cpp decoder comparison](../benchmarks/metal/decoder-comparison.md),
+[Metal optimization experiments](../benchmarks/metal/optimization-experiments.md),
 [Ministral/Voxtral KV lifetime and memory on a 32-GiB Mac](../benchmarks/metal/mac-model-memory-2026-10-31.md),
 [Ministral Metal decoding](../benchmarks/metal/ministral-decode.md),
 [Core ML embeddings](../benchmarks/coreml/README.md), and
@@ -171,15 +173,46 @@ For complete recent experiments with raw data and reproduction commands, see
   Set `GOPHERLLM_METAL_GEMMA_PARALLEL_ARGMAX=0` for comparison. See the
   [model priorities and measured changes](../benchmarks/metal/model-priorities-2026-10.md)
   for memory savings, raw measurements and the rejected Q4 prefill candidate.
-- Prefill batches of at least 16 tokens use 32×32 tiled Q4_K/Q6_K/Q8_0
-  matrix kernels with Metal SIMD-group matrix multiply-accumulate and float32
-  operands. Weights are decoded into shared tiles without expanding the model.
-  Sixteen-wide reduction tiles reuse their storage for the output tile, cutting
-  threadgroup memory from 8 to 4 KiB.
+- Prefill batches of at least 16 tokens use tiled Q4_K/Q6_K/Q8_0 matrix
+  kernels with Metal SIMD-group matrix multiply-accumulate and float32
+  operands. Aligned shapes can reuse each decoded weight tile across 64
+  tokens and store output directly. Other shapes use the 32-token kernel
+  with masked edges. Both use sixteen-wide reduction tiles. The 32- and
+  64-token kernels use 4 and 6 KiB of threadgroup memory, respectively.
   Smaller batches and unavailable pipelines retain the previous kernels.
   Contracting Q4_K down projections now also participate in the complete
   GPU-resident FFN. This covers the half of Ministral Q4_K_M layers that
   previously missed FFN fusion because their down projection was not Q6_K.
+  Apple's compute guidance describes how the grid, threadgroup occupancy and
+  synchronization affect throughput. The upstream ggml Metal matrix kernel
+  also stages packed weights for reuse across prompt rows.
+  [Apple GPU compute guidance](https://developer.apple.com/videos/play/wwdc2022/10159/) ·
+  [ggml quantized Metal matrix kernel](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-metal/kernels/mul_mm.metal)
+  On M2 Max, `BenchmarkMetalWholePrefillModel` at 256 tokens measured
+  413 → 329 ms for Ministral 3 3B Q4_K_M and 411 → 358 ms for Qwen3 4B
+  Q8_0. The figures average three warmed transformer-body submissions
+  per build without the output projection. A 64-token checkpoint parity
+  test kept the same greedy choice, with relative logit L2 error below
+  `6e-6` against the mixed CPU/GPU reference for both models.
+  Full wide tiles now omit the input masks that the host has already
+  checked. In an isolated build-to-build ABBA at 256 tokens this reduced
+  the warmed body time from 335.37 to 325.78 ms on Ministral and from
+  365.40 to 342.36 ms on Qwen. The checkpoint tests also exercised
+  offset and tail chunks with the masked kernel.
+- The dense Q8_0 decoder fuses the gate and up projections with SiLU and
+  reuses the FP32 input vectors. On the M2 Max with Qwen3 4B Q8_0, an A/B
+  of six warmed 64-step full-logit samples per mode at depth 160 measured
+  medians of 65.54 and 66.44 decode tokens/s. All 151,936 logits at the final
+  step were bit-identical across both modes. Set
+  `GOPHERLLM_METAL_DENSE_FUSED_GATE=0` to use separate projections.
+- Dense decode fuses 128-wide Q/K RMS normalization, RoPE and the current
+  K/V cache writes when the layer supplies head normalization weights.
+  One threadgroup per head keeps the normalized pair in threadgroup memory.
+  The Qwen3 4B fixed-input ABBA comparison at 64 prompt and 32 decode
+  tokens measured warm medians of 64.60 and 68.22 decode tokens/s.
+  The baseline ranged from 57.92 to 66.68 tokens/s. The fused path ranged
+  from 66.69 to 68.60. All 33 greedy selections agreed. macOS
+  reported nominal thermal state at every process boundary.
 - Eligible dense Ministral/Qwen/Llama chunks keep normalization, RoPE,
   attention, residuals and FFN intermediates on the GPU in one command buffer.
   Prefill and verification fuse each residual addition with the following
@@ -199,9 +232,45 @@ For complete recent experiments with raw data and reproduction commands, see
   three alternating before/after pairs, generating 64/32 tokens respectively.
   Cached decode medians were 978 → 1009 ms (3B) and 1435 → 1471 ms (14B).
   A follow-up with six cached samples per version measured 929 → 931 ms (3B) and
-  1582 → 1589 ms (14B), so the initial slowdown was not stable. Background-load
-  variation was present; these runs establish lower prefill time and fewer
-  weight copies, not higher decoding throughput.
+  1582 → 1589 ms (14B). Background-load variation was present.
+- From 32 positions, dense Metal prefill uses a concurrent encoder for
+  independent Q/K/V projections and FFN gate/up projections. Buffer
+  barriers order the dependent phases, including reuse of tiled attention
+  partials. Set `GOPHERLLM_METAL_CONCURRENT_PREFILL=0` to use serial
+  dispatch. [Apple Metal resource synchronization](https://developer.apple.com/documentation/metal/resource-synchronization)
+
+  On the M2 Max, alternating serial and concurrent dispatch within the
+  same build gave the following medians. The 64-token fixed-ID case
+  includes the last vocabulary projection and uses six warm samples per
+  mode. Body timings exclude the vocabulary projection and use two warm
+  benchmark averages per mode, of five submissions at 32 tokens and
+  three submissions at 256 tokens.
+
+  | Checkpoint | 32-token body, ms | 64-token prefill, tokens/s | 256-token body, ms |
+  | --- | ---: | ---: | ---: |
+  | Ministral 3 3B Q4_K_M | 77.21 → 64.33 | 603.90 → 698.34 | 313.39 → 305.27 |
+  | Qwen3 4B Q8_0 | 77.14 → 64.90 | 593.85 → 681.75 | 334.14 → 325.93 |
+
+  All 33 fixed-workload selections matched llama.cpp in each run.
+  Checkpoint parity tests also exercised appends and prefix rewrites.
+  Relative logit L2 versus the mixed CPU/GPU path stayed below `5.6e-6`
+  for Ministral and `2.1e-6` for Qwen.
+- Dense Metal prefill fuses per-head Q/K normalization, RoPE and pending
+  K/V writes. Q/K use threadgroup memory for normalized head values.
+  The fused dispatch removes one full key-shaped scratch buffer and saves
+  256 KiB for the measured 64-token chunk on both checkpoints.
+  All 33 fixed-workload selections matched llama.cpp in each ABBA run.
+  Relative logit L2 versus the mixed CPU/GPU path stayed below `5.6e-6`
+  for Ministral and `2.2e-6` for Qwen, including append and rewrite cases.
+
+  | Checkpoint | 32-token body, ms | 64-token prefill, tokens/s | 256-token body, ms |
+  | --- | ---: | ---: | ---: |
+  | Ministral 3 3B Q4_K_M | 64.46 → 64.43 | 697.59 → 699.54 | 305.41 → 305.28 |
+  | Qwen3 4B Q8_0 | 64.86 → 64.90 | 679.50 → 681.46 | 325.47 → 324.77 |
+
+  The two builds used the same sample counts and workload as the
+  concurrent-encoder sweep. Median throughput changes were under 0.3%,
+  with overlapping samples.
 - Dense Metal decode reads scheduling overrides once per token, skips shared-KV
   transfer calls and omits the second Q/K barrier when neither head is normalized.
   Auto mode measures two, four and eight SIMD groups per threadgroup for the

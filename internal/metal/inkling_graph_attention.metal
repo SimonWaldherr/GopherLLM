@@ -29,8 +29,8 @@ kernel void inkling_graph_conv(device float* x [[buffer(0)]],
 }
 
 struct InklingGraphAttentionParams {
-    uint heads, kv_heads, head_dim, rel_dim, pos, rows, window, extent;
-    float qk_clip, rel_clip, tau, epsilon;
+    uint heads, kv_heads, head_dim, rel_dim, pos, rows, window, extent, local, defer_kv;
+    float qk_clip, rel_clip, epsilon;
 };
 
 // Each SIMD group normalizes a head. Query and relative heads have learned
@@ -40,9 +40,15 @@ kernel void inkling_graph_qkv(device float* q [[buffer(0)]], device float* k [[b
         device float* v [[buffer(2)]], device float* relative [[buffer(3)]],
         const device float* q_clip [[buffer(4)]], const device float* relative_clip [[buffer(5)]],
         device float* keys [[buffer(6)]], device float* values [[buffer(7)]],
-        constant InklingGraphAttentionParams& p [[buffer(8)]],
-        uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    const ulong slot = ulong(p.pos % p.rows) * p.kv_heads * p.head_dim;
+        constant InklingGraphAttentionParams& p [[buffer(8)]], constant float* taus [[buffer(9)]],
+        uint2 work [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint group = work.x, token = work.y;
+    const uint kv_width = p.kv_heads * p.head_dim;
+    const ulong slot = ulong((p.pos + token) % p.rows) * kv_width;
+    q += ulong(token) * p.heads * p.head_dim;
+    k += ulong(token) * kv_width;
+    v += ulong(token) * kv_width;
+    relative += ulong(token) * p.heads * p.rel_dim;
     device float* head = nullptr;
     device float* cache = nullptr;
     const device float* weights = nullptr;
@@ -53,7 +59,7 @@ kernel void inkling_graph_qkv(device float* q [[buffer(0)]], device float* k [[b
     if (group < p.heads) {
         head = q + ulong(group) * dim;
         weights = q_clip + ulong(group) * dim;
-        tau = p.tau;
+        tau = p.local ? 1.0f : taus[token];
     } else if (group - p.heads < p.kv_heads) {
         ulong offset = ulong(group - p.heads) * dim;
         head = k + offset;
@@ -69,7 +75,7 @@ kernel void inkling_graph_qkv(device float* q [[buffer(0)]], device float* k [[b
         head = relative + ulong(rel_head) * dim;
         weights = relative_clip + ulong(rel_head) * dim;
         threshold = p.rel_clip;
-        tau = p.tau;
+        tau = p.local ? 1.0f : taus[token];
     }
     float ss = 0;
     for (uint j = lane; j < dim; j += 32) {
@@ -86,50 +92,80 @@ kernel void inkling_graph_qkv(device float* q [[buffer(0)]], device float* k [[b
     for (uint j = lane; j < dim; j += 32) {
         float value = head[j] * scale;
         head[j] = value;
-        if (cache != nullptr) cache[j] = value;
+        if (cache != nullptr && !p.defer_kv) cache[j] = value;
     }
 }
 
+constant bool inkling_deferred_kv [[function_constant(0)]];
+constant uint inkling_attention_parts [[function_constant(1)]];
+
 // The query-conditioned sink initializes the online softmax with one unit
 // of mass at its logit. Its value is zero, so only actual tokens enter out.
+constant uint inkling_attention_head_dim [[function_constant(2)]];
+constant uint inkling_attention_rel_dim [[function_constant(3)]];
+
 kernel void inkling_graph_attention(const device float* query [[buffer(0)]],
         const device float* relative [[buffer(1)]], const device float* bias [[buffer(2)]],
         const device float* sinks [[buffer(3)]], const device float* gate [[buffer(4)]],
         const device float* keys [[buffer(5)]], const device float* values [[buffer(6)]],
         device float* out [[buffer(7)]], constant InklingGraphAttentionParams& p [[buffer(8)]],
-        uint head [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+        const device float* pending_keys [[buffer(9), function_constant(inkling_deferred_kv)]],
+        const device float* pending_values [[buffer(10), function_constant(inkling_deferred_kv)]],
+        uint2 work [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+        uint part [[simdgroup_index_in_threadgroup]],
+        threadgroup float* partial [[threadgroup(0)]]) {
+    const uint head_dim = inkling_attention_head_dim ? inkling_attention_head_dim : p.head_dim;
+    const uint rel_dim = inkling_attention_rel_dim ? inkling_attention_rel_dim : p.rel_dim;
+    uint head = work.x, token = work.y, pos = p.pos + token;
+    query += ulong(token) * p.heads * head_dim;
+    relative += ulong(token) * p.heads * rel_dim;
+    sinks += ulong(token) * p.heads;
+    gate += ulong(token) * p.heads * head_dim;
+    out += ulong(token) * p.heads * head_dim;
     // Each lane owns up to eight output components (head_dim <= 256).
-    const ulong qbase = ulong(head) * p.head_dim;
-    const ulong rbase = ulong(head) * p.rel_dim;
-    const ulong kv_head_base = ulong(head / (p.heads / p.kv_heads)) * p.head_dim;
-    const uint kv_width = p.kv_heads * p.head_dim;
-    const uint chunks = (p.head_dim + 31) / 32;
-    const uint start = p.pos + 1 - min(p.pos + 1, min(p.rows, p.window));
-    const float scale = 1.0f / sqrt(float(p.head_dim));
+    const ulong qbase = ulong(head) * head_dim;
+    const ulong rbase = ulong(head) * rel_dim;
+    const ulong kv_head_base = ulong(head / (p.heads / p.kv_heads)) * head_dim;
+    const uint kv_width = p.kv_heads * head_dim;
+    const uint chunks = (head_dim + 31) / 32;
+    const uint span = min(pos + 1, min(p.rows, p.window));
+    const uint per_part = (span + inkling_attention_parts - 1) / inkling_attention_parts;
+    const uint start = pos + 1 - span + part * per_part;
+    const uint end = min(pos + 1, start + per_part);
+    const float scale = 1.0f / sqrt(float(head_dim));
     float q[8], numerator[8];
     for (uint j = 0; j < chunks; ++j) {
         uint col = 32 * j + lane;
-        q[j] = col < p.head_dim ? query[qbase + col] : 0;
+        q[j] = col < head_dim ? query[qbase + col] : 0;
         numerator[j] = 0;
     }
-    float peak = sinks[head];
-    float total = 1;
+    // Only the first partition contributes the sink's unit mass. The
+    // remaining partitions have no score or numerator before the first key.
+    float peak = part == 0 ? sinks[head] : -INFINITY;
+    float total = part == 0 ? 1.0f : 0.0f;
     uint slot = start % p.rows;
-    const float rel_first = lane < p.rel_dim ? relative[rbase + lane] : 0;
-    for (uint step = start; step <= p.pos; ++step) {
+    const float rel_first = lane < rel_dim ? relative[rbase + lane] : 0;
+    for (uint step = start; step < end; ++step) {
         ulong base = ulong(slot) * kv_width + kv_head_base;
         slot = slot + 1 == p.rows ? 0 : slot + 1;
+        const device float* key_row = keys + base;
+        const device float* value_row = values + base;
+        if (inkling_deferred_kv && step >= p.pos) {
+            ulong offset = ulong(step - p.pos) * kv_width + kv_head_base;
+            key_row = pending_keys + offset;
+            value_row = pending_values + offset;
+        }
         float dot = 0;
         for (uint j = 0; j < chunks; ++j) {
             uint col = 32 * j + lane;
-            if (col < p.head_dim) dot += q[j] * keys[base + col];
+            if (col < head_dim) dot += q[j] * key_row[col];
         }
         float score = simd_sum(dot) * scale;
-        uint distance = p.pos - step;
+        uint distance = pos - step;
         if (distance < p.extent) {
-            ulong bias_base = ulong(distance) * p.rel_dim;
-            float rel_dot = lane < p.rel_dim ? rel_first * bias[bias_base + lane] : 0;
-            for (uint j = 32 + lane; j < p.rel_dim; j += 32) {
+            ulong bias_base = ulong(distance) * rel_dim;
+            float rel_dot = lane < rel_dim ? rel_first * bias[bias_base + lane] : 0;
+            for (uint j = 32 + lane; j < rel_dim; j += 32) {
                 rel_dot += relative[rbase + j] * bias[bias_base + j];
             }
             score += simd_sum(rel_dot);
@@ -144,12 +180,39 @@ kernel void inkling_graph_attention(const device float* query [[buffer(0)]],
         total += weight;
         for (uint j = 0; j < chunks; ++j) {
             uint col = 32 * j + lane;
-            if (col < p.head_dim) numerator[j] = numerator[j] * rescale + weight * values[base + col];
+            if (col < head_dim) numerator[j] = numerator[j] * rescale + weight * value_row[col];
+        }
+    }
+    if (inkling_attention_parts > 1) {
+        const uint stride = head_dim + 2;
+        threadgroup float* row = partial + part * stride;
+        for (uint j = 0; j < chunks; ++j) {
+            uint col = 32 * j + lane;
+            if (col < head_dim) row[col] = numerator[j];
+        }
+        if (lane == 0) {
+            row[head_dim] = peak;
+            row[head_dim + 1] = total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (part != 0) return;
+
+        for (uint i = 1; i < inkling_attention_parts; ++i) peak = max(peak, partial[i*stride + head_dim]);
+        total = 0;
+        for (uint j = 0; j < chunks; ++j) numerator[j] = 0;
+        for (uint i = 0; i < inkling_attention_parts; ++i) {
+            row = partial + i * stride;
+            float weight = exp(row[head_dim] - peak);
+            total += weight * row[head_dim + 1];
+            for (uint j = 0; j < chunks; ++j) {
+                uint col = 32 * j + lane;
+                if (col < head_dim) numerator[j] += weight * row[col];
+            }
         }
     }
     for (uint j = 0; j < chunks; ++j) {
         uint col = 32 * j + lane;
-        if (col < p.head_dim) {
+        if (col < head_dim) {
             float g = gate[qbase + col];
             float e = exp(-abs(g));
             float sigmoid = (g >= 0 ? 1.0f : e) / (1.0f + e);

@@ -7,7 +7,9 @@ import "context"
 type inklingResidentGraph struct{}
 type inklingDecode struct{}
 
-func (*inklingDecode) prefilled() int { return 0 }
+func (*inklingDecode) prefilled() int    { return 0 }
+func (*inklingDecode) layerBatched() int { return 0 }
+func (*inklingDecode) moeBatched() int   { return 0 }
 
 func prepareInklingResident(Config, *inklingWeights, func([]byte) bool) *inklingResidentGraph {
 	return nil

@@ -35,7 +35,7 @@ reduction, respectively.
 On Apple Silicon, build with `make build-metal` and pass `--metal` to
 the Metal binary. With supported weights, attention, the KV cache, short
 convolutions, loop controls, expert routing and expert projections stay on
-the GPU throughout the prompt and decode. GopherLLM submits up to four
+the GPU throughout the prompt and decode. GopherLLM submits up to 32
 prompt tokens together and submits one Metal command per generated token.
 The CPU prepares embeddings, reads the unpadded logits and samples tokens.
 Packed weights remain backed by the GGUF mapping.
@@ -191,3 +191,27 @@ GOMAXPROCS=8 GOPHERLLM_INKLING_TEST_MODEL=/path/to/model.gguf \
   GOPHERLLM_NO_METAL_WARMUP=1 \
   go test -tags metal ./internal/engine -run '^TestInklingRealGGUF$' -count=1 -v
 ```
+
+### Metal prefill and decode
+
+Resident prefill runs one layer visit across the prompt chunk and groups
+tokens that selected the same expert so they can reuse packed weights.
+Each token keeps its own residuals and loop state. Causal attention reads
+new K/V rows from the chunk until it is safe to publish them to a wrapped
+cache ring.
+
+The graph caps chunks at 32 positions and chooses a smaller power of two
+when required by the GPU or by the 16 MiB scratch budget. Set
+`GOPHERLLM_PREFILL_CHUNK` to cap the chunk size for a run.
+
+For long histories, attention divides the visible K/V rows among SIMD
+groups and merges their softmax partials in threadgroup memory. Decode
+can use 16 groups where the GPU supports that threadgroup size. Set
+`GOPHERLLM_INKLING_DECODE_ATTN_PARTS=8` to compare with eight groups.
+
+The M2 Max measurements use forced input IDs and compare the resulting
+greedy choices against llama.cpp. See the
+[decoder comparison](../benchmarks/metal/decoder-comparison.md) for the
+harness and full-model results, and the
+[Inkling experiments](../benchmarks/metal/optimization-experiments.md#inkling-changes-in-the-runtime)
+for the individual changes, including measurements across KV ring wrap.

@@ -1,0 +1,176 @@
+// Appended to inkling_experts.metal so both schedules use the same block
+// decoding and choice records.
+kernel void inkling_router_scores_batch(const device float* weights [[buffer(0)]],
+    const device float* input [[buffer(1)]], device float* scores [[buffer(2)]],
+    constant InklingRouterParams& p [[buffer(3)]], uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint expert = group.x * 4 + simd;
+    if (expert >= p.experts) return;
+    const device float* row = weights + ulong(expert) * p.dim;
+    uint first = group.y * 4;
+    uint count = min(4u, p.batch - first);
+    input += ulong(first) * p.dim;
+    scores += ulong(first) * p.experts;
+    float4 sums = 0.0f;
+    for (uint i = lane; i < p.dim; i += 32) {
+        float4 x(input[i], count > 1 ? input[i + p.dim] : 0.0f, count > 2 ? input[i + 2 * p.dim] : 0.0f,
+            count > 3 ? input[i + 3 * p.dim] : 0.0f);
+        sums += row[i] * x;
+    }
+    float4 logits(simd_sum(sums.x), simd_sum(sums.y), simd_sum(sums.z), simd_sum(sums.w));
+    if (lane == 0) {
+        float4 z = precise::exp(-abs(logits));
+        float4 probabilities = select(z, float4(1), logits >= float4(0)) / (1.0f + z);
+        for (uint i = 0; i < count; ++i) scores[i * p.experts + expert] = probabilities[i];
+    }
+}
+
+struct InklingExpertGroup {
+    uint first, count;
+};
+
+// Rank each active pair by (expert, original slot) and compact it into groups.
+// The indirect grids launch only active experts, even when the bank is large.
+kernel void inkling_group_choices(const device InklingExpertChoice* choices [[buffer(0)]],
+    device InklingExpertChoice* sorted [[buffer(1)]], device InklingExpertGroup* groups [[buffer(2)]],
+    device uint* dispatch [[buffer(3)]], constant InklingExpertsParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint order[1024];
+    uint pairs = p.count * p.batch;
+    if (tid < pairs) {
+        InklingExpertChoice choice = choices[tid];
+        uint rank = 0;
+        for (uint i = 0; i < pairs; ++i) {
+            uint expert = choices[i].expert;
+            rank += expert < choice.expert || (expert == choice.expert && i < tid);
+        }
+        order[rank] = tid;
+        sorted[rank] = choice;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint n = 0, first = 0;
+        for (uint i = 1; i < pairs; ++i) {
+            // The dot kernels share each weight load across up to four rows.
+            if (i - first == 4 || choices[order[i]].expert != choices[order[first]].expert) {
+                groups[n++] = {first, i - first};
+                first = i;
+            }
+        }
+        groups[n++] = {first, pairs - first};
+        dispatch[0] = (p.hidden + 3) / 4;
+        dispatch[3] = (p.dim + 3) / 4;
+        dispatch[1] = dispatch[4] = n;
+        dispatch[2] = dispatch[5] = 1;
+    }
+}
+
+static inline float4 inkling_tile_dots(float4 low, float4 high, const device float4* input, uint4 offsets,
+    uint index, uint delta, uint count) {
+    offsets += index;
+    return float4(dot(low, input[offsets.x]) + dot(high, input[offsets.x + delta]),
+        dot(low, input[offsets.y]) + dot(high, input[offsets.y + delta]),
+        count > 2 ? dot(low, input[offsets.z]) + dot(high, input[offsets.z + delta]) : 0.0f,
+        count > 3 ? dot(low, input[offsets.w]) + dot(high, input[offsets.w + delta]) : 0.0f);
+}
+
+static inline float4 inkling_group_dots(const device uchar* row, const device float* input, const device uchar* table,
+    uint cols, uint type, uint lane, uint4 offsets, uint count) {
+    if (count == 1) return float4(packed_row_dot(row, input + offsets.x, table, cols, type, lane), 0, 0, 0);
+    float4 acc = 0.0f;
+    const device float4* x4 = reinterpret_cast<const device float4*>(input);
+    if (type == 20) { // IQ4_NL
+        uint quarter = lane & 3u;
+        for (uint b = lane / 4; b < cols / 32; b += 8) {
+            const device uchar* block = row + b * 18;
+            uchar4 codes = *reinterpret_cast<const device packed_uchar4*>(block + 2 + quarter * 4);
+            float4 low = iq4_nl_lookup(codes & uchar4(15)), high = iq4_nl_lookup(codes >> uchar4(4));
+            acc += read_scale(block) * inkling_tile_dots(low, high, x4, offsets / 4, b * 8 + quarter, 4, count);
+        }
+    } else if (type == 8) { // Q8_0
+        uint quarter = lane & 3u;
+        for (uint b = lane / 4; b < cols / 32; b += 8) {
+            const device uchar* block = row + b * 34;
+            const device packed_char4* codes = reinterpret_cast<const device packed_char4*>(block + 2);
+            float4 low = float4(codes[quarter]), high = float4(codes[quarter + 4]);
+            acc += read_scale(block) * inkling_tile_dots(low, high, x4, offsets / 4, b * 8 + quarter, 4, count);
+        }
+    } else if (type == 40) { // NVFP4
+        uint part = lane & 1u;
+        for (uint group = lane / 2; group < cols / 16; group += 16) {
+            const device uchar* block = row + (group / 4) * 36;
+            uint subgroup = group & 3u;
+            uchar4 codes = *reinterpret_cast<const device packed_uchar4*>(block + 4 + subgroup * 8 + part * 4);
+            float4 low = nvfp4_lookup(codes & uchar4(15)), high = nvfp4_lookup(codes >> uchar4(4));
+            acc += read_nvfp4_scale(block[subgroup]) * inkling_tile_dots(low, high, x4, offsets / 4, group * 4 + part, 2, count);
+        }
+    } else if (type == 17 || type == 18 || type == 21 || type == 22) {
+        uint stride = type == 17 ? 74 : type == 18 ? 98 : type == 21 ? 110 : 82;
+        uint part = lane & 3u;
+        for (uint group = lane / 4; group < cols / 32; group += 8) {
+            const device uchar* block = row + (group / 8) * stride;
+            float4 low, high;
+            float scale = iq2_iq3_tile(block, table, type, group & 7u, part, low, high);
+            acc += scale * inkling_tile_dots(low, high, x4, offsets / 4, group * 8 + 2 * part, 1, count);
+        }
+    } else {
+        uint stride = type == 10 ? 84 : type == 11 ? 110 : type == 12 ? 144 : type == 13 ? 176 : 210;
+        for (uint i = lane; i < cols; i += 32) {
+            float weight = k_quant_value(row + (i / 256) * stride, type, i % 256);
+            uint4 at = offsets + i;
+            float4 x(input[at.x], input[at.y], count > 2 ? input[at.z] : 0.0f, count > 3 ? input[at.w] : 0.0f);
+            acc += weight * x;
+        }
+    }
+    return float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
+}
+
+kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], const device float* x [[buffer(1)]],
+    device float* hidden [[buffer(2)]], constant InklingExpertsParams& p [[buffer(3)]],
+    const device InklingExpertChoice* choices [[buffer(4)]], const device uchar* table [[buffer(5)]],
+    const device InklingExpertGroup* groups [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.x * 4 + simd;
+    if (row >= p.hidden) return;
+    InklingExpertGroup work = groups[group.y];
+    choices += work.first;
+    ulong expert_row = ulong(choices[0].expert) * p.hidden * 2 + row;
+    const device uchar* gate_row = weights + expert_row * p.gate_up_row_bytes;
+    const device uchar* up_row = gate_row + ulong(p.hidden) * p.gate_up_row_bytes;
+    uint4 offsets = 0;
+    for (uint i = 0; i < work.count; ++i) offsets[i] = (choices[i].slot / p.count) * p.dim;
+    uint type = inkling_expert_type == 0 ? p.gate_up_type : inkling_expert_type;
+    float4 gate = inkling_group_dots(gate_row, x, table, p.dim, type, lane, offsets, work.count);
+    float4 up = inkling_group_dots(up_row, x, table, p.dim, type, lane, offsets, work.count);
+    if (lane == 0) {
+        for (uint i = 0; i < work.count; ++i) {
+            float g = gate[i] * choices[i].gate_up_scale, u = up[i] * choices[i].gate_up_scale;
+            float e = precise::exp(-abs(g));
+            float sigmoid = (g >= 0.0f ? 1.0f : e) / (1.0f + e);
+            float clipped_g = p.gate_cap * tanh(g / p.gate_cap);
+            float clipped_u = p.up_cap * tanh(u / p.up_cap);
+            hidden[(work.first + i) * p.hidden + row] = clipped_g * sigmoid * clipped_u;
+        }
+    }
+}
+
+kernel void inkling_group_down(const device uchar* weights [[buffer(0)]], const device float* hidden [[buffer(1)]],
+    device float* down [[buffer(2)]], constant InklingExpertsParams& p [[buffer(3)]],
+    const device InklingExpertChoice* choices [[buffer(4)]], const device uchar* table [[buffer(5)]],
+    const device InklingExpertGroup* groups [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.x * 4 + simd;
+    if (row >= p.dim) return;
+    InklingExpertGroup work = groups[group.y];
+    choices += work.first;
+    ulong expert_row = ulong(choices[0].expert) * p.dim + row;
+    const device uchar* data = weights + expert_row * p.down_row_bytes;
+    uint4 offsets = (work.first + uint4(0, 1, 2, 3)) * p.hidden;
+    uint type = inkling_expert_type == 0 ? p.down_type : inkling_expert_type;
+    float4 sums = inkling_group_dots(data, hidden, table, p.hidden, type, lane, offsets, work.count);
+    if (lane == 0) {
+        for (uint i = 0; i < work.count; ++i) {
+            down[choices[i].slot * p.dim + row] = choices[i].weight * (choices[i].down_scale * sums[i]);
+        }
+    }
+}

@@ -17,7 +17,7 @@ import (
 // Reuse the small fixed-loop fixture's metadata and attention geometry, but
 // enlarge model and expert inputs to one complete Q8_0 block. The attention
 // heads intentionally stay narrow to exercise tails within a SIMD group.
-func inklingResidentFixture(t *testing.T) string {
+func inklingResidentFixture(t *testing.T, packedProjections bool) string {
 	t.Helper()
 	const dim, hidden = 32, 32
 	data, gguf := inklingGGUFFixture(t,
@@ -49,6 +49,18 @@ func inklingResidentFixture(t *testing.T) string {
 		case strings.HasSuffix(name, ".ffn_down_exps.weight"):
 			shape[0], shape[1], typ = hidden, dim, GGMLTypeQ8_0
 		}
+		if packedProjections && typ == GGMLTypeQ8_0 {
+			typ = GGMLTypeIQ4_NL
+		}
+		if packedProjections && shape[0]%32 == 0 {
+			if start := strings.Index(name, ".attn_"); start >= 0 {
+				switch name[start+1:] {
+				case "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_rel.weight", "attn_sink_proj.weight",
+					"attn_gate.weight", "attn_output.weight", "attn_k_conv_proj.weight", "attn_v_conv_proj.weight":
+					typ = GGMLTypeQ8_0
+				}
+			}
+		}
 		plan[i] = PlannedTensor{Name: name, Dims: shape, DType: typ}
 	}
 	var output bytes.Buffer
@@ -76,12 +88,19 @@ func inklingResidentFixture(t *testing.T) string {
 					values[j] += 1
 				}
 			}
-			if p.DType == GGMLTypeQ8_0 {
+			switch p.DType {
+			case GGMLTypeQ8_0:
 				cols := int(p.Dims[0])
 				for row := range size / cols {
 					raw = append(raw, QuantizeRowQ8_0(values[row*cols:(row+1)*cols], cols)...)
 				}
-			} else {
+			case GGMLTypeIQ4_NL:
+				raw = make([]byte, size/iq4NLBlockSize*iq4NLBlockBytes)
+				rng.Read(raw)
+				for j := 0; j < len(raw); j += iq4NLBlockBytes {
+					raw[j], raw[j+1] = 0, 0x15
+				}
+			default:
 				raw = f32Bytes(values)
 			}
 		}
@@ -101,13 +120,18 @@ func inklingResidentFixture(t *testing.T) string {
 
 func openInklingResidentFixture(t *testing.T) (cpu, device *Runner) {
 	t.Helper()
+	return openInklingResidentFixtureWithPackedProjections(t, false)
+}
+
+func openInklingResidentFixtureWithPackedProjections(t *testing.T, packedProjections bool) (cpu, device *Runner) {
+	t.Helper()
 	if !MetalAvailable() {
 		t.Skipf("Metal unavailable: %s", MetalError())
 	}
 	t.Setenv("GOPHERLLM_NO_METAL_WARMUP", "1")
 	t.Setenv("GOPHERLLM_INKLING_METAL_DECODE_EXPERTS", "0")
 	t.Setenv("GOPHERLLM_NO_INKLING_RESIDENT", "")
-	path := inklingResidentFixture(t)
+	path := inklingResidentFixture(t, packedProjections)
 	open := func(metal bool) *Runner {
 		t.Helper()
 		r, _, err := RunnerFromPathWithOptions(path, LoadOptions{UseMetal: metal})

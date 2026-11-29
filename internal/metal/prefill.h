@@ -13,18 +13,30 @@ static const char* gllm_prefill_source =
 " float scale=rsqrt(total/float(p.n)+p.eps);\n"
 " for(uint i=tid;i<p.n;i+=256)y[base+i]=x[base+i]*scale*w[i];\n"
 "}\n"
-"struct PR { uint heads,batch,interleaved,is_query; };\n"
-"kernel void pf_rope(const device float* x [[buffer(0)]],device float* y [[buffer(1)]],const device float* sn [[buffer(2)]],const device float* cs [[buffer(3)]],const device float* temperature [[buffer(4)]],constant PR& p [[buffer(5)]],uint i [[thread_position_in_grid]]) {\n"
-" if(i>=p.batch*p.heads*128)return;\n"
-" uint token=i/(p.heads*128),d=i%128,base=i-d;\n"
-" uint j=p.interleaved?d/2:d%64;\n"
+"struct PR { uint heads,kvheads,interleaved,norm_mask; float epsilon; };\n"
+"kernel void pf_rope_kv(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],device float* rotatedQ [[buffer(3)]],device float* pendingK [[buffer(4)]],device float* pendingV [[buffer(5)]],const device float* sn [[buffer(6)]],const device float* cs [[buffer(7)]],const device float* temperature [[buffer(8)]],const device float* qnorm [[buffer(9)]],const device float* knorm [[buffer(10)]],constant PR& p [[buffer(11)]],uint2 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint simd [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+" uint head=group.x,token=group.y,qkHeads=p.heads+p.kvheads;\n"
+" uint kvBase=token*p.kvheads*128;\n"
+" if(head>=qkHeads) { uint i=kvBase+(head-qkHeads)*128+tid;pendingV[i]=v[i];return; }\n"
+" bool key=head>=p.heads;\n"
+" uint base=key?kvBase+(head-p.heads)*128:(token*p.heads+head)*128;\n"
+" const device float* row=(key?k:q)+base;\n"
+" bool normalize=(p.norm_mask & (key?2u:1u))!=0;\n"
+" threadgroup float sums[4],values[128];\n"
+" if(normalize) {\n"
+"  float x=row[tid],sum=simd_sum(x*x);\n"
+"  if(lane==0)sums[simd]=sum;\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  float scale=rsqrt(simd_sum(lane<4?sums[lane]:0.0f)/128.0f+p.epsilon);\n"
+"  values[tid]=x*scale*(key?knorm:qnorm)[tid];\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+" }\n"
+" uint j=p.interleaved?tid/2:tid%64;\n"
 " uint a=p.interleaved?2*j:j,b=p.interleaved?2*j+1:j+64;\n"
 " float s=sn[token*64+j],c=cs[token*64+j];\n"
-" float v=d==a?x[base+a]*c-x[base+b]*s:x[base+a]*s+x[base+b]*c;\n"
-" y[i]=v*(p.is_query?temperature[token]:1.0f);\n"
-"}\n"
-"kernel void pf_copy(const device float* x [[buffer(0)]],device float* y [[buffer(1)]],constant uint& n [[buffer(2)]],uint i [[thread_position_in_grid]]) {\n"
-" if(i<n)y[i]=x[i];\n"
+" float lo=normalize?values[a]:row[a],hi=normalize?values[b]:row[b];\n"
+" float value=tid==a?lo*c-hi*s:lo*s+hi*c;\n"
+" if(key)pendingK[base+tid]=value;else rotatedQ[base+tid]=value*temperature[token];\n"
 "}\n"
 "struct PA { uint heads,kvheads,stride,start_pos,window,chunks,base_token; float scale; };\n"
 "inline float4 pf_kv(const device float* prefix,const device float* pending,uint t,uint start,uint stride,uint kv,uint lane) {\n"
@@ -83,15 +95,15 @@ static const char* gllm_prefill_source =
 // One serialized decoder owns bounded private prefill scratch. Pending KV rows
 // never alias a shared Go cache: a failed/canceled submission publishes nothing.
 enum {
- PF_X,PF_XN,PF_Q,PF_QR,PF_K,PF_KR,PF_V,PF_ATTN,PF_PROJ,PF_GATE,PF_UP,PF_HID,
+ PF_X,PF_XN,PF_Q,PF_QR,PF_K,PF_V,PF_ATTN,PF_PROJ,PF_GATE,PF_UP,PF_HID,
  PF_SN,PF_CS,PF_TEMP,PF_PENDING_K,PF_PENDING_V,PF_PARTIAL,PF_LOGITS,PF_ARGMAX,PF_RECENT,PF_LBZ,PF_BUFFERS,
 };
 #define GLLM_PREFILL_PARTIAL_BYTES ((NSUInteger)64*1024*1024)
 #define GLLM_PREFILL_TOTAL_BYTES ((NSUInteger)256*1024*1024)
 typedef struct { id<MTLBuffer> b[PF_BUFFERS]; } GLLMPrefill;
-typedef struct { uint32_t heads,batch,interleaved,is_query; } GLLMPrefillRope;
+typedef struct { uint32_t heads,kvheads,interleaved,norm_mask;float epsilon; } GLLMPrefillRope;
 typedef struct { uint32_t heads,kvheads,stride,start_pos,window,chunks,base_token;float scale; } GLLMPrefillAttention;
-static id<MTLComputePipelineState> gllm_prefill_pipes[6]={nil};
+static id<MTLComputePipelineState> gllm_prefill_pipes[5]={nil};
 
 static void gllm_prefill_release(void* ptr) {
  GLLMPrefill* p=ptr;if(p==NULL)return;
@@ -105,16 +117,16 @@ static bool gllm_prefill_init(void) {
   NSError* error=nil;
   id<MTLLibrary> lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_prefill_source] options:nil error:&error];
   if(lib==nil){gllm_set_error(@"prefill shader compilation failed",error);return false;}
-  NSString* names[6]={@"pf_rope",@"pf_copy",@"pf_attention",@"pf_attention_part",@"pf_attention_merge",@"pf_add_norm"};
-  id<MTLComputePipelineState> pipes[6]={nil};bool ok=true;
-  for(int i=0;i<6;i++){
+  NSString* names[5]={@"pf_rope_kv",@"pf_attention",@"pf_attention_part",@"pf_attention_merge",@"pf_add_norm"};
+  id<MTLComputePipelineState> pipes[5]={nil};bool ok=true;
+  for(int i=0;i<5;i++){
    id<MTLFunction> fn=[lib newFunctionWithName:names[i]];
    pipes[i]=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:&error]:nil;[fn release];
-   if(pipes[i]==nil || [pipes[i] threadExecutionWidth]!=32 || [pipes[i] maxTotalThreadsPerThreadgroup]<256)ok=false;
+   if(pipes[i]==nil || [pipes[i] threadExecutionWidth]!=32 || [pipes[i] maxTotalThreadsPerThreadgroup]<(i==4?256:128))ok=false;
   }
   [lib release];
-  if(!ok){for(int i=0;i<6;i++)[pipes[i] release];gllm_set_error(@"prefill pipelines unavailable",error);return false;}
-  for(int i=0;i<6;i++)gllm_prefill_pipes[i]=pipes[i];
+  if(!ok){for(int i=0;i<5;i++)[pipes[i] release];gllm_set_error(@"prefill pipelines unavailable",error);return false;}
+  for(int i=0;i<5;i++)gllm_prefill_pipes[i]=pipes[i];
   return true;
  }
  return false;
@@ -125,7 +137,7 @@ static bool gllm_prefill_buffers(GLLMDecoder* d,int batch,int start_pos,bool til
  NSUInteger chunks=((NSUInteger)start_pos+p+31)/32;
  NSUInteger partial=tiled?MIN(GLLM_PREFILL_PARTIAL_BYTES/sizeof(float),p*q/128*chunks*130):1;
  NSUInteger count[PF_BUFFERS]={
-  p*d->dim,p*d->dim,p*q,p*q,p*kv,p*kv,p*kv,p*q,p*d->dim,gate,gate,p*d->hidden,
+  p*d->dim,p*d->dim,p*q,p*q,p*kv,p*kv,p*q,p*d->dim,gate,gate,p*d->hidden,
   p*64,p*64,p,p*kv*d->layers,p*kv*d->layers,partial,
   verify?p*d->outputWeight->rows:1,verify?p*2:1,verify?p*GLLM_REPEAT_WINDOW:1,
   d->littleBitZ!=nil?2*p*(d->littleBitStride/sizeof(float)):0,
@@ -158,19 +170,27 @@ static NSUInteger gllm_prefill_bytes(void* ptr) {
 // accumulation/SIMD reduction order while eliminating one dispatch per norm.
 // Each thread owns its residual elements throughout the reduction barrier.
 static void gllm_prefill_add_norm(id<MTLComputeCommandEncoder> e,id<MTLBuffer> x,id<MTLBuffer> update,id<MTLBuffer> w,id<MTLBuffer> out,int n,int groups,float eps) {
- [e setComputePipelineState:gllm_prefill_pipes[5]];[e setBuffer:x offset:0 atIndex:0];[e setBuffer:update offset:0 atIndex:1];
+ [e setComputePipelineState:gllm_prefill_pipes[4]];[e setBuffer:x offset:0 atIndex:0];[e setBuffer:update offset:0 atIndex:1];
  [e setBuffer:w offset:0 atIndex:2];[e setBuffer:out offset:0 atIndex:3];
  GLLMNormParams p={(uint32_t)n,eps};[e setBytes:&p length:sizeof(p) atIndex:4];
  [e dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
 }
-static void gllm_prefill_rope(id<MTLComputeCommandEncoder> e,GLLMPrefill* p,id<MTLBuffer> x,id<MTLBuffer> y,NSUInteger offset,int heads,int batch,bool interleaved,bool query) {
- GLLMPrefillRope rp={(uint32_t)heads,(uint32_t)batch,(uint32_t)interleaved,(uint32_t)query};
- [e setComputePipelineState:gllm_prefill_pipes[0]];[e setBuffer:x offset:0 atIndex:0];[e setBuffer:y offset:offset atIndex:1];
- [e setBuffer:p->b[PF_SN] offset:0 atIndex:2];[e setBuffer:p->b[PF_CS] offset:0 atIndex:3];[e setBuffer:p->b[PF_TEMP] offset:0 atIndex:4];
- [e setBytes:&rp length:sizeof(rp) atIndex:5];
- [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)heads*128*batch+255)/256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+// One threadgroup per head keeps the normalized row local until rotation.
+static void gllm_prefill_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,int layer,int batch,bool interleaved) {
+ NSUInteger offset=(NSUInteger)layer*batch*d->kvheads*128*sizeof(float);
+ uint32_t norm_mask=(l->qNorm!=nil?1u:0u)|(l->kNorm!=nil?2u:0u);
+ GLLMPrefillRope rp={(uint32_t)d->heads,(uint32_t)d->kvheads,(uint32_t)interleaved,norm_mask,d->eps};
+ [e setComputePipelineState:gllm_prefill_pipes[0]];
+ [e setBuffer:p->b[PF_Q] offset:0 atIndex:0];[e setBuffer:p->b[PF_K] offset:0 atIndex:1];
+ [e setBuffer:p->b[PF_V] offset:0 atIndex:2];[e setBuffer:p->b[PF_QR] offset:0 atIndex:3];
+ [e setBuffer:p->b[PF_PENDING_K] offset:offset atIndex:4];[e setBuffer:p->b[PF_PENDING_V] offset:offset atIndex:5];
+ [e setBuffer:p->b[PF_SN] offset:0 atIndex:6];[e setBuffer:p->b[PF_CS] offset:0 atIndex:7];
+ [e setBuffer:p->b[PF_TEMP] offset:0 atIndex:8];
+ [e setBuffer:l->qNorm ?: p->b[PF_Q] offset:0 atIndex:9];[e setBuffer:l->kNorm ?: p->b[PF_K] offset:0 atIndex:10];
+ [e setBytes:&rp length:sizeof(rp) atIndex:11];
+ [e dispatchThreadgroups:MTLSizeMake(d->heads+2*d->kvheads,batch,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
-static void gllm_prefill_attention(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,id<MTLBuffer> q,int layer,int batch,int start_pos,bool tiled) {
+static void gllm_prefill_attention(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,id<MTLBuffer> q,int layer,int batch,int start_pos,bool tiled,bool concurrent) {
  uint32_t last=(uint32_t)(start_pos+batch-1),window=(uint32_t)MAX(l->window,0);
  uint32_t span=window>0 && last>window?window+1:last+1,chunks=(span+31)/32;
  NSUInteger one=(NSUInteger)d->heads*chunks*130*sizeof(float),capacity=[p->b[PF_PARTIAL] length]/one;
@@ -180,14 +200,17 @@ static void gllm_prefill_attention(id<MTLComputeCommandEncoder> e,GLLMDecoder* d
  for(int first=0;first<batch;first+=tile){
   int n=MIN(tile,batch-first);
   GLLMPrefillAttention ap={(uint32_t)d->heads,(uint32_t)d->kvheads,(uint32_t)d->kvheads*128,(uint32_t)start_pos,window,chunks,(uint32_t)first,d->scale};
-  [e setComputePipelineState:gllm_prefill_pipes[parts?3:2]];
+  [e setComputePipelineState:gllm_prefill_pipes[parts?2:1]];
   [e setBuffer:q offset:0 atIndex:0];[e setBuffer:l->k offset:0 atIndex:1];[e setBuffer:l->v offset:0 atIndex:2];
   [e setBuffer:p->b[PF_PENDING_K] offset:offset atIndex:3];[e setBuffer:p->b[PF_PENDING_V] offset:offset atIndex:4];
   [e setBuffer:p->b[parts?PF_PARTIAL:PF_ATTN] offset:0 atIndex:5];[e setBytes:&ap length:sizeof(ap) atIndex:6];
   [e dispatchThreadgroups:MTLSizeMake(n,d->heads,parts?chunks:1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
   if(parts){
-   [e setComputePipelineState:gllm_prefill_pipes[4]];[e setBuffer:p->b[PF_PARTIAL] offset:0 atIndex:0];[e setBuffer:p->b[PF_ATTN] offset:0 atIndex:1];[e setBytes:&ap length:sizeof(ap) atIndex:2];
+   gllm_decode_barrier(e,concurrent);
+   [e setComputePipelineState:gllm_prefill_pipes[3]];[e setBuffer:p->b[PF_PARTIAL] offset:0 atIndex:0];[e setBuffer:p->b[PF_ATTN] offset:0 atIndex:1];[e setBytes:&ap length:sizeof(ap) atIndex:2];
    [e dispatchThreadgroups:MTLSizeMake(n,d->heads,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+   // The next tile will overwrite the partials consumed here.
+   if(first+n<batch)gllm_decode_barrier(e,concurrent);
   }
  }
 }
@@ -207,6 +230,13 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
  if(d==NULL || batch<2 || batch>256 || start_pos<0 || start_pos>d->maxlen-batch || input==NULL || sn==NULL || cs==NULL || temperature==NULL)return false;
  bool verify=counts!=NULL;
  bool littleBit=d->littleBitZ!=nil;
+ // Dense projections use disjoint outputs. Keep the serial schedule for
+ // verification and for LittleBit's shared latent scratch.
+ const char* setting=getenv("GOPHERLLM_METAL_CONCURRENT_PREFILL");
+ bool concurrent=batch>=32;
+ if(setting!=NULL && strcmp(setting,"0")==0)concurrent=false;
+ if(setting!=NULL && strcmp(setting,"1")==0)concurrent=true;
+ concurrent=concurrent && !verify && !littleBit;
  if(verify && (littleBit || d->outputQuant==16 || batch>8 || d->outputWeight==NULL || recent==NULL || !isfinite(penalty) || penalty<=0))return false;
  if(verify)for(int i=0;i<batch;i++)if(counts[i]>GLLM_REPEAT_WINDOW)return false;
  if(!gllm_prefill_init() || !gllm_prefill_buffers(d,batch,start_pos,tiled,verify))return false;
@@ -221,37 +251,38 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
  memcpy([p->b[PF_TEMP] contents],temperature,(NSUInteger)batch*sizeof(float));
  if(verify)memcpy([p->b[PF_RECENT] contents],recent,(NSUInteger)batch*GLLM_REPEAT_WINDOW*sizeof(uint32_t));
  id<MTLCommandBuffer> cb=gllm_metal_new_command_buffer();
- id<MTLComputeCommandEncoder> e=[cb computeCommandEncoder];
+ id<MTLComputeCommandEncoder> e=[cb computeCommandEncoderWithDispatchType:concurrent?MTLDispatchTypeConcurrent:MTLDispatchTypeSerial];
  if(cb==nil || e==nil)return false;
  gllm_decode_norm(e,p->b[PF_X],d->layer[0].norm,p->b[PF_XN],d->dim,batch,d->eps);
+ gllm_decode_barrier(e,concurrent);
  for(int layer=0;layer<d->layers;layer++){
   GLLMDecodeLayer* l=&d->layer[layer];
   gllm_prefill_project(e,l,0,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_Q],batch);
   gllm_prefill_project(e,l,1,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_K],batch);
   gllm_prefill_project(e,l,2,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_V],batch);
-  id<MTLBuffer> q=p->b[PF_Q],k=p->b[PF_K];
-  if(l->qNorm!=nil){gllm_decode_norm(e,q,l->qNorm,p->b[PF_QR],128,batch*d->heads,d->eps);q=p->b[PF_QR];}
-  if(l->kNorm!=nil){gllm_decode_norm(e,k,l->kNorm,p->b[PF_KR],128,batch*d->kvheads,d->eps);k=p->b[PF_KR];}
-  id<MTLBuffer> qr=q==p->b[PF_Q]?p->b[PF_QR]:p->b[PF_Q];
-  gllm_prefill_rope(e,p,q,qr,0,d->heads,batch,interleaved,true);
-  NSUInteger kvCount=(NSUInteger)batch*d->kvheads*128,offset=(NSUInteger)layer*kvCount*sizeof(float);
-  gllm_prefill_rope(e,p,k,p->b[PF_PENDING_K],offset,d->kvheads,batch,interleaved,false);
-  [e setComputePipelineState:gllm_prefill_pipes[1]];[e setBuffer:p->b[PF_V] offset:0 atIndex:0];[e setBuffer:p->b[PF_PENDING_V] offset:offset atIndex:1];
-  uint32_t count=(uint32_t)kvCount;[e setBytes:&count length:sizeof(count) atIndex:2];
-  [e dispatchThreadgroups:MTLSizeMake((kvCount+255)/256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-  gllm_prefill_attention(e,d,l,p,qr,layer,batch,start_pos,tiled);
+  gllm_decode_barrier(e,concurrent);
+  gllm_prefill_rope_kv(e,d,l,p,layer,batch,interleaved);
+  gllm_decode_barrier(e,concurrent);
+  gllm_prefill_attention(e,d,l,p,p->b[PF_QR],layer,batch,start_pos,tiled,concurrent);
+  gllm_decode_barrier(e,concurrent);
   gllm_prefill_project(e,l,3,p->b[PF_ATTN],p->b[PF_LBZ],p->b[PF_PROJ],batch);
+  gllm_decode_barrier(e,concurrent);
   gllm_prefill_add_norm(e,p->b[PF_X],p->b[PF_PROJ],l->ffnNorm,p->b[PF_XN],d->dim,batch,d->eps);
+  gllm_decode_barrier(e,concurrent);
   if(littleBit){
    gllm_encode_littlebit_gate_up(e,l->littleBit[4],l->littleBit[5],p->b[PF_XN],p->b[PF_LBZ],(NSUInteger)batch*d->littleBitStride,p->b[PF_HID],batch,false);
   }else{
    gllm_prefill_quantized(e,l->w[4],l->quant[4],p->b[PF_XN],p->b[PF_GATE],batch);
    gllm_prefill_quantized(e,l->w[5],l->quant[5],p->b[PF_XN],p->b[PF_UP],batch);
+   gllm_decode_barrier(e,concurrent);
    gllm_metal_encode_silu(e,p->b[PF_GATE],p->b[PF_UP],p->b[PF_HID],(uint32_t)batch*d->hidden);
   }
+  gllm_decode_barrier(e,concurrent);
   gllm_prefill_project(e,l,6,p->b[PF_HID],p->b[PF_LBZ],p->b[PF_PROJ],batch);
+  gllm_decode_barrier(e,concurrent);
   id<MTLBuffer> nextNorm=layer+1<d->layers?d->layer[layer+1].norm:d->outputNorm;
   gllm_prefill_add_norm(e,p->b[PF_X],p->b[PF_PROJ],nextNorm,p->b[PF_XN],d->dim,batch,d->eps);
+  if(layer+1<d->layers)gllm_decode_barrier(e,concurrent);
  }
  if(verify){
   gllm_prefill_quantized(e,d->outputWeight,d->outputQuant,p->b[PF_XN],p->b[PF_LOGITS],batch);

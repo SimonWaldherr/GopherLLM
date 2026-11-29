@@ -1771,8 +1771,11 @@ type Weight struct {
 //go:embed inkling_experts.metal
 var inklingExpertsSource string
 
+//go:embed inkling_experts_batch.metal
+var inklingExpertsBatchSource string
+
 var inklingExpertsInit = sync.OnceValue(func() bool {
-	source := C.CString(inklingExpertsSource)
+	source := C.CString(inklingExpertsSource + "\n" + inklingExpertsBatchSource)
 	defer C.free(unsafe.Pointer(source))
 	return bool(C.gllm_metal_init_inkling(source))
 })
@@ -2161,6 +2164,14 @@ func (s *InklingGraphState) Step(pos int, tau float32, embedding, logits []float
 // InklingGraphPrefillChunk bounds both the staged input and command size.
 const InklingGraphPrefillChunk = int(C.GLLM_INKLING_PREFILL_CHUNK)
 
+// PrefillChunkSize reports the capacity allowed by the graph's scratch budget
+// and the GPU's sort pipeline.
+func (s *InklingGraphState) PrefillChunkSize() int {
+	n := int(C.gllm_ig_prefill_chunk(s.g.ptr))
+	runtime.KeepAlive(s)
+	return n
+}
+
 // Prefill advances a contiguous prompt slice and optionally reads the final
 // position's logits or normalized hidden state. Omit both outputs when the
 // next prompt chunk only needs this chunk's recurrent state.
@@ -2175,6 +2186,26 @@ func (s *InklingGraphState) Prefill(pos int, taus, embeddings, logits, hidden []
 		inklingFloatPtr(embeddings), inklingFloatPtr(logits), inklingFloatPtr(hidden))
 	runtime.KeepAlive(s)
 	return bool(ok)
+}
+
+// LayerBatchedTokens counts positions processed with shared layer projections.
+func (s *InklingGraphState) LayerBatchedTokens() int {
+	if s == nil || s.ptr == nil {
+		return 0
+	}
+	n := int(C.gllm_ig_batched_tokens(s.ptr))
+	runtime.KeepAlive(s)
+	return n
+}
+
+// MoEBatchedTokens counts positions whose active experts were grouped on the device.
+func (s *InklingGraphState) MoEBatchedTokens() int {
+	if s == nil || s.ptr == nil {
+		return 0
+	}
+	n := int(C.gllm_ig_moe_batched_tokens(s.ptr))
+	runtime.KeepAlive(s)
+	return n
 }
 
 func (s *InklingGraphState) Close() {

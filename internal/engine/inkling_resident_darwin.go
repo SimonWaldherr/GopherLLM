@@ -17,7 +17,9 @@ type inklingDecode struct {
 	failed  bool
 }
 
-func (d *inklingDecode) prefilled() int { return d.prefill }
+func (d *inklingDecode) prefilled() int    { return d.prefill }
+func (d *inklingDecode) layerBatched() int { return d.state.LayerBatchedTokens() }
+func (d *inklingDecode) moeBatched() int   { return d.state.MoEBatchedTokens() }
 
 func releaseInklingDecode(cache *KVCache) {
 	if cache != nil && cache.inkling != nil {
@@ -108,7 +110,7 @@ func (r *Runner) tryPrefillInklingResident(ctx context.Context, cache *KVCache, 
 	if d == nil {
 		return false, err
 	}
-	chunk := min(metalbackend.InklingGraphPrefillChunk, prefillChunkSize(r.config))
+	chunk := min(d.state.PrefillChunkSize(), prefillChunkSize(r.config))
 	if os.Getenv("GOPHERLLM_NO_BATCH_PREFILL") != "" {
 		chunk = 1
 	}

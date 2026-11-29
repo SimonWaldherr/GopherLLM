@@ -15,6 +15,7 @@ struct InklingExpertChoice {
 struct InklingRouterParams {
     uint dim, experts, count;
     float scale;
+    uint batch;
 };
 
 kernel void inkling_router_scores(const device float* weights [[buffer(0)]],
@@ -35,7 +36,9 @@ kernel void inkling_router_scores(const device float* weights [[buffer(0)]],
 
 kernel void inkling_router_choices(const device float* weights [[buffer(0)]],
     const device float* scores [[buffer(1)]], device InklingExpertChoice* choices [[buffer(2)]],
-    constant InklingRouterParams& p [[buffer(3)]]) {
+    constant InklingRouterParams& p [[buffer(3)]], uint token [[thread_position_in_grid]]) {
+    scores += token * p.experts;
+    const uint first = token * p.count;
     const device float* correction = weights + ulong(p.experts) * p.dim;
     const device float* gate_scales = correction + p.experts;
     const device float* down_scales = gate_scales + p.experts;
@@ -66,7 +69,7 @@ kernel void inkling_router_choices(const device float* weights [[buffer(0)]],
     float inverse = 1.0f / (sum + 1e-20f);
     for (uint i = 0; i < p.count; ++i) {
         uint expert = indices[i];
-        choices[i] = {expert, i, (scores[expert] * inverse) * p.scale, gate_scales[expert], down_scales[expert]};
+        choices[first + i] = {expert, first + i, (scores[expert] * inverse) * p.scale, gate_scales[expert], down_scales[expert]};
     }
 }
 
@@ -149,45 +152,72 @@ static inline uint iq_even_signs(uint mask) {
     return mask | ((popcount(mask) & 1) << 7);
 }
 
-static inline float iq_quant_value(const device uchar* block, const device uchar* table, uint type, uint i) {
-    uint group = i / 32;
-    uint code = i / 8;
-    uint lane = i % 8;
-    uint magnitude, signs;
+static inline float iq2_iq3_tile(const device uchar* block, const device uchar* table, uint type,
+        uint group, uint lane, thread float4& low, thread float4& high) {
+    const uint code = 4 * group + lane;
+    const device packed_uchar4* grid = reinterpret_cast<const device packed_uchar4*>(table);
+    uchar4 lo, hi;
+    uint signs;
     float scale;
-    if (type == 17) { // IQ2_XS
-        uint packed = uint(block[2 + 2 * code]) | (uint(block[3 + 2 * code]) << 8);
-        magnitude = table[(packed & 511) * 8 + lane];
-        signs = iq_even_signs(packed >> 9);
-        scale = (0.5f + float((block[66 + group] >> (4 * ((i / 16) % 2))) & 15)) * 0.25f;
-    } else if (type == 22) { // IQ2_S
-        uint index = uint(block[2 + code]) | (uint((block[66 + group] >> (2 * (code % 4))) & 3) << 8);
-        magnitude = table[index * 8 + lane];
-        signs = block[34 + code];
-        scale = (0.5f + float((block[74 + group] >> (4 * ((i / 16) % 2))) & 15)) * 0.25f;
-    } else if (type == 18) { // IQ3_XXS
-        const device uchar* p = block + 66 + 4 * group;
-        uint packed = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
-        magnitude = table[uint(block[2 + i / 4]) * 4 + i % 4];
-        signs = iq_even_signs((packed >> (7 * (code % 4))) & 127);
-        scale = (0.5f + float(packed >> 28)) * 0.5f;
-    } else { // IQ3_S
-        uint index = uint(block[2 + i / 4]) | (uint((block[66 + group] >> ((i / 4) % 8)) & 1) << 8);
-        magnitude = table[index * 4 + i % 4];
-        signs = block[74 + code];
-        scale = float(1 + 2 * ((block[106 + group / 2] >> (4 * (group % 2))) & 15));
+    if (type == 17 || type == 22) { // IQ2_XS and IQ2_S
+        uint index;
+        if (type == 17) {
+            uint packed = uint(block[2 + 2 * code]) | (uint(block[3 + 2 * code]) << 8);
+            index = packed & 511;
+            signs = iq_even_signs(packed >> 9);
+            scale = 0.5f + float((block[66 + group] >> (4 * (lane / 2))) & 15);
+        } else {
+            index = uint(block[2 + code]) | (uint((block[66 + group] >> (2 * lane)) & 3) << 8);
+            signs = block[34 + code];
+            scale = 0.5f + float((block[74 + group] >> (4 * (lane / 2))) & 15);
+        }
+        lo = grid[2 * index];
+        hi = grid[2 * index + 1];
+        scale *= 0.25f;
+    } else { // IQ3_XXS and IQ3_S
+        uint i0 = block[2 + code * 2];
+        uint i1 = block[3 + code * 2];
+        if (type == 18) {
+            uchar4 bits = *reinterpret_cast<const device packed_uchar4*>(block + 66 + 4 * group);
+            uint packed = as_type<uint>(bits);
+            signs = iq_even_signs((packed >> (7 * lane)) & 127);
+            scale = (0.5f + float(packed >> 28)) * 0.5f;
+        } else {
+            uint high = uint(block[66 + group]) >> (2 * lane);
+            i0 |= (high & 1u) << 8;
+            i1 |= (high & 2u) << 7;
+            signs = block[74 + code];
+            scale = float(1 + 2 * ((block[106 + group / 2] >> (4 * (group & 1))) & 15));
+        }
+        lo = grid[i0];
+        hi = grid[i1];
     }
-    int q = (signs & (1u << lane)) == 0 ? int(magnitude) : -int(magnitude);
-    return read_scale(block) * (scale * float(q));
+    uchar4 bits = uchar4(signs);
+    float4 a = float4(lo), b = float4(hi);
+    low = select(a, -a, (bits & uchar4(1, 2, 4, 8)) != uchar4(0));
+    high = select(b, -b, (bits & uchar4(16, 32, 64, 128)) != uchar4(0));
+    return read_scale(block) * scale;
+}
+
+static inline float iq2_iq3_tile_dot(const device uchar* block, const device uchar* table, uint type,
+        uint group, uint lane, float4 x0, float4 x1) {
+    float4 low, high;
+    float scale = iq2_iq3_tile(block, table, type, group, lane, low, high);
+    return scale * (dot(low, x0) + dot(high, x1));
 }
 
 static inline float packed_row_dot(const device uchar* row, const device float* x, const device uchar* table,
         uint cols, uint type, uint lane) {
     float acc = 0.0f;
     if (type == 8) { // Q8_0
-        for (uint i = lane; i < cols; i += 32) {
-            const device uchar* block = row + (i / 32) * 34;
-            acc += read_scale(block) * float(as_type<char>(block[2 + lane])) * x[i];
+        const uint quarter = lane & 3u;
+        const device float4* x4 = reinterpret_cast<const device float4*>(x);
+        for (uint b = lane / 4; b < cols / 32; b += 8) {
+            const device uchar* block = row + b * 34;
+            const device packed_char4* packed = reinterpret_cast<const device packed_char4*>(block + 2);
+            char4 lo = packed[quarter], hi = packed[quarter + 4];
+            uint input = b * 8 + quarter;
+            acc += read_scale(block) * (dot(float4(lo), x4[input]) + dot(float4(hi), x4[input + 4]));
         }
     } else if (type == 20) { // IQ4_NL
         // Four lanes consume one block. Each lane loads four packed bytes
@@ -219,8 +249,13 @@ static inline float packed_row_dot(const device uchar* row, const device float* 
         }
     } else if (type == 17 || type == 18 || type == 21 || type == 22) {
         uint stride = type == 17 ? 74 : type == 18 ? 98 : type == 21 ? 110 : 82;
-        for (uint i = lane; i < cols; i += 32) {
-            acc += iq_quant_value(row + (i / 256) * stride, table, type, i % 256) * x[i];
+        // One lane consumes a full signed group of eight codebook values.
+        const uint in_group = lane & 3u;
+        const device float4* x4 = reinterpret_cast<const device float4*>(x);
+        for (uint group = lane / 4; group < cols / 32; group += 8) {
+            const device uchar* block = row + (group / 8) * stride;
+            const uint i = group * 8 + 2 * in_group;
+            acc += iq2_iq3_tile_dot(block, table, type, group & 7u, in_group, x4[i], x4[i + 1]);
         }
     } else {
         uint stride = type == 10 ? 84 : type == 11 ? 110 : type == 12 ? 144 : type == 13 ? 176 : 210;
@@ -230,6 +265,9 @@ static inline float packed_row_dot(const device uchar* row, const device float* 
     }
     return simd_sum(acc);
 }
+
+// Zero leaves the type in the dispatch parameters for the generic pipeline.
+constant uint inkling_expert_type [[function_constant(0)]];
 
 kernel void inkling_gate_up(
     const device uchar* weights [[buffer(0)]], const device float* x [[buffer(1)]],
@@ -244,8 +282,9 @@ kernel void inkling_gate_up(
     const device uchar* gate_row = weights + expert_row * p.gate_up_row_bytes;
     const device uchar* up_row = gate_row + ulong(p.hidden) * p.gate_up_row_bytes;
     const device float* input = x + (choice.slot / p.count) * p.dim;
-    float gate = packed_row_dot(gate_row, input, table, p.dim, p.gate_up_type, lane);
-    float up = packed_row_dot(up_row, input, table, p.dim, p.gate_up_type, lane);
+    const uint type = inkling_expert_type != 0 ? inkling_expert_type : p.gate_up_type;
+    float gate = packed_row_dot(gate_row, input, table, p.dim, type, lane);
+    float up = packed_row_dot(up_row, input, table, p.dim, type, lane);
     if (lane == 0) {
         gate *= choice.gate_up_scale;
         up *= choice.gate_up_scale;
@@ -268,7 +307,8 @@ kernel void inkling_down(
     InklingExpertChoice choice = choices[group.y];
     ulong expert_row = ulong(choice.expert) * p.dim + row;
     const device uchar* data = weights + expert_row * p.down_row_bytes;
-    float sum = packed_row_dot(data, hidden + group.y * p.hidden, table, p.hidden, p.down_type, lane);
+    const uint type = inkling_expert_type != 0 ? inkling_expert_type : p.down_type;
+    float sum = packed_row_dot(data, hidden + group.y * p.hidden, table, p.hidden, type, lane);
     if (lane == 0) down[choice.slot * p.dim + row] = choice.weight * (choice.down_scale * sum);
 }
 

@@ -1,6 +1,6 @@
 // This backend borrows packed expert banks from the GGUF file mapping. Only
 // routed activations and the reduced projection cross the command boundary.
-enum { GLLM_INKLING_MAX_EXPERTS = 32, GLLM_INKLING_BATCH = 32, GLLM_INKLING_SCRATCH = 16 << 20 };
+enum { GLLM_INKLING_MAX_EXPERTS = 32, GLLM_INKLING_BATCH = 32, GLLM_INKLING_GROUP_BATCH = 32, GLLM_INKLING_SCRATCH = 16 << 20 };
 
 typedef struct {
     uint32_t dim, hidden, gate_up_row_bytes, down_row_bytes;
@@ -16,6 +16,7 @@ typedef struct {
 typedef struct {
     id<MTLBuffer> gate_up, down;
     id<MTLBuffer> gate_up_table, down_table;
+    id<MTLComputePipelineState> gate_up_pipeline, down_pipeline; // Borrowed from the process-wide cache.
     NSUInteger gate_up_offset, down_offset;
     GLLMInklingParams params;
     uint32_t experts;
@@ -23,14 +24,28 @@ typedef struct {
 
 static id<MTLComputePipelineState> gllm_inkling_gate_up = nil;
 static id<MTLComputePipelineState> gllm_inkling_down = nil;
+static id<MTLLibrary> gllm_inkling_library = nil;
+static id<MTLComputePipelineState> gllm_inkling_specialized[2][2][41];
 static id<MTLComputePipelineState> gllm_inkling_reduce = nil;
 static id<MTLComputePipelineState> gllm_inkling_router_scores = nil;
 static id<MTLComputePipelineState> gllm_inkling_router_choices = nil;
+static id<MTLComputePipelineState> gllm_inkling_router_scores_batch = nil;
+static id<MTLComputePipelineState> gllm_inkling_group_choices = nil;
+static id<MTLComputePipelineState> gllm_inkling_group_gate_up = nil;
+static id<MTLComputePipelineState> gllm_inkling_group_down = nil;
 static id<MTLBuffer> gllm_inkling_x = nil;
 static id<MTLBuffer> gllm_inkling_hidden = nil;
 static id<MTLBuffer> gllm_inkling_down_out = nil;
 static id<MTLBuffer> gllm_inkling_out = nil;
 static id<MTLBuffer> gllm_inkling_choices = nil;
+
+static id<MTLFunction> gllm_inkling_new_expert_function(id<MTLLibrary> lib, NSString* name, uint32_t type, NSError** error) {
+    MTLFunctionConstantValues* values = [MTLFunctionConstantValues new];
+    [values setConstantValue:&type type:MTLDataTypeUInt atIndex:0];
+    id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:values error:error];
+    [values release];
+    return fn;
+}
 
 static bool gllm_metal_init_inkling(const char* source) {
     @autoreleasepool {
@@ -45,27 +60,71 @@ static bool gllm_metal_init_inkling(const char* source) {
         id<MTLLibrary> lib = [gllm_device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
         [options release];
         if (lib == nil) { gllm_set_error(@"failed to compile Inkling Metal kernels", error); return false; }
-        NSString* names[] = {@"inkling_gate_up", @"inkling_down", @"inkling_reduce", @"inkling_router_scores", @"inkling_router_choices"};
-        id<MTLComputePipelineState> states[5] = {nil};
-        for (int i = 0; i < 5; ++i) {
-            id<MTLFunction> function = [lib newFunctionWithName:names[i]];
+        NSString* names[] = {@"inkling_gate_up", @"inkling_down", @"inkling_reduce", @"inkling_router_scores", @"inkling_router_choices",
+            @"inkling_router_scores_batch", @"inkling_group_choices", @"inkling_group_gate_up", @"inkling_group_down"};
+        id<MTLComputePipelineState> states[sizeof(names) / sizeof(names[0])] = {nil};
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+            id<MTLFunction> function = i < 2 || i >= 7 ? gllm_inkling_new_expert_function(lib, names[i], 0, &error)
+                                             : [lib newFunctionWithName:names[i]];
             if (function != nil) states[i] = [gllm_device newComputePipelineStateWithFunction:function error:&error];
             [function release];
             if (states[i] == nil || [states[i] threadExecutionWidth] != 32 || [states[i] maxTotalThreadsPerThreadgroup] < 128) {
-                for (int j = 0; j <= i; ++j) [states[j] release];
+                for (size_t j = 0; j <= i; ++j) [states[j] release];
                 [lib release];
                 gllm_set_error(@"failed to create Inkling Metal pipeline", error);
                 return false;
             }
         }
-        [lib release];
+        gllm_inkling_library = lib;
         gllm_inkling_gate_up = states[0];
         gllm_inkling_down = states[1];
         gllm_inkling_reduce = states[2];
         gllm_inkling_router_scores = states[3];
         gllm_inkling_router_choices = states[4];
+        gllm_inkling_router_scores_batch = states[5];
+        gllm_inkling_group_choices = states[6];
+        gllm_inkling_group_gate_up = states[7];
+        gllm_inkling_group_down = states[8];
         return true;
     }
+}
+
+static id<MTLComputePipelineState> gllm_inkling_expert_pipeline(uint32_t type, bool down, bool grouped) {
+    id<MTLComputePipelineState> generic = grouped
+        ? (down ? gllm_inkling_group_down : gllm_inkling_group_gate_up)
+        : (down ? gllm_inkling_down : gllm_inkling_gate_up);
+    switch (type) {
+        case 8: // Q8_0
+        case 17: // IQ2_XS
+        case 18: // IQ3_XXS
+        case 20: // IQ4_NL
+        case 21: // IQ3_S
+        case 22: // IQ2_S
+        case 40: // NVFP4
+            break;
+        default:
+            return generic;
+    }
+    @synchronized(gllm_inkling_library) {
+        id<MTLComputePipelineState>* entry = &gllm_inkling_specialized[grouped][down][type];
+        if (*entry == nil) {
+            NSString* name = grouped
+                ? (down ? @"inkling_group_down" : @"inkling_group_gate_up")
+                : (down ? @"inkling_down" : @"inkling_gate_up");
+            NSError* error = nil;
+            id<MTLFunction> fn = gllm_inkling_new_expert_function(gllm_inkling_library, name, type, &error);
+            id<MTLComputePipelineState> state = fn != nil ? [gllm_device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            [fn release];
+            if ([state threadExecutionWidth] == 32 && [state maxTotalThreadsPerThreadgroup] >= 128) {
+                *entry = state;
+            } else {
+                [state release];
+                *entry = generic;
+            }
+        }
+        return *entry;
+    }
+    return generic;
 }
 
 static void gllm_metal_release_inkling(void* handle) {
@@ -96,6 +155,8 @@ static void* gllm_metal_new_inkling(const void* gate_up, long gate_up_len, const
             gllm_metal_release_inkling(w);
             return NULL;
         }
+        w->gate_up_pipeline = gllm_inkling_expert_pipeline(params->gate_up_type, false, false);
+        w->down_pipeline = gllm_inkling_expert_pipeline(params->down_type, true, false);
         return w;
     }
 }
@@ -124,20 +185,25 @@ static void gllm_inkling_encode_projection(id<MTLComputeCommandEncoder> enc, id<
     [enc dispatchThreadgroups:MTLSizeMake((rows + 3) / 4, p->count * p->batch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
-static void gllm_inkling_encode_packed_experts(id<MTLComputeCommandEncoder> enc, const GLLMInklingExperts* w,
-        const GLLMInklingParams* p, id<MTLBuffer> x, NSUInteger x_offset, id<MTLBuffer> choices,
-        id<MTLBuffer> hidden, id<MTLBuffer> down, id<MTLBuffer> out, NSUInteger out_offset) {
-    gllm_inkling_encode_projection(enc, gllm_inkling_gate_up, w->gate_up, w->gate_up_offset,
-        x, x_offset, hidden, choices, w->gate_up_table, p, p->hidden);
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    gllm_inkling_encode_projection(enc, gllm_inkling_down, w->down, w->down_offset,
-        hidden, 0, down, choices, w->down_table, p, p->dim);
-    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+static void gllm_inkling_encode_expert_reduction(id<MTLComputeCommandEncoder> enc, const GLLMInklingParams* p,
+        id<MTLBuffer> down, id<MTLBuffer> out, NSUInteger out_offset) {
     [enc setComputePipelineState:gllm_inkling_reduce];
     [enc setBuffer:down offset:0 atIndex:0];
     [enc setBuffer:out offset:out_offset atIndex:1];
     [enc setBytes:p length:sizeof(*p) atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake((p->dim + 127) / 128, p->batch, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gllm_inkling_encode_packed_experts(id<MTLComputeCommandEncoder> enc, const GLLMInklingExperts* w,
+        const GLLMInklingParams* p, id<MTLBuffer> x, NSUInteger x_offset, id<MTLBuffer> choices,
+        id<MTLBuffer> hidden, id<MTLBuffer> down, id<MTLBuffer> out, NSUInteger out_offset) {
+    gllm_inkling_encode_projection(enc, w->gate_up_pipeline, w->gate_up, w->gate_up_offset,
+        x, x_offset, hidden, choices, w->gate_up_table, p, p->hidden);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gllm_inkling_encode_projection(enc, w->down_pipeline, w->down, w->down_offset,
+        hidden, 0, down, choices, w->down_table, p, p->dim);
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gllm_inkling_encode_expert_reduction(enc, p, down, out, out_offset);
 }
 
 static bool gllm_metal_inkling_experts(void* handle, const float* x, const GLLMInklingChoice* choices,

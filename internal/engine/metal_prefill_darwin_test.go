@@ -112,6 +112,7 @@ func TestMetalWholePrefillParity(t *testing.T) {
 	}
 	forceExactMetalReference(t)
 	t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
+	t.Setenv("GOPHERLLM_METAL_CONCURRENT_PREFILL", "1")
 	for _, shared := range []string{"0", "1"} {
 		for _, arch := range []string{"ministral", "qwen3", "llama"} {
 			t.Run(shared+"/"+arch, func(t *testing.T) {
@@ -289,6 +290,7 @@ func TestMetalWholePrefillTiledAndScratchLimit(t *testing.T) {
 	}
 	forceExactMetalReference(t)
 	t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
+	t.Setenv("GOPHERLLM_METAL_CONCURRENT_PREFILL", "1")
 	c, cpu, gpu := metalPrefillFixture(t, "ministral")
 	c.SlidingWindow = 7
 	ck, cb := metalPrefillBuffer(t, c, 16384)

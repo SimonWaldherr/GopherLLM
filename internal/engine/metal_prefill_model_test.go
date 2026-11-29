@@ -37,7 +37,7 @@ func TestMetalWholePrefillModelParity(t *testing.T) {
 	ck, cb := metalPrefillBuffer(t, c, 96)
 	gk, gb := metalPrefillBuffer(t, c, 96)
 	var want, got []float32
-	for _, chunk := range []struct{ start, n int }{{0, 32}, {32, 17}, {19, 17}} {
+	for _, chunk := range []struct{ start, n int }{{0, 64}, {64, 17}, {19, 17}} {
 		tokens := make([]uint32, chunk.n)
 		for i := range tokens {
 			tokens[i] = uint32(i+chunk.start+3) % uint32(c.VocabSize)

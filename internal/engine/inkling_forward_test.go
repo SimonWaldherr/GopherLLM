@@ -229,7 +229,8 @@ func runInklingRealGGUF(t *testing.T, r *Runner, prompt []uint32, reference *os.
 	if os.Getenv("GOPHERLLM_INKLING_TEST_RESIDENT_PREFILL") == "1" && prefilled != len(prompt) {
 		t.Fatalf("resident Metal prefilled %d of %d tokens: %s", prefilled, len(prompt), MetalError())
 	}
-	t.Logf("prefill %d tokens in %s (%d resident Metal), CPU KV and convolution storage %d bytes", len(prompt), time.Since(start), prefilled, kvCacheStorageBytes(cache))
+	t.Logf("prefill %d tokens in %s (%d resident Metal, %d layer-batched, %d grouped MoE), CPU KV and convolution storage %d bytes",
+		len(prompt), time.Since(start), prefilled, cache.inkling.decode.layerBatched(), cache.inkling.decode.moeBatched(), kvCacheStorageBytes(cache))
 	var generated strings.Builder
 	referenceLogits := make([]float32, r.config.VocabSize)
 	evaluated, resident := 0, 0

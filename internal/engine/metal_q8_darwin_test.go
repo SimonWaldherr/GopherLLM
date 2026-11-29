@@ -41,7 +41,7 @@ func TestMetalQ8MatvecAndArgmax(t *testing.T) {
 		t.Skip(MetalError())
 	}
 	forceExactMetalReference(t)
-	for _, cols := range []int{256, 2560, 9728} {
+	for _, cols := range []int{256, 1152, 2560, 9728} {
 		t.Run(fmt.Sprint(cols), func(t *testing.T) {
 			cpu, w := metalQ8Fixture(t, 67, cols, int64(cols))
 			x := metalTestVector(cols)
@@ -430,7 +430,7 @@ func testMetalMatrixKTails(t *testing.T, downQ4 bool) {
 		t.Skip(MetalError())
 	}
 	forceExactMetalReference(t)
-	const inputCols, hiddenRows, outputRows = 512, 1024, 67
+	const inputCols, hiddenRows = 512, 1024
 	randomDown := randomQ6KRow
 	matvecDown := MatvecQ6KInto
 	prepareDown := metalbackend.PrepareQ6K
@@ -441,7 +441,12 @@ func testMetalMatrixKTails(t *testing.T, downQ4 bool) {
 		prepareDown = metalbackend.PrepareQ4K
 		fused = metalbackend.MatvecQ4K2SwiGLUQ4KBatch
 	}
-	for _, batch := range []int{1, 2, 16, 31, 32, 35, 129, 256} {
+	for _, batch := range []int{1, 2, 16, 31, 32, 35, 64, 129, 256} {
+		outputRows := 67
+		if batch == 64 {
+			// Exercise the bounds-free wide kernel on both gate and down.
+			outputRows = 64
+		}
 		rng := rand.New(rand.NewSource(197))
 		gateData := make([]byte, 0, hiddenRows*144)
 		upData := make([]byte, 0, hiddenRows*144)
