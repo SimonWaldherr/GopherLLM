@@ -90,7 +90,12 @@ func TestDecoderComparison(t *testing.T) {
 			var chosen uint32
 			var selected bool
 			if r.kind == loadedInkling {
-				resident, err := r.forwardInklingTokenContext(ctx, cache, buf, token, prompt+i, &logits)
+				var resident bool
+				if greedy {
+					chosen, selected, resident, err = r.forwardInklingGreedyContext(ctx, cache, buf, token, prompt+i, nil, 1, &logits)
+				} else {
+					resident, err = r.forwardInklingTokenContext(ctx, cache, buf, token, prompt+i, &logits)
+				}
 				if err != nil {
 					t.Fatal(err)
 				}

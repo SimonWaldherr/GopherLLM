@@ -140,16 +140,19 @@ func applyRepeatPenalty(logits []float32, recent []uint32, penalty float32) {
 	n := len(logits)
 	for _, tok := range recent {
 		if int(tok) < n {
-			v := logits[tok]
-			if !finite32(v) {
-				logits[tok] = negInf32
-			} else if v > 0 {
-				logits[tok] = v / penalty
-			} else {
-				logits[tok] = v * penalty
-			}
+			logits[tok] = penalizeRepeatedLogit(logits[tok], penalty)
 		}
 	}
+}
+
+func penalizeRepeatedLogit(v, penalty float32) float32 {
+	if !finite32(v) {
+		return negInf32
+	}
+	if v > 0 {
+		return v / penalty
+	}
+	return v * penalty
 }
 
 // sampleFromProbs draws from an already-normalized distribution.

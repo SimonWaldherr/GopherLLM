@@ -437,7 +437,7 @@ func prepareMetalDenseBatch(c Config, w ModelWeights, k *KVCache, b *DecodeBuffe
 	return batch >= 16 && batch <= metalBatchFFNMaxTokens && !metalDenseLittleBitModel(w) && os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil
 }
 
-func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, start, batch int, shortVerifier bool) (bool, error) {
+func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, start, batch int, shortVerifier, allRows, last bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -465,7 +465,13 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 	for i := range work.RopeTemperature {
 		work.RopeTemperature[i] = attentionTemperatureAt(c, start+i)
 	}
-	ok, err := s.decoder.PrefillBatch(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat)
+	var ok bool
+	var err error
+	if !allRows && !metalDenseLittleBitModel(w) && os.Getenv("GOPHERLLM_NO_METAL_PREFILL_TAIL") != "1" {
+		ok, err = s.decoder.PrefillGeneration(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat, last)
+	} else {
+		ok, err = s.decoder.PrefillBatch(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat)
+	}
 	runtime.KeepAlive(s)
 	return ok, err
 }

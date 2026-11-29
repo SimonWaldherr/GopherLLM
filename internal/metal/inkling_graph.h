@@ -67,11 +67,12 @@ typedef struct {
     uint32_t next, length, kv_width, history;
     uint32_t batched_tokens, moe_batched_tokens;
     bool split_attention, split_prefill_attention, wide_attention, fixed_attention;
-    bool batch_control, batch_ffn_control, parallel_control, residual_conv, shared_group_gate;
+    bool batch_control, batch_ffn_control, parallel_control, residual_conv, batch_residual_conv, shared_group_gate, paired_group_down;
     GLLMInklingGraphVisit *visits;
 } GLLMInklingGraphState;
 
 static id<MTLComputePipelineState> gllm_ig_pipe[IG_PIPE_COUNT];
+static id<MTLComputePipelineState> gllm_ig_conv_rows, gllm_ig_conv_rows_publish;
 
 static id<MTLComputePipelineState> gllm_ig_fixed_attention[IG_PIPE_COUNT - IG_ATTN];
 enum { GLLM_IG_FIXED_HEAD_DIM = 128, GLLM_IG_FIXED_REL_DIM = 16 };
@@ -157,6 +158,15 @@ static bool gllm_ig_init(const char *source) {
             } else {
                 [state release];
             }
+        }
+        NSString *conv_names[] = {@"inkling_graph_conv_rows", @"inkling_graph_conv_rows_publish"};
+        id<MTLComputePipelineState> *conv_pipes[] = {&gllm_ig_conv_rows, &gllm_ig_conv_rows_publish};
+        for (int i = 0; i < 2; ++i) {
+            id<MTLFunction> fn = [lib newFunctionWithName:conv_names[i]];
+            id<MTLComputePipelineState> pipe = fn == nil ? nil : [gllm_device newComputePipelineStateWithFunction:fn error:NULL];
+            [fn release];
+            if ([pipe maxTotalThreadsPerThreadgroup] >= 128) *conv_pipes[i] = pipe;
+            else [pipe release];
         }
         [lib release];
         return true;
@@ -398,12 +408,18 @@ static void *gllm_ig_state_new(void *handle, uint32_t length, uint32_t next) {
         s->batch_ffn_control = no_ffn_control == NULL || strcmp(no_ffn_control, "1") != 0;
         const char *no_shared_gate = getenv("GOPHERLLM_NO_INKLING_SHARED_GROUP_GATE");
         s->shared_group_gate = no_shared_gate == NULL || strcmp(no_shared_gate, "1") != 0;
+        const char *no_paired_down = getenv("GOPHERLLM_NO_INKLING_PAIRED_DOWN");
+        s->paired_group_down = no_paired_down == NULL || strcmp(no_paired_down, "1") != 0;
         const char *no_parallel_control = getenv("GOPHERLLM_NO_INKLING_PARALLEL_CONTROL");
         s->parallel_control = [g->pair length] >= 6 * (NSUInteger)c.dim * sizeof(float) &&
             (no_parallel_control == NULL || strcmp(no_parallel_control, "1") != 0);
         const char *no_residual_conv = getenv("GOPHERLLM_NO_INKLING_RESIDUAL_CONV");
         s->residual_conv = gllm_ig_pipe[IG_RESIDUAL_CONV] != nil &&
             (no_residual_conv == NULL || strcmp(no_residual_conv, "1") != 0);
+        const char *no_batch_residual_conv = getenv("GOPHERLLM_NO_INKLING_BATCH_RESIDUAL_CONV");
+        s->batch_residual_conv = s->residual_conv && c.conv_width > 1 && gllm_ig_conv_rows != nil &&
+            gllm_ig_conv_rows_publish != nil &&
+            (no_batch_residual_conv == NULL || strcmp(no_batch_residual_conv, "1") != 0);
         const char *no_split = getenv("GOPHERLLM_NO_INKLING_SPLIT_ATTENTION");
         s->split_attention = no_split == NULL || strcmp(no_split, "1") != 0;
         const char *decode_parts = getenv("GOPHERLLM_INKLING_DECODE_ATTN_PARTS");

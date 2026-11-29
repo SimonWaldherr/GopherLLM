@@ -8,7 +8,9 @@ static const char* gllm_matrix_source =
 "using namespace metal;\n"
 "constant uint quant [[function_constant(0)]];\n"
 "constant bool wide [[function_constant(1)]];\n"
-"struct Params { uint rows; uint cols; uint row_bytes; uint n_blocks; uint rows_per_group; uint batch; };\n"
+"constant bool split_k [[function_constant(2)]];\n"
+"constant bool reuse_block [[function_constant(3)]];\n"
+"struct Params { uint rows; uint cols; uint row_bytes; uint parts; uint rows_per_group; uint batch; };\n"
 "inline float scale16(const device uchar* b) {\n"
 " return float(as_type<half>(ushort(ushort(b[0]) | (ushort(b[1])<<8))));\n"
 "}\n"
@@ -37,9 +39,48 @@ static const char* gllm_matrix_source =
 " float sc=float(as_type<char>(b[192+h*8+part*2+lane/16]));\n"
 " return scale16(b+208)*sc*float4(int4(q)-32);\n"
 "}\n"
+// The narrow tile reuses GGUF block metadata across two 16-column steps.
+"struct WeightTileInfo {\n"
+" const device uchar *low;\n"
+" const device uchar *high;\n"
+" float scale;\n"
+" float minimum;\n"
+" float scale2;\n"
+" uint shift;\n"
+"};\n"
+"\n"
+"inline WeightTileInfo init_weight_tile(const device uchar* row, uint col, uint part) {\n"
+" if(quant==8) {\n"
+"  const device uchar* block=row+(col/32)*34;\n"
+"  return {block+2+part*4,nullptr,scale16(block),0,0,0};\n"
+" }\n"
+" if(quant==4) {\n"
+"  const device uchar* block=row+(col/256)*144;\n"
+"  uint group=(col%256)/32;\n"
+"  const device uchar* sc=block+4;\n"
+"  uint s=group<4?sc[group]&63:(sc[group+4]&15)|((sc[group-4]>>6)<<4);\n"
+"  uint m=group<4?sc[group+4]&63:(sc[group+4]>>4)|((sc[group]>>6)<<4);\n"
+"  return {block+16+((col%256)/64)*32+part*4,nullptr,\n"
+"          scale16(block)*float(s),scale16(block+2)*float(m),0,(group&1)*4};\n"
+" }\n"
+" const device uchar* block=row+(col/256)*210;\n"
+" uint c=col%256,h=c/128,group=(c%128)/32;\n"
+" float d=scale16(block+208);\n"
+" const device uchar* scale=block+192+h*8+group*2;\n"
+" return {block+h*64+(group&1)*32+part*4,block+128+h*32+part*4,\n"
+"         d*float(as_type<char>(scale[0])),0,d*float(as_type<char>(scale[1])),group*2};\n"
+"}\n"
+"inline float4 read_weight_half(thread const WeightTileInfo& w,uint phase) {\n"
+" uchar4 q=bytes4(w.low+phase*16);\n"
+" if(quant==8)return w.scale*float4(as_type<char4>(q));\n"
+" if(quant==4)return w.scale*float4((q>>w.shift)&15)-w.minimum;\n"
+" uchar4 hi=bytes4(w.high+phase*16);\n"
+" q=(w.shift>=4?q>>4:q&15)|(((hi>>w.shift)&3)<<4);\n"
+" return (phase==0?w.scale:w.scale2)*float4(int4(q)-32);\n"
+"}\n"
 "kernel void gllm_quant_matrix(const device uchar* weights [[buffer(0)]],\n"
 " const device float* x [[buffer(1)]], device float* out [[buffer(2)]],\n"
-" constant Params& p [[buffer(3)]], uint2 group [[threadgroup_position_in_grid]],\n"
+" constant Params& p [[buffer(3)]], uint3 group [[threadgroup_position_in_grid]],\n"
 " uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],\n"
 " threadgroup float4* tileVectors [[threadgroup(0)]]) {\n"
 " threadgroup float* tileA=reinterpret_cast<threadgroup float*>(tileVectors);\n"
@@ -48,39 +89,55 @@ static const char* gllm_matrix_source =
 " uint mr=(sg/2)*16,mc=(sg%2)*(wide?32:16);\n"
 " simdgroup_float8x8 c00(0.0f),c01(0.0f),c10(0.0f),c11(0.0f);\n"
 " simdgroup_float8x8 c02(0.0f),c03(0.0f),c12(0.0f),c13(0.0f);\n"
-" for(uint k0=0;k0<p.cols;k0+=16) {\n"
-"  uint localRow=tid/4,colGroup=tid%4;\n"
-"  uint r=row0+localRow,col=k0+colGroup*4;\n"
-"  uint block=(colGroup/2)*4+localRow/8;\n"
-"  uint packed=block*16+(localRow%8)*2+colGroup%2;\n"
-// Wide dispatches contain only complete row and token tiles. Their pipeline
-// specialization can omit the checks needed for the padded narrow tail.
-"  tileVectors[packed]=(wide||r<p.rows)?weight4_at(weights+ulong(r)*p.row_bytes,col):float4(0.0f);\n"
-"  uint token=token0+localRow;\n"
-"  tileVectors[128+packed]=(wide||token<p.batch)?*((const device float4*)(x+ulong(token)*p.cols+col)):float4(0.0f);\n"
-"  if(wide) tileVectors[256+packed]=*((const device float4*)(x+ulong(token+32)*p.cols+col));\n"
-"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"  for(uint k=0;k<16;k+=8) {\n"
-"   simdgroup_float8x8 a0,a1,b0,b1;\n"
-"   simdgroup_load(a0,tileA+mr*8+k*32,8);\n"
-"   simdgroup_load(a1,tileA+(mr+8)*8+k*32,8);\n"
-"   uint bIndex=(mc/32)*512+(mc%32)*8+k*32;\n"
-"   simdgroup_load(b0,tileB+bIndex,8,ulong2(0),true);\n"
-"   simdgroup_load(b1,tileB+bIndex+64,8,ulong2(0),true);\n"
-"   simdgroup_multiply_accumulate(c00,a0,b0,c00);\n"
-"   simdgroup_multiply_accumulate(c01,a0,b1,c01);\n"
-"   simdgroup_multiply_accumulate(c10,a1,b0,c10);\n"
-"   simdgroup_multiply_accumulate(c11,a1,b1,c11);\n"
-"   if(wide) {\n"
-"    simdgroup_load(b0,tileB+bIndex+128,8,ulong2(0),true);\n"
-"    simdgroup_load(b1,tileB+bIndex+192,8,ulong2(0),true);\n"
-"    simdgroup_multiply_accumulate(c02,a0,b0,c02);\n"
-"    simdgroup_multiply_accumulate(c03,a0,b1,c03);\n"
-"    simdgroup_multiply_accumulate(c12,a1,b0,c12);\n"
-"    simdgroup_multiply_accumulate(c13,a1,b1,c13);\n"
-"   }\n"
+" uint begin=0,end=p.cols;\n"
+" if(split_k) {\n"
+"  uint tiles=p.cols/16;\n"
+"  begin=16*(group.z*tiles/p.parts);\n"
+"  end=16*((group.z+1)*tiles/p.parts);\n"
+"  out+=ulong(group.z)*p.rows*p.batch;\n"
+" }\n"
+" uint localRow=tid/4,colGroup=tid%4;\n"
+" uint r=row0+localRow;\n"
+" uint block=(colGroup/2)*4+localRow/8;\n"
+" uint packed=block*16+(localRow%8)*2+colGroup%2;\n"
+" for(uint k0=begin;k0<end;k0+=(reuse_block?32:16)) {\n"
+"  float4 first=0.0f,second=0.0f;\n"
+"  if(reuse_block && (wide||r<p.rows)) {\n"
+"   WeightTileInfo meta=init_weight_tile(weights+ulong(r)*p.row_bytes,k0,colGroup);\n"
+"   first=read_weight_half(meta,0);\n"
+"   second=read_weight_half(meta,1);\n"
 "  }\n"
-"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  #pragma clang loop unroll(full)\n"
+"  for(uint step=0;step<(reuse_block?2:1);step++) {\n"
+"   uint col=k0+step*16+colGroup*4;\n"
+"   if(reuse_block)tileVectors[packed]=step==0?first:second;\n"
+"   else tileVectors[packed]=(wide||r<p.rows)?weight4_at(weights+ulong(r)*p.row_bytes,col):float4(0.0f);\n"
+"   uint token=token0+localRow;\n"
+"   tileVectors[128+packed]=(wide||token<p.batch)?*((const device float4*)(x+ulong(token)*p.cols+col)):float4(0.0f);\n"
+"   if(wide) tileVectors[256+packed]=*((const device float4*)(x+ulong(token+32)*p.cols+col));\n"
+"   threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"   for(uint k=0;k<16;k+=8) {\n"
+"    simdgroup_float8x8 a0,a1,b0,b1;\n"
+"    simdgroup_load(a0,tileA+mr*8+k*32,8);\n"
+"    simdgroup_load(a1,tileA+(mr+8)*8+k*32,8);\n"
+"    uint bIndex=(mc/32)*512+(mc%32)*8+k*32;\n"
+"    simdgroup_load(b0,tileB+bIndex,8,ulong2(0),true);\n"
+"    simdgroup_load(b1,tileB+bIndex+64,8,ulong2(0),true);\n"
+"    simdgroup_multiply_accumulate(c00,a0,b0,c00);\n"
+"    simdgroup_multiply_accumulate(c01,a0,b1,c01);\n"
+"    simdgroup_multiply_accumulate(c10,a1,b0,c10);\n"
+"    simdgroup_multiply_accumulate(c11,a1,b1,c11);\n"
+"    if(wide) {\n"
+"     simdgroup_load(b0,tileB+bIndex+128,8,ulong2(0),true);\n"
+"     simdgroup_load(b1,tileB+bIndex+192,8,ulong2(0),true);\n"
+"     simdgroup_multiply_accumulate(c02,a0,b0,c02);\n"
+"     simdgroup_multiply_accumulate(c03,a0,b1,c03);\n"
+"     simdgroup_multiply_accumulate(c12,a1,b0,c12);\n"
+"     simdgroup_multiply_accumulate(c13,a1,b1,c13);\n"
+"    }\n"
+"   }\n"
+"   threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  }\n"
 " }\n"
 // Wide tiles launch only when every output position is in bounds.
 " if(wide) {\n"
@@ -108,19 +165,25 @@ static const char* gllm_matrix_source =
 "}\n"
 ;
 
-static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t quant, bool wide) {
- static id<MTLComputePipelineState> pipelines[6]={nil};
- static bool attempted[6]={false};
+typedef enum { MATRIX_NARROW, MATRIX_WIDE, MATRIX_SPLIT, MATRIX_NARROW_REUSE, MATRIX_MODES } GLLMMatrixMode;
+
+static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t quant, GLLMMatrixMode mode) {
+ static id<MTLComputePipelineState> pipelines[MATRIX_MODES*3]={nil};
+ static bool attempted[MATRIX_MODES*3]={false};
  @synchronized(gllm_queue) {
-  int index=(quant==4?0:quant==6?1:2)+(wide?3:0);
+  int index=(quant==4?0:quant==6?1:2)+mode*3;
   if(!attempted[index]) {
    attempted[index]=true;
    NSError* error=nil;
    id<MTLLibrary> lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_matrix_source] options:nil error:&error];
    if(lib==nil) { gllm_set_error(@"failed to compile matrix prefill",error); return nil; }
+   bool split=mode==MATRIX_SPLIT, wide=split || mode==MATRIX_WIDE;
+   bool reuse_block=mode==MATRIX_NARROW_REUSE;
    MTLFunctionConstantValues* values=[[MTLFunctionConstantValues alloc] init];
    [values setConstantValue:&quant type:MTLDataTypeUInt atIndex:0];
    [values setConstantValue:&wide type:MTLDataTypeBool atIndex:1];
+   [values setConstantValue:&split type:MTLDataTypeBool atIndex:2];
+   [values setConstantValue:&reuse_block type:MTLDataTypeBool atIndex:3];
    id<MTLFunction> fn=[lib newFunctionWithName:@"gllm_quant_matrix" constantValues:values error:&error];
    id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:&error]:nil;
    if(pipe!=nil && [pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=128) pipelines[index]=pipe;
@@ -132,19 +195,24 @@ static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t q
  return nil;
 }
 static id<MTLComputePipelineState> gllm_metal_matrix_pipeline(uint32_t quant) {
- return gllm_metal_matrix_pipeline_variant(quant,false);
+ const char* opt=getenv("GOPHERLLM_NO_METAL_MATRIX_BLOCK_REUSE");
+ if(opt==NULL || strcmp(opt,"1")!=0) {
+  id<MTLComputePipelineState> narrow=gllm_metal_matrix_pipeline_variant(quant,MATRIX_NARROW_REUSE);
+  if(narrow!=nil)return narrow;
+ }
+ return gllm_metal_matrix_pipeline_variant(quant,MATRIX_NARROW);
 }
 
 static void gllm_metal_dispatch_matrix(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w,
- id<MTLBuffer> x, id<MTLBuffer> out, id<MTLComputePipelineState> pipe, int first, int count, bool wide) {
+ id<MTLBuffer> x, id<MTLBuffer> out, id<MTLComputePipelineState> pipe, int first, int count, bool wide, uint32_t parts) {
  [enc setComputePipelineState:pipe];
  [enc setThreadgroupMemoryLength:wide?6144:4096 atIndex:0];
  [enc setBuffer:w->weights offset:w->weight_offset atIndex:0];
  [enc setBuffer:x offset:(NSUInteger)first*w->cols*sizeof(float) atIndex:1];
  [enc setBuffer:out offset:(NSUInteger)first*w->rows*sizeof(float) atIndex:2];
- GLLMMetalParams p={(uint32_t)w->rows,(uint32_t)w->cols,(uint32_t)w->row_bytes,0,0,(uint32_t)count};
+ GLLMMetalParams p={(uint32_t)w->rows,(uint32_t)w->cols,(uint32_t)w->row_bytes,parts,0,(uint32_t)count};
  [enc setBytes:&p length:sizeof(p) atIndex:3];
- MTLSize groups=MTLSizeMake(((NSUInteger)w->rows+31)/32,wide?count/64:(count+31)/32,1);
+ MTLSize groups=MTLSizeMake(((NSUInteger)w->rows+31)/32,wide?count/64:(count+31)/32,parts);
  [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 
@@ -154,21 +222,40 @@ static bool gllm_metal_encode_matrix(id<MTLComputeCommandEncoder> enc,GLLMMetalW
  const char* setting=getenv("GOPHERLLM_METAL_MATRIX");
  if(setting!=NULL && strcmp(setting,"0")==0) return false;
  int full=w->rows%32==0?batch-batch%64:0;
- id<MTLComputePipelineState> wide=full>0?gllm_metal_matrix_pipeline_variant(quant,true):nil;
+ id<MTLComputePipelineState> wide=full>0?gllm_metal_matrix_pipeline_variant(quant,MATRIX_WIDE):nil;
  if(wide==nil) full=0;
  int tail=batch-full;
  id<MTLComputePipelineState> narrow=tail>0?gllm_metal_matrix_pipeline(quant):nil;
  if(tail>0 && narrow==nil) return false;
  // Both dispatches write disjoint token rows. No intermediate results need
  // to be shared, even when the caller uses a concurrent compute encoder.
- if(full>0) gllm_metal_dispatch_matrix(enc,w,x,out,wide,0,full,true);
- if(tail>0) gllm_metal_dispatch_matrix(enc,w,x,out,narrow,full,tail,false);
+ if(full>0) gllm_metal_dispatch_matrix(enc,w,x,out,wide,0,full,true,1);
+ if(tail>0) gllm_metal_dispatch_matrix(enc,w,x,out,narrow,full,tail,false,1);
  return true;
 }
 static bool gllm_metal_matrix_available(void) {
  if(!gllm_metal_init()) return false;
  for(int q=4;q<=8;q+=2) {
-  if(gllm_metal_matrix_pipeline(q)==nil || gllm_metal_matrix_pipeline_variant(q,true)==nil) return false;
+  if(gllm_metal_matrix_pipeline(q)==nil || gllm_metal_matrix_pipeline_variant(q,MATRIX_WIDE)==nil) return false;
  }
+ return true;
+}
+
+#define GLLM_MATRIX_SPLIT_PARTS 8
+
+// Split long reductions with complete wide tiles to expose more threadgroups.
+// The caller merges the FP32 partials before consuming the result.
+static bool gllm_metal_matrix_split_shape(int rows,int cols,int batch) {
+ return batch>=64 && batch%64==0 && rows%32==0 && cols%32==0 &&
+  cols>=4096 && rows<=cols/2;
+}
+
+static bool gllm_metal_encode_matrix_split(id<MTLComputeCommandEncoder> enc,GLLMMetalWeight* w,
+ id<MTLBuffer> x,id<MTLBuffer> partial,int batch,uint32_t quant) {
+ if(partial==nil || (quant!=6 && quant!=8) || !gllm_metal_matrix_split_shape(w->rows,w->cols,batch))return false;
+ if([partial length] < (NSUInteger)GLLM_MATRIX_SPLIT_PARTS*batch*w->rows*sizeof(float))return false;
+ id<MTLComputePipelineState> pipe=gllm_metal_matrix_pipeline_variant(quant,MATRIX_SPLIT);
+ if(pipe==nil)return false;
+ gllm_metal_dispatch_matrix(enc,w,x,partial,pipe,0,batch,true,GLLM_MATRIX_SPLIT_PARTS);
  return true;
 }

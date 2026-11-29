@@ -127,8 +127,39 @@ static bool gllm_ig_batch_prepare_attention(id<MTLComputeCommandEncoder> e, GLLM
     return true;
 }
 
-// Convolution still advances in token order. The remaining FFN preparation
-// uses disjoint residual rows and can share the same batch as the experts.
+static void gllm_ig_batch_residual_conv(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *slots,
+    GLLMInklingGraphLayer *l, id<MTLBuffer> input, uint32_t weights, id<MTLBuffer> history, NSUInteger offset,
+    uint32_t pos, uint32_t count, bool add) {
+    uint32_t dim = slots[0].cfg.dim, taps = slots[0].cfg.conv_width;
+    uint32_t p[] = {dim, taps, pos, count};
+    // Attention has finished with this slab. Keep raw inputs intact until the ring is updated.
+    id<MTLBuffer> output = slots[0].batch->inputs[2];
+    NSUInteger groups = (dim + 127) / 128;
+    [e setComputePipelineState:gllm_ig_conv_rows];
+    [e setBuffer:input offset:0 atIndex:0];
+    [e setBuffer:l->vectors offset:l->offset[weights] * sizeof(float) atIndex:1];
+    [e setBuffer:history offset:offset * sizeof(float) atIndex:2];
+    [e setBytes:p length:sizeof(p) atIndex:3];
+    [e setBuffer:output offset:0 atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(groups, count, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    gllm_ig_barrier(e);
+
+    // Publishing history and applying the convolved residual rows have disjoint writes.
+    [e setComputePipelineState:gllm_ig_conv_rows_publish];
+    [e setBuffer:input offset:0 atIndex:0];
+    [e setBuffer:history offset:offset * sizeof(float) atIndex:1];
+    [e setBytes:p length:sizeof(p) atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(groups, MIN(count, taps - 1), 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    for (uint32_t i = 0; i < count; ++i) {
+        gllm_ig_vec_from(e, slots[i].cur, output, (NSUInteger)i * dim * sizeof(float), dim, add);
+    }
+    gllm_ig_barrier(e);
+}
+
+// The remaining FFN preparation uses disjoint residual rows and can share
+// the same batch as the experts.
 static void gllm_ig_batch_prepare_ffn(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *slots, GLLMInklingGraphLayer *l,
     GLLMInklingGraphState *s, GLLMInklingGraphVisit v, uint32_t physical, uint32_t pos, uint32_t bank,
     uint32_t *blocks, uint32_t count, bool controlled) {
@@ -144,9 +175,11 @@ static void gllm_ig_batch_prepare_ffn(id<MTLComputeCommandEncoder> e, GLLMInklin
         ++*blocks;
         gllm_ig_barrier(e);
     }
-    // Each causal convolution consumes the history row published by its
-    // predecessor. Other FFN preparation has disjoint positions.
-    for (uint32_t i = 0; i < count; ++i) {
+    // The per-position fallback consumes the history row published by its predecessor.
+    if (s->batch_residual_conv) {
+        gllm_ig_batch_residual_conv(e, slots, l, batch->output[IG_WO], IG_POSTCONV, s->conv, history, pos, count, !new_block);
+    }
+    for (uint32_t i = 0; !s->batch_residual_conv && i < count; ++i) {
         GLLMInklingView post = {batch->output[IG_WO], i * row_bytes};
         if (s->residual_conv) {
             gllm_ig_residual_conv(e, &slots[i], l, post, IG_POSTCONV, s->conv, history, pos+i, !new_block);
@@ -241,8 +274,12 @@ static bool gllm_ig_batch_visit(id<MTLComputeCommandEncoder> e, GLLMInklingGraph
         // Attention no longer needs the staged inputs. Reuse two of those
         // slabs for normalized MoE input and the per-token reduction.
         if (!gllm_inkling_graph_moe_encode_rows(e, l->moe, batch->moe, batch->inputs[0], 0,
-                batch->inputs[1], 0, count, s->shared_group_gate)) return false;
-        for (uint32_t i = 0; i < count; ++i) {
+                batch->inputs[1], 0, count, s->shared_group_gate, s->paired_group_down)) return false;
+        if (s->batch_residual_conv) {
+            NSUInteger history = state.conv + (2*s->kv_width + dim) * (g->cfg.conv_width-1);
+            gllm_ig_batch_residual_conv(e, slots, l, batch->inputs[1], IG_FFNCONV, s->conv, history, pos, count, true);
+        }
+        for (uint32_t i = 0; !s->batch_residual_conv && i < count; ++i) {
             GLLMInklingView ffn = {batch->inputs[1], (NSUInteger)i * dim * sizeof(float)};
             gllm_ig_apply_ffn(e, &slots[i], l, s, state, pos+i, ffn);
         }

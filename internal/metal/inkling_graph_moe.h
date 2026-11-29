@@ -152,7 +152,7 @@ static void gllm_inkling_encode_grouped_experts(id<MTLComputeCommandEncoder> enc
 static bool gllm_inkling_graph_moe_encode_rows(id<MTLComputeCommandEncoder> enc,
         const GLLMInklingGraphMoE* moe, const GLLMInklingGraphMoEScratch* s,
         id<MTLBuffer> input, NSUInteger input_offset, id<MTLBuffer> output, NSUInteger output_offset,
-        uint32_t batch, bool shared_gate_up) {
+        uint32_t batch, bool shared_gate_up, bool paired_down) {
     if (enc == nil || moe == NULL || s == NULL || input == nil || output == nil ||
         gllm_inkling_router_scores == nil || gllm_inkling_router_choices == nil) return false;
     GLLMInklingRouterParams route = moe->params;
@@ -180,6 +180,8 @@ static bool gllm_inkling_graph_moe_encode_rows(id<MTLComputeCommandEncoder> enc,
     experts.count = route.count;
     experts.batch = batch;
     experts.shared_gate_up = shared_gate_up;
+    experts.paired_down = paired_down && batch > 1 && experts.dim % 2 == 0 &&
+        (experts.down_type == 20 || experts.down_type == 40);
     if (batch == 1) {
         gllm_inkling_encode_packed_experts(enc, moe->bank, &experts, input, input_offset, s->choices, s->hidden,
             s->down, output, output_offset);
@@ -193,5 +195,5 @@ static bool gllm_inkling_graph_moe_encode_rows(id<MTLComputeCommandEncoder> enc,
 static bool gllm_inkling_graph_moe_encode(id<MTLComputeCommandEncoder> enc,
         const GLLMInklingGraphMoE* moe, const GLLMInklingGraphMoEScratch* s,
         id<MTLBuffer> input, NSUInteger input_offset, id<MTLBuffer> output, NSUInteger output_offset) {
-    return gllm_inkling_graph_moe_encode_rows(enc, moe, s, input, input_offset, output, output_offset, 1, false);
+    return gllm_inkling_graph_moe_encode_rows(enc, moe, s, input, input_offset, output, output_offset, 1, false, false);
 }

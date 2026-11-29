@@ -59,7 +59,7 @@ kernel void inkling_group_choices(const device InklingExpertChoice* choices [[bu
         }
         groups[n++] = {first, pairs - first};
         dispatch[0] = (p.hidden + 3) / 4;
-        dispatch[3] = (p.dim + 3) / 4;
+        dispatch[3] = p.paired_down ? (p.dim + 7) / 8 : (p.dim + 3) / 4;
         dispatch[1] = dispatch[4] = n;
         dispatch[2] = dispatch[5] = 1;
     }
@@ -126,37 +126,37 @@ static inline float4 inkling_group_dots(const device uchar* row, const device fl
 }
 
 template<bool NV>
-static inline void inkling_group_gate_pair(const device uchar* gate, const device uchar* up,
+static inline void inkling_group_row_pair(const device uchar* first, const device uchar* second,
     const device float4* x, uint4 offsets, uint cols, uint lane, uint count,
-    thread float4& g, thread float4& u) {
+    thread float4& first_dot, thread float4& second_dot) {
     const uint segment = NV ? 16 : 32;
     const uint part = NV ? lane % 2 : lane % 4;
     const uint width = NV ? 2 : 4;
-    float4 gs = 0.0f, us = 0.0f;
+    float4 sum_a = 0.0f, sum_b = 0.0f;
     for (uint b = lane / width; b < cols / segment; b += 32 / width) {
         uint block = NV ? (b / 4) * 36 : b * 18;
         uint sub = b & 3u;
         uint byte = NV ? 4 + sub * 8 + part * 4 : 2 + part * 4;
-        uchar4 gq = *reinterpret_cast<const device packed_uchar4*>(gate + block + byte);
-        uchar4 uq = *reinterpret_cast<const device packed_uchar4*>(up + block + byte);
-        float4 gl = NV ? nvfp4_lookup(gq & uchar4(15)) : iq4_nl_lookup(gq & uchar4(15));
-        float4 gh = NV ? nvfp4_lookup(gq >> uchar4(4)) : iq4_nl_lookup(gq >> uchar4(4));
-        float4 ul = NV ? nvfp4_lookup(uq & uchar4(15)) : iq4_nl_lookup(uq & uchar4(15));
-        float4 uh = NV ? nvfp4_lookup(uq >> uchar4(4)) : iq4_nl_lookup(uq >> uchar4(4));
-        float gscale = NV ? read_nvfp4_scale(gate[block + sub]) : read_scale(gate + block);
-        float uscale = NV ? read_nvfp4_scale(up[block + sub]) : read_scale(up + block);
+        uchar4 qa = *reinterpret_cast<const device packed_uchar4*>(first + block + byte);
+        uchar4 qb = *reinterpret_cast<const device packed_uchar4*>(second + block + byte);
+        float4 alo = NV ? nvfp4_lookup(qa & uchar4(15)) : iq4_nl_lookup(qa & uchar4(15));
+        float4 ahi = NV ? nvfp4_lookup(qa >> uchar4(4)) : iq4_nl_lookup(qa >> uchar4(4));
+        float4 blo = NV ? nvfp4_lookup(qb & uchar4(15)) : iq4_nl_lookup(qb & uchar4(15));
+        float4 bhi = NV ? nvfp4_lookup(qb >> uchar4(4)) : iq4_nl_lookup(qb >> uchar4(4));
+        float scale_a = NV ? read_nvfp4_scale(first[block + sub]) : read_scale(first + block);
+        float scale_b = NV ? read_nvfp4_scale(second[block + sub]) : read_scale(second + block);
         uint col = b * (segment / 4) + part;
         #pragma clang loop unroll(full)
         for (uint t = 0; t < 4; ++t) {
             if (t < count) {
                 float4 a = x[offsets[t] + col], z = x[offsets[t] + col + width];
-                gs[t] += gscale * (dot(gl, a) + dot(gh, z));
-                us[t] += uscale * (dot(ul, a) + dot(uh, z));
+                sum_a[t] += scale_a * (dot(alo, a) + dot(ahi, z));
+                sum_b[t] += scale_b * (dot(blo, a) + dot(bhi, z));
             }
         }
     }
-    g = float4(simd_sum(gs.x), simd_sum(gs.y), simd_sum(gs.z), simd_sum(gs.w));
-    u = float4(simd_sum(us.x), simd_sum(us.y), simd_sum(us.z), simd_sum(us.w));
+    first_dot = float4(simd_sum(sum_a.x), simd_sum(sum_a.y), simd_sum(sum_a.z), simd_sum(sum_a.w));
+    second_dot = float4(simd_sum(sum_b.x), simd_sum(sum_b.y), simd_sum(sum_b.z), simd_sum(sum_b.w));
 }
 
 kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], const device float* x [[buffer(1)]],
@@ -176,10 +176,10 @@ kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], con
     uint type = inkling_expert_type == 0 ? p.gate_up_type : inkling_expert_type;
     float4 gate, up;
     if (p.shared_gate_up && work.count > 1 && type == 20) {
-        inkling_group_gate_pair<false>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
+        inkling_group_row_pair<false>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
             offsets / 4, p.dim, lane, work.count, gate, up);
     } else if (p.shared_gate_up && work.count > 1 && type == 40) {
-        inkling_group_gate_pair<true>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
+        inkling_group_row_pair<true>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
             offsets / 4, p.dim, lane, work.count, gate, up);
     } else {
         gate = inkling_group_dots(gate_row, x, table, p.dim, type, lane, offsets, work.count);
@@ -202,7 +202,7 @@ kernel void inkling_group_down(const device uchar* weights [[buffer(0)]], const 
     const device InklingExpertChoice* choices [[buffer(4)]], const device uchar* table [[buffer(5)]],
     const device InklingExpertGroup* groups [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    uint row = group.x * 4 + simd;
+    uint row = (group.x * 4 + simd) * (p.paired_down ? 2 : 1);
     if (row >= p.dim) return;
     InklingExpertGroup work = groups[group.y];
     choices += work.first;
@@ -210,10 +210,23 @@ kernel void inkling_group_down(const device uchar* weights [[buffer(0)]], const 
     const device uchar* data = weights + expert_row * p.down_row_bytes;
     uint4 offsets = (work.first + uint4(0, 1, 2, 3)) * p.hidden;
     uint type = inkling_expert_type == 0 ? p.down_type : inkling_expert_type;
-    float4 sums = inkling_group_dots(data, hidden, table, p.hidden, type, lane, offsets, work.count);
+    float4 sums, next = 0.0f;
+    // The grouped dispatch has an even output width when rows are paired.
+    // Reuse each activation load across adjacent rows of the same expert.
+    if (p.paired_down && work.count > 1) {
+        const device float4* input = reinterpret_cast<const device float4*>(hidden);
+        if (type == 20) inkling_group_row_pair<false>(data, data + p.down_row_bytes, input, offsets / 4,
+            p.hidden, lane, work.count, sums, next);
+        else inkling_group_row_pair<true>(data, data + p.down_row_bytes, input, offsets / 4,
+            p.hidden, lane, work.count, sums, next);
+    } else {
+        sums = inkling_group_dots(data, hidden, table, p.hidden, type, lane, offsets, work.count);
+        if (p.paired_down) next = inkling_group_dots(data + p.down_row_bytes, hidden, table, p.hidden, type, lane, offsets, work.count);
+    }
     if (lane == 0) {
         for (uint i = 0; i < work.count; ++i) {
             down[choices[i].slot * p.dim + row] = choices[i].weight * (choices[i].down_scale * sums[i]);
+            if (p.paired_down) down[choices[i].slot * p.dim + row + 1] = choices[i].weight * (choices[i].down_scale * next[i]);
         }
     }
 }

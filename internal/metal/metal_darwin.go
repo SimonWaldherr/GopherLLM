@@ -83,6 +83,7 @@ static id<MTLDevice> gllm_device = nil;
 static id<MTLCommandQueue> gllm_queue = nil;
 static id<MTLComputePipelineState> gllm_q4k_pipeline = nil;
 static id<MTLComputePipelineState> gllm_q5k_pipeline = nil;
+static id<MTLComputePipelineState> gllm_q5k_vector = nil;
 static id<MTLComputePipelineState> gllm_q6k_pipeline = nil;
 static id<MTLComputePipelineState> gllm_silu_pipeline = nil;
 static id<MTLComputePipelineState> gllm_argmax_pipeline = nil;
@@ -457,6 +458,32 @@ static const char* gllm_q5k_source =
 "    sum += simd_shuffle_xor(sum, offset);\n"
 "  }\n"
 "  if (sublane == 0) { out[row] = sum; }\n"
+"}\n"
+"kernel void gllm_q5k_matvec_vector(const device uchar* weights [[buffer(0)]],\n"
+" const device float4* x [[buffer(1)]],device float* out [[buffer(2)]],constant Params& p [[buffer(3)]],\n"
+" uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+" uint row=group*p.rows_per_group+sg;if(row>=p.rows)return;\n"
+" const device uchar* data=weights+ulong(row)*p.row_bytes;\n"
+" uint part=lane%8;float sum=0;\n"
+// Eight lanes cover a block. Each lane keeps its four fifth-bit bytes
+// while visiting all eight sub-blocks.
+" for(uint b=lane/8;b<p.n_blocks;b+=4) {\n"
+"  const device uchar* block=data+b*176;\n"
+"  ushort db=ushort(block[0]) | (ushort(block[1])<<8),mb=ushort(block[2]) | (ushort(block[3])<<8);\n"
+"  float d=float(as_type<half>(db)),dm=float(as_type<half>(mb));\n"
+"  uchar4 bits=*reinterpret_cast<const device packed_uchar4*>(block+16+part*4);\n"
+"  const device uchar* sc=block+4;\n"
+"  for(uint j=0;j<8;j++) {\n"
+"   uint scale=j<4?sc[j]&63:(sc[j+4]&15)|((sc[j-4]>>6)<<4);\n"
+"   uint minimum=j<4?sc[j+4]&63:(sc[j+4]>>4)|((sc[j]>>6)<<4);\n"
+"   uchar4 code=*reinterpret_cast<const device packed_uchar4*>(block+48+(j/2)*32+part*4);\n"
+"   code=((j&1)?code>>4:code&15)|(((bits>>j)&1)<<4);\n"
+"   float4 a=x[b*64+j*8+part];\n"
+"   float4 w=d*float(scale)*float4(code)-dm*float(minimum);\n"
+"   sum+=dot(w,a);\n"
+"  }\n"
+" }\n"
+" sum=simd_sum(sum);if(lane==0)out[row]=sum;\n"
 "}\n";
 
 static bool gllm_metal_available(void) {
@@ -511,9 +538,6 @@ static bool gllm_metal_init_q4k(void) {
 	}
 }
 
-// Unlike the Q4_K and Q6_K libraries, this one carries a single kernel: Q5_K
-// has no companion (SiLU rides with Q4_K, argmax with Q6_K), so there is no
-// second pipeline to create or unwind.
 static bool gllm_metal_init_q5k(void) {
 	@autoreleasepool {
 		if (!gllm_metal_init()) {
@@ -537,10 +561,19 @@ static bool gllm_metal_init_q5k(void) {
 		}
 		id<MTLComputePipelineState> q5_pipeline = [gllm_device newComputePipelineStateWithFunction:q5_fn error:&error];
 		[q5_fn release];
-		[library release];
 		if (q5_pipeline == nil) {
 			gllm_set_error(@"failed to create Q5_K Metal pipeline", error);
+			[library release];
 			return false;
+		}
+		id<MTLFunction> vector_fn = [library newFunctionWithName:@"gllm_q5k_matvec_vector"];
+		id<MTLComputePipelineState> vector = vector_fn != nil ? [gllm_device newComputePipelineStateWithFunction:vector_fn error:NULL] : nil;
+		[vector_fn release];
+		[library release];
+		if ([vector threadExecutionWidth] == 32 && [vector maxTotalThreadsPerThreadgroup] >= 128) {
+			gllm_q5k_vector = vector;
+		} else {
+			[vector release];
 		}
 		gllm_q5k_pipeline = q5_pipeline;
 		return true;
@@ -791,11 +824,14 @@ static void gllm_metal_encode_q4k(id<MTLComputeCommandEncoder> enc, GLLMMetalWei
 }
 
 static void gllm_metal_encode_q5k(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w, id<MTLBuffer> x_buffer) {
-	[enc setComputePipelineState:gllm_q5k_pipeline];
+	const char* setting = getenv("GOPHERLLM_NO_METAL_Q5_VECTOR");
+	int rows_per_group = gllm_metal_rows_per_group(w->rows, 4);
+	bool vector = gllm_q5k_vector != nil && (setting == NULL || strcmp(setting, "1") != 0)
+		&& [gllm_q5k_vector maxTotalThreadsPerThreadgroup] >= (NSUInteger)32 * rows_per_group;
+	[enc setComputePipelineState:vector ? gllm_q5k_vector : gllm_q5k_pipeline];
 	[enc setBuffer:w->weights offset:w->weight_offset atIndex:0];
 	[enc setBuffer:x_buffer offset:0 atIndex:1];
 	[enc setBuffer:w->out offset:0 atIndex:2];
-	int rows_per_group = gllm_metal_rows_per_group(w->rows, 4);
 	GLLMMetalParams params = {
 		.rows = (uint32_t)w->rows,
 		.cols = (uint32_t)w->cols,
@@ -806,7 +842,7 @@ static void gllm_metal_encode_q5k(id<MTLComputeCommandEncoder> enc, GLLMMetalWei
 	};
 	[enc setBytes:&params length:sizeof(params) atIndex:3];
 	MTLSize groups = MTLSizeMake(((NSUInteger)w->rows + (NSUInteger)rows_per_group - 1) / (NSUInteger)rows_per_group, 1, 1);
-	MTLSize threads = MTLSizeMake(32 * ((NSUInteger)rows_per_group / 2), 1, 1);
+	MTLSize threads = MTLSizeMake(32 * ((NSUInteger)rows_per_group / (vector ? 1 : 2)), 1, 1);
 	[enc dispatchThreadgroups:groups threadsPerThreadgroup:threads];
 }
 
@@ -3129,7 +3165,17 @@ func (d *Decoder) BindCache(index int, k, v []float32) bool {
 // Only the new suffix and outputs are published, after successful completion
 // and a final cancellation check. A false result leaves all Go data unchanged.
 func (d *Decoder) PrefillBatch(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32) (bool, error) {
-	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil)
+	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil, C.GLLM_PREFILL_ALL_ROWS)
+}
+
+// PrefillGeneration publishes the full KV suffix and, when requested, just the
+// last residual and output rows in the corresponding slots of the output slabs.
+func (d *Decoder) PrefillGeneration(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32, last bool) (bool, error) {
+	mode := C.GLLMPrefillOutput(C.GLLM_PREFILL_KV_ONLY)
+	if last {
+		mode = C.GLLM_PREFILL_LAST_ROW
+	}
+	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil, mode)
 }
 
 // VerifyBatch submits body, vocabulary projection and position-specific greedy
@@ -3144,10 +3190,10 @@ func (d *Decoder) VerifyBatch(ctx context.Context, input, sn, cs, temperature []
 			return false, nil
 		}
 	}
-	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, recent, penalty, tokens)
+	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, recent, penalty, tokens, C.GLLM_PREFILL_ALL_ROWS)
 }
 
-func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32, recent [][]uint32, penalty float32, tokens []uint32) (bool, error) {
+func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32, recent [][]uint32, penalty float32, tokens []uint32, mode C.GLLMPrefillOutput) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -3155,6 +3201,9 @@ func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature [
 		return false, nil
 	}
 	if recent != nil && (d.outputRows <= 0 || d.bf16Output || d.littleBit) {
+		return false, nil
+	}
+	if d.littleBit && mode != C.GLLM_PREFILL_ALL_ROWS {
 		return false, nil
 	}
 	n := (start + batch) * d.kvheads * 128
@@ -3184,7 +3233,7 @@ func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature [
 		}
 		rp, cp = (*C.uint32_t)(unsafe.Pointer(&history.tokens[0])), (*C.uint32_t)(unsafe.Pointer(&history.counts[0]))
 	}
-	ok := bool(C.gllm_prefill_batch(d.ptr, (*C.float)(unsafe.Pointer(&input[0])), (*C.float)(unsafe.Pointer(&sn[0])), (*C.float)(unsafe.Pointer(&cs[0])), (*C.float)(unsafe.Pointer(&temperature[0])), C.int(start), C.int(batch), C.bool(interleaved), C.bool(tiled), rp, cp, C.float(penalty)))
+	ok := bool(C.gllm_prefill_batch(d.ptr, (*C.float)(unsafe.Pointer(&input[0])), (*C.float)(unsafe.Pointer(&sn[0])), (*C.float)(unsafe.Pointer(&cs[0])), (*C.float)(unsafe.Pointer(&temperature[0])), C.int(start), C.int(batch), C.bool(interleaved), C.bool(tiled), rp, cp, C.float(penalty), mode))
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -3196,7 +3245,9 @@ func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature [
 	for layer := range keys {
 		C.gllm_prefill_publish_cache(d.ptr, C.int(layer), C.int(start), C.int(batch), (*C.float)(unsafe.Pointer(&keys[layer][0])), (*C.float)(unsafe.Pointer(&values[layer][0])))
 	}
-	C.gllm_prefill_publish_output(d.ptr, C.int(batch), (*C.float)(unsafe.Pointer(&residual[0])), (*C.float)(unsafe.Pointer(&output[0])))
+	if mode != C.GLLM_PREFILL_KV_ONLY {
+		C.gllm_prefill_publish_output(d.ptr, C.int(batch), (*C.float)(unsafe.Pointer(&residual[0])), (*C.float)(unsafe.Pointer(&output[0])), mode)
+	}
 	if recent != nil {
 		C.gllm_prefill_publish_tokens(d.ptr, C.int(batch), (*C.uint32_t)(unsafe.Pointer(&tokens[0])))
 	}

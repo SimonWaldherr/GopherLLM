@@ -736,7 +736,13 @@ decode:
 		}
 		if mtpDraftTokens == 0 {
 			if r.kind == loadedInkling {
-				if _, err := r.forwardInklingTokenContext(ctx, cache, buf, token, pos, &logits); err != nil {
+				var err error
+				if greedyFastPath {
+					nextToken, haveNextToken, _, err = r.forwardInklingGreedyContext(ctx, cache, buf, token, pos, recent, options.Sampler.RepeatPenalty, &logits)
+				} else {
+					_, err = r.forwardInklingTokenContext(ctx, cache, buf, token, pos, &logits)
+				}
+				if err != nil {
 					return buildResult(), err
 				}
 				pos++

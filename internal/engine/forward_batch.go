@@ -667,7 +667,7 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 		qScale, scale = scale, 1
 	}
 	if ropePairs == 64 {
-		handled, err := tryMetalDensePrefill(ctx, config, weights, cache, buf, startPos, p, allStates)
+		handled, err := tryMetalDensePrefill(ctx, config, weights, cache, buf, startPos, p, allStates, allStates || poolSum != nil, computeLast)
 		if err != nil {
 			return err
 		}

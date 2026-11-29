@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"math"
+	"os"
 )
 
 const inklingResidualEpsilon = 1e-6
@@ -437,15 +438,45 @@ func (r *Runner) forwardInklingToken(cache *KVCache, buf *DecodeBuffer, token ui
 }
 
 func (r *Runner) forwardInklingTokenContext(ctx context.Context, cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) (bool, error) {
+	resident, err := r.forwardInklingRawLogits(ctx, cache, buf, token, pos, logits)
+	if err == nil && r.inkling.LogitSoftcap > 0 {
+		buf.inkling.softcapLogits(*logits, r.inkling.LogitSoftcap)
+	}
+	return resident, err
+}
+
+func (r *Runner) forwardInklingRawLogits(ctx context.Context, cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if resident, err := r.tryInklingResident(ctx, cache, buf, token, pos, logits); resident || err != nil {
+	if resident, err := r.tryInklingResidentRaw(ctx, cache, buf, token, pos, logits); resident || err != nil {
 		return resident, err
 	}
 	r.forwardInklingBody(cache, buf, token, pos)
-	r.projectInklingLogits(buf, logits)
+	r.projectInklingRawLogits(buf, logits)
 	return false, nil
+}
+
+// A selected token consumes the step's output. Otherwise logits contains the
+// materialized scores expected by the existing sampler.
+func (r *Runner) forwardInklingGreedyContext(ctx context.Context, cache *KVCache, buf *DecodeBuffer, token uint32, pos int, recent []uint32, penalty float32, logits *[]float32) (next uint32, selected, resident bool, err error) {
+	cap := r.inkling.LogitSoftcap
+	if len(recent) == 0 {
+		penalty = 1
+	}
+	if cap <= 0 || !finite32(cap) || penalty < 1 || !finite32(penalty) || os.Getenv("GOPHERLLM_NO_INKLING_GREEDY_SOFTCAP") == "1" {
+		resident, err = r.forwardInklingTokenContext(ctx, cache, buf, token, pos, logits)
+		return 0, false, resident, err
+	}
+	resident, err = r.forwardInklingRawLogits(ctx, cache, buf, token, pos, logits)
+	if err != nil {
+		return 0, false, resident, err
+	}
+	next, selected = argmaxInklingSoftcap(*logits, cap, recent, penalty)
+	if !selected {
+		buf.inkling.softcapLogits(*logits, cap)
+	}
+	return next, selected, resident, nil
 }
 
 func (w *inklingWeights) positionScale(pos int) float32 {
@@ -465,11 +496,64 @@ func (r *Runner) finishInklingBody(buf *DecodeBuffer, x []float32, blocks [][]fl
 }
 
 func (r *Runner) projectInklingLogits(buf *DecodeBuffer, logits *[]float32) {
-	r.inkling.Output.MatvecInto(buf.XN, logits)
-	*logits = (*logits)[:r.config.VocabSize]
+	r.projectInklingRawLogits(buf, logits)
 	if r.inkling.LogitSoftcap > 0 {
 		buf.inkling.softcapLogits(*logits, r.inkling.LogitSoftcap)
 	}
+}
+
+func (r *Runner) projectInklingRawLogits(buf *DecodeBuffer, logits *[]float32) {
+	r.inkling.Output.MatvecInto(buf.XN, logits)
+	*logits = (*logits)[:r.config.VocabSize]
+}
+
+// cap is positive and finite and penalty is finite and at least one.
+func argmaxInklingSoftcap(logits []float32, cap float32, recent []uint32, penalty float32) (uint32, bool) {
+	inv := 1 / cap
+	best, score := 0, negInf32
+	cutoff := float32(math.NaN()) // No raw input can be excluded before a positive winner.
+	for i, raw := range logits {
+		if raw <= cutoff {
+			continue
+		}
+		v := cap * fastTanhF32(raw*inv)
+		if !finite32(v) || v <= score {
+			continue
+		}
+		if penalty > 1 {
+			for _, token := range recent {
+				if token == uint32(i) {
+					v = penalizeRepeatedLogit(v, penalty)
+				}
+			}
+		}
+		if v > score {
+			best, score = i, v
+			if score > 0 {
+				cutoff = inklingSoftcapCutoff(cap, inv, score)
+			}
+		}
+	}
+	return uint32(best), finite32(score)
+}
+
+// On the small positive branch, TanhF32 multiplies x by a polynomial in
+// [0, 1]. The rounded cap*x is therefore an upper bound. Search the positive
+// float32 bit patterns for the end of the interval excluded by that bound.
+// Nonpositive inputs cannot beat it either, and repeat penalties only lower
+// scores. Inputs are visited in index order so equality can be pruned.
+func inklingSoftcapCutoff(cap, inv, score float32) float32 {
+	lo, hi := uint32(0), math.Float32bits(math.MaxFloat32)
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		x := math.Float32frombits(mid) * inv
+		if x < .25 && cap*x <= score {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return math.Float32frombits(lo)
 }
 
 type inklingLogitSoftcapTask struct {

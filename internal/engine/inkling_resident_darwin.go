@@ -87,7 +87,7 @@ func (r *Runner) inklingDecodeState(ctx context.Context, cache *KVCache, pos int
 	return d, nil
 }
 
-func (r *Runner) tryInklingResident(ctx context.Context, cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) (bool, error) {
+func (r *Runner) tryInklingResidentRaw(ctx context.Context, cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) (bool, error) {
 	d, err := r.inklingDecodeState(ctx, cache, pos)
 	if d == nil {
 		return false, err
@@ -99,9 +99,6 @@ func (r *Runner) tryInklingResident(ctx context.Context, cache *KVCache, buf *De
 		return false, r.restoreInklingDecode(ctx, cache, buf)
 	}
 	d.tokens = append(d.tokens, token)
-	if w.LogitSoftcap > 0 {
-		buf.inkling.softcapLogits(*logits, w.LogitSoftcap)
-	}
 	return true, nil
 }
 

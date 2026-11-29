@@ -25,6 +25,32 @@ func TestInklingLogitSoftcapMatchesScalar(t *testing.T) {
 	}
 }
 
+func TestInklingGreedySoftcapMatchesMaterialized(t *testing.T) {
+	inf, nan := float32(math.Inf(1)), float32(math.NaN())
+	for _, cap := range []float32{math.SmallestNonzeroFloat32, .125, 30, math.MaxFloat32} {
+		for _, logits := range [][]float32{
+			{nan, 9 * cap, inf, -inf},
+			{cap * .2, cap * .2, cap * .19},
+			{0, -0, nan, -1},
+			{-inf, -9 * cap, -1},
+			{nan, nan},
+			inklingTestLogits(200058),
+		} {
+			recent := []uint32{0, 0, 1, 2, 2, 5, uint32(len(logits) - 1), uint32(len(logits))}
+			for _, penalty := range []float32{1, 1.1, math.MaxFloat32} {
+				wantLogits := slices.Clone(logits)
+				softcapF32(wantLogits, cap)
+				applyRepeatPenalty(wantLogits, recent, penalty)
+				want := argmaxFiniteToken(wantLogits)
+				got, ok := argmaxInklingSoftcap(logits, cap, recent, penalty)
+				if got != want || ok != finite32(wantLogits[want]) {
+					t.Fatalf("cap %g, penalty %g, %d logits: selected %d/%v, want %d/%v", cap, penalty, len(logits), got, ok, want, finite32(wantLogits[want]))
+				}
+			}
+		}
+	}
+}
+
 func BenchmarkInklingLogitSoftcap(b *testing.B) {
 	const cap = 30
 	source := inklingTestLogits(200058)

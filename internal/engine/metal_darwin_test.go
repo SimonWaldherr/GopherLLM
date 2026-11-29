@@ -274,9 +274,9 @@ func TestMetalQ5KMatvecMatchesCPU(t *testing.T) {
 		t.Skip(MetalError())
 	}
 	forceExactMetalReference(t)
-	const rows, cols = metalQ5KDirectMinRows, 256
+	const rows, cols = metalQ5KDirectMinRows + 1, 2304
 	rng := rand.New(rand.NewSource(94))
-	data := make([]byte, 0, rows*176)
+	data := make([]byte, 0, rows*(cols/256)*176)
 	for range rows {
 		data = append(data, randomQ5KRow(rng, cols)...)
 	}

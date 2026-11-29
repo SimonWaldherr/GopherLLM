@@ -14,7 +14,12 @@ import (
 
 func metalPrefillFixture(t testing.TB, arch string) (Config, ModelWeights, ModelWeights) {
 	t.Helper()
-	const dim, hidden, heads, kvheads = 256, 512, 4, 1
+	return metalPrefillFixtureWithFFN(t, arch, 512, GGMLTypeQ6_K)
+}
+
+func metalPrefillFixtureWithFFN(t testing.TB, arch string, hidden int, downType GGMLType) (Config, ModelWeights, ModelWeights) {
+	t.Helper()
+	const dim, heads, kvheads = 256, 4, 1
 	rng := rand.New(rand.NewSource(14117))
 	makeWeight := func(rows, cols int, typ GGMLType) Weight {
 		raw := make([]byte, 0)
@@ -56,7 +61,7 @@ func metalPrefillFixture(t testing.TB, arch string) (Config, ModelWeights, Model
 	}
 	cpu := ModelWeights{TokenEmbd: Weight{F32: emb, Rows: c.VocabSize, Cols: dim}, OutputNorm: ones(dim), Output: makeWeight(c.VocabSize, dim, GGMLTypeQ8_0)}
 	for i := 0; i < c.NLayers; i++ {
-		l := LayerWeights{AttnNorm: ones(dim), FFNNorm: ones(dim), WQ: makeWeight(heads*128, dim, GGMLTypeQ4_K), WK: makeWeight(128, dim, GGMLTypeQ6_K), WV: makeWeight(128, dim, GGMLTypeQ8_0), WO: makeWeight(dim, heads*128, GGMLTypeQ4_K), W1: makeWeight(hidden, dim, GGMLTypeQ4_K), W3: makeWeight(hidden, dim, GGMLTypeQ4_K), W2: makeWeight(dim, hidden, GGMLTypeQ6_K)}
+		l := LayerWeights{AttnNorm: ones(dim), FFNNorm: ones(dim), WQ: makeWeight(heads*128, dim, GGMLTypeQ4_K), WK: makeWeight(128, dim, GGMLTypeQ6_K), WV: makeWeight(128, dim, GGMLTypeQ8_0), WO: makeWeight(dim, heads*128, GGMLTypeQ4_K), W1: makeWeight(hidden, dim, GGMLTypeQ4_K), W3: makeWeight(hidden, dim, GGMLTypeQ4_K), W2: makeWeight(dim, hidden, downType)}
 		if arch == "qwen3" {
 			l.AttnQNorm = ones(128)
 			l.AttnKNorm = ones(128)
@@ -151,6 +156,78 @@ func TestMetalWholePrefillParity(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMetalWholePrefillGeneration(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip(MetalError())
+	}
+	t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
+	forceExactMetalReference(t)
+	c, _, weights := metalPrefillFixture(t, "qwen3")
+	const prefix, suffix = 32, 17
+	rk, rb := metalPrefillBuffer(t, c, prefix+suffix)
+	gk, gb := metalPrefillBuffer(t, c, prefix+suffix)
+	tokens := metalPrefillTokens(prefix + suffix)
+	var want, got []float32
+	t.Setenv("GOPHERLLM_NO_METAL_PREFILL_TAIL", "1")
+	ForwardBatchInto(c, weights, rk, rb, tokens[:prefix], 0, false, nil)
+	ForwardBatchInto(c, weights, rk, rb, tokens[prefix:], prefix, true, &want)
+	t.Setenv("GOPHERLLM_NO_METAL_PREFILL_TAIL", "")
+	ForwardBatchInto(c, weights, gk, gb, tokens[:prefix], 0, false, nil)
+	if gb.metalDense == nil || gb.metalDense.decoder.PrefillScratchBytes() == 0 {
+		t.Fatal("whole GPU cache-only prefill inactive")
+	}
+	checkMetalPrefillKV(t, gk, rk, prefix)
+	ForwardBatchInto(c, weights, gk, gb, tokens[prefix:], prefix, true, &got)
+	checkMetalPrefillKV(t, gk, rk, prefix+suffix)
+	assertMetalFiniteClose(t, got, want)
+	assertMetalFiniteClose(t, gb.XN, rb.XN)
+}
+
+func TestMetalWholePrefillSplitFFNDown(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip(MetalError())
+	}
+	t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
+	t.Setenv("GOPHERLLM_METAL_MATRIX", "1")
+	for _, fixture := range []struct {
+		arch       string
+		quant      GGMLType
+		concurrent string
+	}{
+		{"ministral", GGMLTypeQ6_K, "0"},
+		{"qwen3", GGMLTypeQ8_0, "1"},
+	} {
+		t.Run(fixture.arch, func(t *testing.T) {
+			t.Setenv("GOPHERLLM_METAL_CONCURRENT_PREFILL", fixture.concurrent)
+			c, _, gpu := metalPrefillFixtureWithFFN(t, fixture.arch, 4352, fixture.quant)
+			rk, rb := metalPrefillBuffer(t, c, 96)
+			gk, gb := metalPrefillBuffer(t, c, 96)
+			for _, step := range []struct{ start, n int }{{0, 64}, {64, 17}} {
+				var want, got []float32
+				tokens := metalPrefillTokens(step.n)
+				t.Setenv("GOPHERLLM_NO_METAL_SPLIT_K", "1")
+				ForwardBatchInto(c, gpu, rk, rb, tokens, step.start, true, &want)
+				t.Setenv("GOPHERLLM_NO_METAL_SPLIT_K", "0")
+				err := forwardBatchIntoContext(context.Background(), c, gpu, gk, gb, tokens, step.start, true, &got, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if gb.metalDense == nil || rb.metalDense == nil {
+					t.Fatal("whole GPU prefill did not execute")
+				}
+				const partials = 8
+				wantExtra := partials * 64 * c.Dim * 4
+				gotExtra := gb.metalDense.decoder.PrefillScratchBytes() - rb.metalDense.decoder.PrefillScratchBytes()
+				if gotExtra != wantExtra {
+					t.Fatalf("split scratch = %d bytes, want %d", gotExtra, wantExtra)
+				}
+				assertMetalFiniteClose(t, got, want)
+				checkMetalPrefillKV(t, gk, rk, step.start+step.n)
+			}
+		})
 	}
 }
 

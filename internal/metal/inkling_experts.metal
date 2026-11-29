@@ -6,6 +6,7 @@ struct InklingExpertsParams {
     uint gate_up_type, down_type, count, batch;
     float gate_cap, up_cap;
     uint shared_gate_up;
+    uint paired_down;
 };
 
 struct InklingExpertChoice {

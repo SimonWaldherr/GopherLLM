@@ -269,3 +269,127 @@ llama.cpp was build 12774 (`171527522`).
 | Inkling 2 Mini IQ4_NL | 115.18 | 182.80 | 27.73 | 28.58 |
 
 Rates are median tokens/s. [Isolated A/B](optimization-experiments.md#shared-activations-in-grouped-expert-gateup)
+
+## Dense FFN down with parallel reduction
+
+This serial M2 Max run used the same GGUFs and fixed 64-prompt/32-decode
+workloads. Each engine warmed once and contributed three timed samples.
+The 33 greedy selections matched in every repetition for all four
+checkpoints. The host reported nominal thermal state before and after
+each engine. llama.cpp was build 12774 (`171527522`).
+
+| Checkpoint | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 725.16 | 897.21 | 89.29 | 92.07 |
+| Qwen3 4B Q8_0 | 748.26 | 839.07 | 66.85 | 64.81 |
+| Inkling 2 Mini UD-Q3_K_XL | 97.03 | 152.22 | 24.77 | 26.16 |
+| Inkling 2 Mini IQ4_NL | 113.34 | 181.96 | 28.24 | 29.16 |
+
+Rates are median tokens/s. The split applies to the dense checkpoints.
+[Split reduction A/B](optimization-experiments.md#split-the-ffn-down-reduction-across-threadgroups)
+
+## Paired Inkling expert down rows
+
+The final default ran both Inkling checkpoints sequentially on the M2 Max
+against llama.cpp build 12774. Both engines used the recorded 64 prompt
+and 32 decode IDs. All 33 greedy decisions matched in every repetition.
+All 64 prompt positions and 32 decode positions used resident Metal
+execution in GopherLLM, including grouped Metal experts during prefill.
+
+| Checkpoint | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini UD-Q3_K_XL | 102.36 | 151.81 | 24.89 | 25.95 |
+| Inkling 2 Mini IQ4_NL | 111.69 | 167.67 | 25.97 | 17.54 |
+
+Rates are median tokens/s from three warm repetitions. The host reported
+nominal thermal state at the measurement boundaries, but other workloads
+were active and one-minute load fell from 468 to 241 during the run.
+The IQ4_NL llama.cpp warm decode rates spanned 13.34–24.90 tokens/s.
+A quiet-host run is needed to establish a decode lead.
+[Paired rows A/B](optimization-experiments.md#shared-activations-in-grouped-expert-down-projections)
+
+## Vectorized Q5_K decode on Inkling UD-Q3_K_XL
+
+The M2 Max ran llama.cpp build 12774 and the final GopherLLM default
+sequentially at 64 prompt and 32 decode tokens. All 33 greedy decisions
+matched in every repetition. Three warm samples per engine gave these
+median rates in tokens/s.
+
+| Engine | Prefill | Decode |
+| --- | ---: | ---: |
+| GopherLLM | 102.75 | 25.17 |
+| llama.cpp | 151.81 | 26.50 |
+
+Thermal state was nominal at all boundaries. One-minute host load ranged
+from 17.19 to 30.43. [Q5_K operator and model A/B](optimization-experiments.md#vector-loads-in-q5_k-decode)
+
+## Dense prefill with requested final outputs
+
+The M2 Max ran the final default and llama.cpp build 12774 sequentially
+on the same 64 prompt and 32 decode IDs. Each engine contributed three
+timed warm repetitions. All 33 choices matched in every repetition.
+
+| Checkpoint | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 741.39 | 898.07 | 89.63 | 92.11 |
+| Qwen3 4B Q8_0 | 752.49 | 844.32 | 65.11 | 64.79 |
+
+Rates are median tokens/s. Thermal state was nominal at every boundary
+and one-minute host load was 9.47–12.04. In separate 64-token parity
+tests the relative logit L2 errors against the mixed CPU/GPU reference
+were 5.08e-6 and 1.74e-6, respectively.
+[Final-layer A/B](optimization-experiments.md#compute-only-requested-outputs-in-the-final-dense-layer)
+
+## Narrow matrix tiles with shared block metadata
+
+The M2 Max ran the final default and llama.cpp build 12774 sequentially.
+Ministral and Qwen replayed 32 prompt and 32 forced decode IDs. Inkling
+used the established 64-prompt/32-decode workload. The table reports
+median tokens/s over three timed warm samples per engine.
+
+| Checkpoint | Prompt tokens | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 32 | 565.33 | 708.45 | 90.73 | 90.86 |
+| Qwen3 4B Q8_0 | 32 | 529.61 | 607.31 | 66.80 | 65.20 |
+| Inkling 2 Mini UD-Q3_K_XL | 64 | 104.64 | 152.77 | 24.61 | 26.04 |
+| Inkling 2 Mini IQ4_NL | 64 | 123.22 | 183.34 | 28.62 | 29.40 |
+
+All 33 greedy choices matched in every repetition. All 64 Inkling
+prompt positions used grouped Metal experts and every forced decode step
+remained resident. Thermal state was nominal at all boundaries.
+One-minute host load was 6.15–12.19.
+[Metadata reuse A/B](optimization-experiments.md#reuse-quantization-metadata-in-narrow-matrix-tiles)
+
+## Bounded greedy softcap selection in Inkling
+
+The final Inkling default and llama.cpp build 12774 ran sequentially on
+the M2 Max. Both used the same 64 prompt IDs and 32 forced decode IDs
+with no repeat penalty. GopherLLM now exercises the same deterministic
+decode path as generation. All 33 choices matched in every repetition.
+
+| Checkpoint | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini UD-Q3_K_XL | 104.75 | 152.43 | 25.27 | 25.62 |
+| Inkling 2 Mini IQ4_NL | 122.53 | 183.11 | 28.70 | 28.15 |
+
+Rates are median tokens/s over three warm samples. All prompt and decode
+positions remained Metal-resident in GopherLLM. Thermal state was nominal
+at the boundaries and one-minute host load was 4.25–4.75.
+[A/B with the standard 1.1 repeat penalty](optimization-experiments.md#exact-greedy-selection-with-bounded-softcap-work)
+
+## Batched Inkling residual convolutions
+
+On the M2 Max, GopherLLM and llama.cpp build 12774 ran sequentially
+with the same 64 prompt IDs and 32 forced decode IDs. The table reports
+median tokens/s over three warm samples per engine.
+
+| Checkpoint | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini UD-Q3_K_XL | 107.91 | 152.68 | 25.51 | 26.68 |
+| Inkling 2 Mini IQ4_NL | 127.28 | 184.17 | 29.07 | 28.53 |
+
+All 33 choices matched in every repetition. All prompt positions used
+grouped Metal experts and all decode steps stayed resident. Thermal
+state was nominal at the boundaries and one-minute host load was
+5.71–10.70.
+[Convolution schedules and A/B results](optimization-experiments.md#batched-residual-convolutions)

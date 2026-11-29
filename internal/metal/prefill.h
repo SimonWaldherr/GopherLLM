@@ -2,26 +2,30 @@
 static const char* gllm_prefill_source =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
-"struct PN { uint n; float eps; };\n"
+"struct PN { uint n; float eps; uint stride; uint parts; };\n"
 "kernel void pf_add_norm(device float* x [[buffer(0)]],const device float* update [[buffer(1)]],const device float* w [[buffer(2)]],device float* y [[buffer(3)]],constant PN& p [[buffer(4)]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]]) {\n"
 " threadgroup float sums[8];\n"
 " float sum=0;uint base=group*p.n;\n"
-" for(uint i=tid;i<p.n;i+=256){float value=x[base+i]+update[base+i];x[base+i]=value;sum+=value*value;}\n"
+" for(uint i=tid;i<p.n;i+=256){\n"
+"  float delta=update[base+i];\n"
+"  for(uint k=1;k<p.parts;k++)delta+=update[base+i+k*p.stride];\n"
+"  float value=x[base+i]+delta;x[base+i]=value;sum+=value*value;\n"
+" }\n"
 " sum=simd_sum(sum);if(lane==0)sums[sg]=sum;\n"
 " threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 " float total=simd_sum(lane<8?sums[lane]:0.0f);\n"
 " float scale=rsqrt(total/float(p.n)+p.eps);\n"
 " for(uint i=tid;i<p.n;i+=256)y[base+i]=x[base+i]*scale*w[i];\n"
 "}\n"
-"struct PR { uint heads,kvheads,interleaved,norm_mask; float epsilon; };\n"
+"struct PR { uint heads,kvheads,interleaved,flags; float epsilon; };\n"
 "kernel void pf_rope_kv(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],device float* rotatedQ [[buffer(3)]],device float* pendingK [[buffer(4)]],device float* pendingV [[buffer(5)]],const device float* sn [[buffer(6)]],const device float* cs [[buffer(7)]],const device float* temperature [[buffer(8)]],const device float* qnorm [[buffer(9)]],const device float* knorm [[buffer(10)]],constant PR& p [[buffer(11)]],uint2 group [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint simd [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
-" uint head=group.x,token=group.y,qkHeads=p.heads+p.kvheads;\n"
+" uint head=group.x+((p.flags&4u)!=0?p.heads:0),token=group.y,qkHeads=p.heads+p.kvheads;\n"
 " uint kvBase=token*p.kvheads*128;\n"
 " if(head>=qkHeads) { uint i=kvBase+(head-qkHeads)*128+tid;pendingV[i]=v[i];return; }\n"
 " bool key=head>=p.heads;\n"
 " uint base=key?kvBase+(head-p.heads)*128:(token*p.heads+head)*128;\n"
 " const device float* row=(key?k:q)+base;\n"
-" bool normalize=(p.norm_mask & (key?2u:1u))!=0;\n"
+" bool normalize=(p.flags & (key?2u:1u))!=0;\n"
 " threadgroup float sums[4],values[128];\n"
 " if(normalize) {\n"
 "  float x=row[tid],sum=simd_sum(x*x);\n"
@@ -38,7 +42,7 @@ static const char* gllm_prefill_source =
 " float value=tid==a?lo*c-hi*s:lo*s+hi*c;\n"
 " if(key)pendingK[base+tid]=value;else rotatedQ[base+tid]=value*temperature[token];\n"
 "}\n"
-"struct PA { uint heads,kvheads,stride,start_pos,window,chunks,base_token; float scale; };\n"
+"struct PA { uint heads,kvheads,stride,start_pos,window,chunks,base_token,out_base; float scale; };\n"
 "inline float4 pf_kv(const device float* prefix,const device float* pending,uint t,uint start,uint stride,uint kv,uint lane) {\n"
 " const device float* data=t<start?prefix:pending;\n"
 " ulong o=ulong(t<start?t:t-start)*stride+kv*128+lane;\n"
@@ -55,7 +59,8 @@ static const char* gllm_prefill_source =
 "  float next=max(m,score),a=exp(m-next),b=exp(score-next);\n"
 "  acc=acc*a+pf_kv(v,pendingV,t,p.start_pos,p.stride,kv,lane)*b;s=s*a+b;m=next;\n"
 " }\n"
-" out[qo]=acc.x/s;out[qo+32]=acc.y/s;out[qo+64]=acc.z/s;out[qo+96]=acc.w/s;\n"
+" ulong o=qo-ulong(p.out_base)*p.heads*128;\n"
+" out[o]=acc.x/s;out[o+32]=acc.y/s;out[o+64]=acc.z/s;out[o+96]=acc.w/s;\n"
 "}\n"
 "kernel void pf_attention_part(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],const device float* pendingK [[buffer(3)]],const device float* pendingV [[buffer(4)]],device float* partial [[buffer(5)]],constant PA& p [[buffer(6)]],uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " uint token=group.x+p.base_token,head=group.y,kv=head/(p.heads/p.kvheads),pos=p.start_pos+token;\n"
@@ -87,7 +92,7 @@ static const char* gllm_prefill_source =
 "  float a=exp(partial[po+128]-m);s+=a*partial[po+129];\n"
 "  acc+=a*float4(partial[po+lane],partial[po+lane+32],partial[po+lane+64],partial[po+lane+96]);\n"
 " }\n"
-" ulong o=ulong(token)*p.heads*128+head*128+lane;\n"
+" ulong o=ulong(token-p.out_base)*p.heads*128+head*128+lane;\n"
 " out[o]=acc.x/s;out[o+32]=acc.y/s;out[o+64]=acc.z/s;out[o+96]=acc.w/s;\n"
 "}\n"
 ;
@@ -96,13 +101,15 @@ static const char* gllm_prefill_source =
 // never alias a shared Go cache: a failed/canceled submission publishes nothing.
 enum {
  PF_X,PF_XN,PF_Q,PF_QR,PF_K,PF_V,PF_ATTN,PF_PROJ,PF_GATE,PF_UP,PF_HID,
- PF_SN,PF_CS,PF_TEMP,PF_PENDING_K,PF_PENDING_V,PF_PARTIAL,PF_LOGITS,PF_ARGMAX,PF_RECENT,PF_LBZ,PF_BUFFERS,
+ PF_SN,PF_CS,PF_TEMP,PF_PENDING_K,PF_PENDING_V,PF_PARTIAL,PF_LOGITS,PF_ARGMAX,PF_RECENT,PF_LBZ,PF_SPLIT,PF_BUFFERS,
 };
 #define GLLM_PREFILL_PARTIAL_BYTES ((NSUInteger)64*1024*1024)
 #define GLLM_PREFILL_TOTAL_BYTES ((NSUInteger)256*1024*1024)
 typedef struct { id<MTLBuffer> b[PF_BUFFERS]; } GLLMPrefill;
-typedef struct { uint32_t heads,kvheads,interleaved,norm_mask;float epsilon; } GLLMPrefillRope;
-typedef struct { uint32_t heads,kvheads,stride,start_pos,window,chunks,base_token;float scale; } GLLMPrefillAttention;
+typedef enum { GLLM_PREFILL_ALL_ROWS, GLLM_PREFILL_LAST_ROW, GLLM_PREFILL_KV_ONLY } GLLMPrefillOutput;
+typedef struct { uint32_t n; float eps; uint32_t stride,parts; } GLLMPrefillNorm;
+typedef struct { uint32_t heads,kvheads,interleaved,flags;float epsilon; } GLLMPrefillRope;
+typedef struct { uint32_t heads,kvheads,stride,start_pos,window,chunks,base_token,out_base;float scale; } GLLMPrefillAttention;
 static id<MTLComputePipelineState> gllm_prefill_pipes[5]={nil};
 
 static void gllm_prefill_release(void* ptr) {
@@ -131,7 +138,7 @@ static bool gllm_prefill_init(void) {
  }
  return false;
 }
-static bool gllm_prefill_buffers(GLLMDecoder* d,int batch,int start_pos,bool tiled,bool verify) {
+static bool gllm_prefill_buffers(GLLMDecoder* d,int batch,int start_pos,bool tiled,bool verify,bool split) {
  NSUInteger p=(NSUInteger)batch,q=(NSUInteger)d->heads*128,kv=(NSUInteger)d->kvheads*128;
  NSUInteger gate=d->littleBitZ!=nil?0:p*d->hidden;
  NSUInteger chunks=((NSUInteger)start_pos+p+31)/32;
@@ -144,19 +151,30 @@ static bool gllm_prefill_buffers(GLLMDecoder* d,int batch,int start_pos,bool til
  };
  GLLMPrefill* work=d->prefill;
  NSUInteger total=0;
- for(int i=0;i<PF_BUFFERS;i++){
+ for(int i=0;i<PF_SPLIT;i++){
   if(count[i]>GLLM_PREFILL_TOTAL_BYTES/sizeof(float))return false;
   NSUInteger bytes=count[i]*sizeof(float);
   if(work!=NULL)bytes=MAX(bytes,[work->b[i] length]);
   if(bytes>GLLM_PREFILL_TOTAL_BYTES-total)return false;total+=bytes;
  }
  if(work==NULL){work=calloc(1,sizeof(GLLMPrefill));if(work==NULL)return false;d->prefill=work;}
- for(int i=0;i<PF_BUFFERS;i++){
+ // Optional partials must never force an otherwise supported chunk to fall back.
+ if([work->b[PF_SPLIT] length]>GLLM_PREFILL_TOTAL_BYTES-total){
+  [work->b[PF_SPLIT] release];work->b[PF_SPLIT]=nil;
+ }
+ for(int i=0;i<PF_SPLIT;i++){
   NSUInteger bytes=count[i]*sizeof(float);
   if([work->b[i] length]>=bytes)continue;
   [work->b[i] release];work->b[i]=nil;
   work->b[i]=gllm_dec_buffer(count[i]);
   if(work->b[i]==nil)return false;
+ }
+ if(split){
+  NSUInteger bytes=GLLM_MATRIX_SPLIT_PARTS*p*d->dim*sizeof(float);
+  if(bytes<=GLLM_PREFILL_TOTAL_BYTES-total && [work->b[PF_SPLIT] length]<bytes){
+   [work->b[PF_SPLIT] release];
+   work->b[PF_SPLIT]=[gllm_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+  }
  }
  return true;
 }
@@ -169,17 +187,18 @@ static NSUInteger gllm_prefill_bytes(void* ptr) {
 // Preserve the separate addition's float32 residual and dec_norm's strided
 // accumulation/SIMD reduction order while eliminating one dispatch per norm.
 // Each thread owns its residual elements throughout the reduction barrier.
-static void gllm_prefill_add_norm(id<MTLComputeCommandEncoder> e,id<MTLBuffer> x,id<MTLBuffer> update,id<MTLBuffer> w,id<MTLBuffer> out,int n,int groups,float eps) {
- [e setComputePipelineState:gllm_prefill_pipes[4]];[e setBuffer:x offset:0 atIndex:0];[e setBuffer:update offset:0 atIndex:1];
+static void gllm_prefill_add_norm(id<MTLComputeCommandEncoder> e,id<MTLBuffer> x,id<MTLBuffer> update,id<MTLBuffer> w,id<MTLBuffer> out,int n,int groups,float eps,bool split,NSUInteger x_offset) {
+ [e setComputePipelineState:gllm_prefill_pipes[4]];[e setBuffer:x offset:x_offset atIndex:0];[e setBuffer:update offset:0 atIndex:1];
  [e setBuffer:w offset:0 atIndex:2];[e setBuffer:out offset:0 atIndex:3];
- GLLMNormParams p={(uint32_t)n,eps};[e setBytes:&p length:sizeof(p) atIndex:4];
+ GLLMPrefillNorm p={(uint32_t)n,eps,(uint32_t)n*groups,split?GLLM_MATRIX_SPLIT_PARTS:1};
+ [e setBytes:&p length:sizeof(p) atIndex:4];
  [e dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
 }
 // One threadgroup per head keeps the normalized row local until rotation.
-static void gllm_prefill_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,int layer,int batch,bool interleaved) {
+static void gllm_prefill_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,int layer,int batch,bool interleaved,bool kv_only) {
  NSUInteger offset=(NSUInteger)layer*batch*d->kvheads*128*sizeof(float);
- uint32_t norm_mask=(l->qNorm!=nil?1u:0u)|(l->kNorm!=nil?2u:0u);
- GLLMPrefillRope rp={(uint32_t)d->heads,(uint32_t)d->kvheads,(uint32_t)interleaved,norm_mask,d->eps};
+ uint32_t flags=(l->qNorm!=nil?1u:0u)|(l->kNorm!=nil?2u:0u)|(kv_only?4u:0u);
+ GLLMPrefillRope rp={(uint32_t)d->heads,(uint32_t)d->kvheads,(uint32_t)interleaved,flags,d->eps};
  [e setComputePipelineState:gllm_prefill_pipes[0]];
  [e setBuffer:p->b[PF_Q] offset:0 atIndex:0];[e setBuffer:p->b[PF_K] offset:0 atIndex:1];
  [e setBuffer:p->b[PF_V] offset:0 atIndex:2];[e setBuffer:p->b[PF_QR] offset:0 atIndex:3];
@@ -188,18 +207,19 @@ static void gllm_prefill_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,G
  [e setBuffer:p->b[PF_TEMP] offset:0 atIndex:8];
  [e setBuffer:l->qNorm ?: p->b[PF_Q] offset:0 atIndex:9];[e setBuffer:l->kNorm ?: p->b[PF_K] offset:0 atIndex:10];
  [e setBytes:&rp length:sizeof(rp) atIndex:11];
- [e dispatchThreadgroups:MTLSizeMake(d->heads+2*d->kvheads,batch,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+ [e dispatchThreadgroups:MTLSizeMake((kv_only?0:d->heads)+2*d->kvheads,batch,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
-static void gllm_prefill_attention(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,id<MTLBuffer> q,int layer,int batch,int start_pos,bool tiled,bool concurrent) {
+static void gllm_prefill_attention(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,id<MTLBuffer> q,int layer,int batch,int start_pos,bool tiled,bool concurrent,bool last_only) {
  uint32_t last=(uint32_t)(start_pos+batch-1),window=(uint32_t)MAX(l->window,0);
  uint32_t span=window>0 && last>window?window+1:last+1,chunks=(span+31)/32;
  NSUInteger one=(NSUInteger)d->heads*chunks*130*sizeof(float),capacity=[p->b[PF_PARTIAL] length]/one;
  NSUInteger offset=(NSUInteger)layer*batch*d->kvheads*128*sizeof(float);
  bool parts=tiled && capacity>0;
  int tile=parts?MIN((NSUInteger)batch,capacity):batch;
- for(int first=0;first<batch;first+=tile){
+ uint32_t out_base=last_only?(uint32_t)(batch-1):0;
+ for(int first=(int)out_base;first<batch;first+=tile){
   int n=MIN(tile,batch-first);
-  GLLMPrefillAttention ap={(uint32_t)d->heads,(uint32_t)d->kvheads,(uint32_t)d->kvheads*128,(uint32_t)start_pos,window,chunks,(uint32_t)first,d->scale};
+  GLLMPrefillAttention ap={(uint32_t)d->heads,(uint32_t)d->kvheads,(uint32_t)d->kvheads*128,(uint32_t)start_pos,window,chunks,(uint32_t)first,out_base,d->scale};
   [e setComputePipelineState:gllm_prefill_pipes[parts?2:1]];
   [e setBuffer:q offset:0 atIndex:0];[e setBuffer:l->k offset:0 atIndex:1];[e setBuffer:l->v offset:0 atIndex:2];
   [e setBuffer:p->b[PF_PENDING_K] offset:offset atIndex:3];[e setBuffer:p->b[PF_PENDING_V] offset:offset atIndex:4];
@@ -224,7 +244,7 @@ static void gllm_prefill_project(id<MTLComputeCommandEncoder> e,GLLMDecodeLayer*
  if(l->littleBit[m]!=NULL)gllm_encode_littlebit_matvec(e,l->littleBit[m],in,z,out,batch,false);
  else gllm_prefill_quantized(e,l->w[m],l->quant[m],in,out,batch);
 }
-static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,const float* cs,const float* temperature,int start_pos,int batch,bool interleaved,bool tiled,const uint32_t* recent,const uint32_t* counts,float penalty) {
+static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,const float* cs,const float* temperature,int start_pos,int batch,bool interleaved,bool tiled,const uint32_t* recent,const uint32_t* counts,float penalty,GLLMPrefillOutput output_mode) {
  @autoreleasepool {
  GLLMDecoder* d=ptr;
  if(d==NULL || batch<2 || batch>256 || start_pos<0 || start_pos>d->maxlen-batch || input==NULL || sn==NULL || cs==NULL || temperature==NULL)return false;
@@ -237,9 +257,17 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
  if(setting!=NULL && strcmp(setting,"0")==0)concurrent=false;
  if(setting!=NULL && strcmp(setting,"1")==0)concurrent=true;
  concurrent=concurrent && !verify && !littleBit;
+ const char* matrix=getenv("GOPHERLLM_METAL_MATRIX");
+ const char* no_split=getenv("GOPHERLLM_NO_METAL_SPLIT_K");
+ bool split=!verify && !littleBit && gllm_metal_matrix_split_shape(d->dim,d->hidden,batch) &&
+  (matrix==NULL || strcmp(matrix,"0")!=0) && (no_split==NULL || strcmp(no_split,"1")!=0);
+ if(split){
+  split=false;
+  for(int i=0;i<d->layers;i++)if(d->layer[i].quant[6]==6 || d->layer[i].quant[6]==8){split=true;break;}
+ }
  if(verify && (littleBit || d->outputQuant==16 || batch>8 || d->outputWeight==NULL || recent==NULL || !isfinite(penalty) || penalty<=0))return false;
  if(verify)for(int i=0;i<batch;i++)if(counts[i]>GLLM_REPEAT_WINDOW)return false;
- if(!gllm_prefill_init() || !gllm_prefill_buffers(d,batch,start_pos,tiled,verify))return false;
+ if(!gllm_prefill_init() || !gllm_prefill_buffers(d,batch,start_pos,tiled,verify,split))return false;
  GLLMPrefill* p=d->prefill;
  for(int layer=0;layer<d->layers;layer++)for(int i=0;i<7;i++){
   GLLMDecodeLayer* l=&d->layer[layer];
@@ -257,31 +285,43 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
  gllm_decode_barrier(e,concurrent);
  for(int layer=0;layer<d->layers;layer++){
   GLLMDecodeLayer* l=&d->layer[layer];
-  gllm_prefill_project(e,l,0,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_Q],batch);
+  // The final layer still publishes K/V for every token. Only the
+  // requested hidden rows need attention and feed-forward outputs.
+  bool final=layer+1==d->layers;
+  bool kv_only=final && output_mode==GLLM_PREFILL_KV_ONLY;
+  bool last_only=final && output_mode==GLLM_PREFILL_LAST_ROW;
+  if(!kv_only)gllm_prefill_project(e,l,0,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_Q],batch);
   gllm_prefill_project(e,l,1,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_K],batch);
   gllm_prefill_project(e,l,2,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_V],batch);
   gllm_decode_barrier(e,concurrent);
-  gllm_prefill_rope_kv(e,d,l,p,layer,batch,interleaved);
+  gllm_prefill_rope_kv(e,d,l,p,layer,batch,interleaved,kv_only);
+  if(kv_only)break;
   gllm_decode_barrier(e,concurrent);
-  gllm_prefill_attention(e,d,l,p,p->b[PF_QR],layer,batch,start_pos,tiled,concurrent);
+  gllm_prefill_attention(e,d,l,p,p->b[PF_QR],layer,batch,start_pos,tiled,concurrent,last_only);
+  int rows=last_only?1:batch;
+  NSUInteger x_offset=last_only?(NSUInteger)(batch-1)*d->dim*sizeof(float):0;
   gllm_decode_barrier(e,concurrent);
-  gllm_prefill_project(e,l,3,p->b[PF_ATTN],p->b[PF_LBZ],p->b[PF_PROJ],batch);
+  gllm_prefill_project(e,l,3,p->b[PF_ATTN],p->b[PF_LBZ],p->b[PF_PROJ],rows);
   gllm_decode_barrier(e,concurrent);
-  gllm_prefill_add_norm(e,p->b[PF_X],p->b[PF_PROJ],l->ffnNorm,p->b[PF_XN],d->dim,batch,d->eps);
+  gllm_prefill_add_norm(e,p->b[PF_X],p->b[PF_PROJ],l->ffnNorm,p->b[PF_XN],d->dim,rows,d->eps,false,x_offset);
   gllm_decode_barrier(e,concurrent);
   if(littleBit){
    gllm_encode_littlebit_gate_up(e,l->littleBit[4],l->littleBit[5],p->b[PF_XN],p->b[PF_LBZ],(NSUInteger)batch*d->littleBitStride,p->b[PF_HID],batch,false);
   }else{
-   gllm_prefill_quantized(e,l->w[4],l->quant[4],p->b[PF_XN],p->b[PF_GATE],batch);
-   gllm_prefill_quantized(e,l->w[5],l->quant[5],p->b[PF_XN],p->b[PF_UP],batch);
+   gllm_prefill_quantized(e,l->w[4],l->quant[4],p->b[PF_XN],p->b[PF_GATE],rows);
+   gllm_prefill_quantized(e,l->w[5],l->quant[5],p->b[PF_XN],p->b[PF_UP],rows);
    gllm_decode_barrier(e,concurrent);
-   gllm_metal_encode_silu(e,p->b[PF_GATE],p->b[PF_UP],p->b[PF_HID],(uint32_t)batch*d->hidden);
+   gllm_metal_encode_silu(e,p->b[PF_GATE],p->b[PF_UP],p->b[PF_HID],(uint32_t)rows*d->hidden);
   }
   gllm_decode_barrier(e,concurrent);
-  gllm_prefill_project(e,l,6,p->b[PF_HID],p->b[PF_LBZ],p->b[PF_PROJ],batch);
+  bool split_down=split && gllm_metal_encode_matrix_split(e,l->w[6],p->b[PF_HID],p->b[PF_SPLIT],rows,l->quant[6]);
+  if(!split_down)
+   gllm_prefill_project(e,l,6,p->b[PF_HID],p->b[PF_LBZ],p->b[PF_PROJ],rows);
   gllm_decode_barrier(e,concurrent);
   id<MTLBuffer> nextNorm=layer+1<d->layers?d->layer[layer+1].norm:d->outputNorm;
-  gllm_prefill_add_norm(e,p->b[PF_X],p->b[PF_PROJ],nextNorm,p->b[PF_XN],d->dim,batch,d->eps);
+  // Merge split down outputs during the normal residual and RMSNorm dispatch.
+  id<MTLBuffer> update=p->b[split_down?PF_SPLIT:PF_PROJ];
+  gllm_prefill_add_norm(e,p->b[PF_X],update,nextNorm,p->b[PF_XN],d->dim,rows,d->eps,split_down,x_offset);
   if(layer+1<d->layers)gllm_decode_barrier(e,concurrent);
  }
  if(verify){
@@ -309,9 +349,12 @@ static void gllm_prefill_publish_cache(void* ptr,int layer,int start_pos,int bat
   memcpy((char*)[l->v contents]+dst,(char*)[p->b[PF_PENDING_V] contents]+offset,bytes);
  }
 }
-static void gllm_prefill_publish_output(void* ptr,int batch,float* residual,float* output) {
+static void gllm_prefill_publish_output(void* ptr,int batch,float* residual,float* output,GLLMPrefillOutput mode) {
  GLLMDecoder* d=ptr;GLLMPrefill* p=d->prefill;NSUInteger bytes=(NSUInteger)batch*d->dim*sizeof(float);
- memcpy(residual,[p->b[PF_X] contents],bytes);memcpy(output,[p->b[PF_XN] contents],bytes);
+ NSUInteger offset=0;
+ if(mode==GLLM_PREFILL_LAST_ROW){bytes=(NSUInteger)d->dim*sizeof(float);offset=(NSUInteger)(batch-1)*bytes;}
+ memcpy((char*)residual+offset,(char*)[p->b[PF_X] contents]+offset,bytes);
+ memcpy((char*)output+offset,[p->b[PF_XN] contents],bytes);
 }
 static void gllm_prefill_publish_tokens(void* ptr,int batch,uint32_t* tokens) {
  GLLMPrefill* p=((GLLMDecoder*)ptr)->prefill;const GLLMArgmaxResult* r=[p->b[PF_ARGMAX] contents];

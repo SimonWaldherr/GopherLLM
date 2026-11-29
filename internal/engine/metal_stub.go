@@ -94,7 +94,7 @@ func tryMetalDenseVerify(context.Context, Config, ModelWeights, *KVCache, *Decod
 	return nil, false, nil
 }
 
-func tryMetalDensePrefill(context.Context, Config, ModelWeights, *KVCache, *DecodeBuffer, int, int, bool) (bool, error) {
+func tryMetalDensePrefill(context.Context, Config, ModelWeights, *KVCache, *DecodeBuffer, int, int, bool, bool, bool) (bool, error) {
 	return false, nil
 }
 

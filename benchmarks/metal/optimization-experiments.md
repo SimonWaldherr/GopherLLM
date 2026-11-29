@@ -53,6 +53,24 @@ were small. The selected implementation retains FP32 operands. The upstream llam
 used its 64 × 32 × 32 kernel with half operands and float accumulation for
 all three formats on this Mac. [Pinned llama.cpp matrix kernel](https://github.com/ggml-org/llama.cpp/blob/171527522610996f5f0acf12334e185156ca8f44/ggml/src/ggml-metal/kernels/mul_mm.metal)
 
+A follow-up swept additional FP16 input shapes and FP32 accumulation
+against the current packed FP32 kernels. It included 8-, 16- and
+32-column reduction steps, decoded the weights directly into the tile,
+and used seven interleaved warm samples per shape. The lowest isolated
+medians for 64 and 256 positions were as follows, in milliseconds.
+
+| Projection | 64 positions, FP32 → fastest FP16 | 256 positions, FP32 → fastest FP16 |
+| --- | ---: | ---: |
+| Ministral Q4_K gate | 0.7716 → 0.7405 | 2.5334 → 2.5552 |
+| Ministral Q6_K down | 0.9634 → 0.9352 | 2.6858 → 3.1468 |
+| Qwen Q8_0 gate | 0.5382 → 0.5749 | 1.8800 → 2.0490 |
+| Qwen Q8_0 down | 0.7424 → 0.6934 | 2.1440 → 2.3160 |
+
+The comparison used an unsplit FP32 kernel. Relative L2 differences
+remained around 2.7e-4 to 2.8e-4. All four 256-position cases slowed,
+so the follow-up keeps the packed FP32 path.
+[Metal SIMD-group matrices](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+
 ### Packed weight loads
 
 Another sweep used the same four real matrices and 32 × 64 × 16 FP32
@@ -74,6 +92,160 @@ Paired staging slowed every matrix in the table. Aligned loads alone
 slowed Q6_K and made little difference on the other matrices. The
 matrix path keeps its byte-based loaders.
 [Metal Shading Language packed type layout](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
+
+### Smaller FP32 matrix tiles
+
+An isolated sweep varied row tiles from 8 to 32, token tiles from 16
+to 64, and reduction steps of 8 or 16. It used the same four packed
+layer-0 matrices with 32, 64, 128 and 256 prompt positions. Each timing
+is a median of seven interleaved warm GPU command-buffer intervals.
+The comparison uses the production unsplit matrix kernel. All outputs
+matched numerically.
+
+| Matrix | 32 tokens, baseline → best candidate (ms) | 64 tokens, baseline → best candidate (ms) |
+| --- | ---: | ---: |
+| Ministral Q4_K gate | 0.6372 → 0.6179 | 0.7741 → 0.9518 |
+| Ministral Q6_K down | 0.7025 → 0.6879 | 0.9597 → 0.9496 |
+| Qwen Q8_0 gate | 0.5465 → 0.5001 | 0.5464 → 0.6508 |
+| Qwen Q8_0 down | 0.5655 → 0.5487 | 0.7484 → 0.7481 |
+
+The 32-token Qwen gate improved with a 32 × 32 × 8 tile and two
+SIMD groups. That schedule slowed 64-token gate work, and the existing
+wide schedule led all four cases at 128 and 256 tokens. The compact
+arrangements stay outside the runtime.
+[Apple GPU occupancy guidance](https://developer.apple.com/videos/play/tech-talks/10580/)
+
+### Reuse quantization metadata in narrow matrix tiles
+
+A 32-column block shares packed-weight addresses and scale information
+across two 16-column reduction steps. The narrow kernel now prepares the
+two weight vectors together and consumes them through the existing
+FP32 multiply and barriers. It preserves the reduction order and reads
+the original GGUF bytes. Set `GOPHERLLM_NO_METAL_MATRIX_BLOCK_REUSE=1`
+to select the previous narrow kernel.
+
+The full-model comparison ran in one loaded process per checkpoint and
+prompt length, with six interleaved timed samples per configuration.
+
+| Checkpoint | Prompt tokens | Existing | Metadata reuse in tested matrix shapes | Also reuse in split-K |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 32 | 492.42 | 566.33 | 565.79 |
+| Ministral 3 3B Q4_K_M | 64 | 746.85 | 744.03 | 738.40 |
+| Ministral 3 3B Q4_K_M | 256 | 858.35 | 827.31 | 816.10 |
+| Qwen3 4B Q8_0 | 32 | 497.89 | 531.30 | 531.02 |
+| Qwen3 4B Q8_0 | 64 | 758.54 | 762.04 | 755.58 |
+| Qwen3 4B Q8_0 | 256 | 777.29 | 775.10 | 778.61 |
+
+Rates are median prefill tokens/s. The experimental matrix scope used
+all narrow tiles and Q4_K wide tiles for chunks of at least 128 tokens.
+The narrow kernels produced the clear gain at 32 tokens. The runtime
+keeps the previous wide and split-K kernels. All 33 choices across
+the schedules agreed at each prompt length, and the 64-token runs also
+matched llama.cpp. One-minute host load was 5.47–9.20.
+
+Inkling's resident graph uses the narrow tiles for 32-token Q8_0
+projections. With 64 prompt tokens, eight interleaved samples per
+setting gave prefill medians of 103.85 → 104.83 tokens/s for UD-Q3_K_XL
+and 122.15 → 123.24 for IQ4_NL. All 64 positions used the resident
+graph and grouped experts. Prefill and two forced decode steps matched
+all three saved llama.cpp choices in each run.
+
+### Pack activation tiles before the matrix dispatch
+
+Another prototype wrote FP32 activations once in 32-token by 16-column
+tiles and used the GPU's contiguous reads for the existing matrix
+kernel. Two independent projections ran concurrently and reused the
+packed input. At 64 tokens, the GPU command-buffer medians below include
+the activation packing. Each value uses seven warm samples.
+
+| Matrix shape | Two projections, original (ms) | Two projections, packed (ms) |
+| --- | ---: | ---: |
+| Ministral Q4_K gate/up | 1.3859 | 1.4385 |
+| Ministral Q6_K down | 1.3737 | 1.4720 |
+| Qwen Q8_0 gate/up | 1.0180 | 1.0576 |
+| Qwen Q8_0 down | 1.1483 | 1.2126 |
+
+The harness used two distinct weight buffers with identical packed
+bytes for each shape. Numerical outputs matched exactly. Prepacking
+outside the timed interval also slowed the four projection pairs at
+64 tokens. The runtime retains the original activation layout.
+
+### Split the FFN down reduction across threadgroups
+
+Splitting the input-column reduction gives narrow output projections more
+threadgroups when the prompt supplies few output tiles. Each group writes
+FP32 partial outputs. The selected dense prefill path merges eight partials
+while applying the FFN residual and the next RMSNorm. This keeps the former
+dispatch count and uses private Metal scratch within the 256 MiB prefill
+budget. Set `GOPHERLLM_NO_METAL_SPLIT_K=1` to select the original path.
+[Apple GPU occupancy guidance](https://developer.apple.com/documentation/xcode/finding-your-metal-apps-gpu-occupancy) ·
+[MLX split-K experiment on M5](https://github.com/ml-explore/mlx/pull/4682)
+
+The layer-0 harness measured one matrix per command buffer and included
+the standalone merge in the split timings. For 64 inputs, these are
+median milliseconds across seven warm measurements per variant.
+
+| Matrix | Unsplit | Best of 2, 4, or 8 parts | Parts |
+| --- | ---: | ---: | ---: |
+| Ministral Q4_K gate | 1.1064 | 0.9834 | 4 |
+| Ministral Q6_K down | 0.9587 | 0.6638 | 8 |
+| Qwen Q8_0 gate | 0.5494 | 0.5103 | 2 |
+| Qwen Q8_0 down | 0.7450 | 0.5189 | 8 |
+
+At 256 tokens even the best split gate variant slowed both models, by
+4.5% for Ministral and 2.7% for Qwen. The current path uses the split
+only for eligible Q6_K or Q8_0 FFN down projections.
+
+On the full checkpoints, all schedules ran sequentially with six
+interleaved timed repetitions per schedule following one warm submission
+each. Each prompt ran as a single chunk followed by 32 forced decode
+steps. The 128- and 256-token prompts repeated the original 64 IDs.
+
+| Checkpoint | Prompt tokens | Unsplit | Standalone merge | Merge with residual and RMSNorm |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 64 | 700.05 | 729.80 | 731.81 |
+| Ministral 3 3B Q4_K_M | 128 | 819.84 | 827.67 | 826.73 |
+| Ministral 3 3B Q4_K_M | 256 | 832.32 | 839.92 | 839.83 |
+| Qwen3 4B Q8_0 | 64 | 682.72 | 749.73 | 753.37 |
+| Qwen3 4B Q8_0 | 128 | 775.59 | 790.21 | 795.77 |
+| Qwen3 4B Q8_0 | 256 | 716.42 | 719.10 | 770.74 |
+
+Rates are median prefill tokens/s. Qwen's 256-token runs fluctuated
+substantially, with overlapping ranges across all three schedules.
+At 64 tokens the merged path increased the medians by 4.5% and 10.3%.
+All 33 greedy selections matched the unsplit path throughout, and
+llama.cpp matched all 64-prompt runs. In separate 64-token checkpoint
+tests, relative logit L2 error against the mixed CPU/GPU reference
+was 5.18e-6 for Ministral and 1.76e-6 for Qwen.
+
+### Compute only requested outputs in the final dense layer
+
+Generation prefill still writes the complete KV suffix. The final layer
+can end after writing K/V for cache-only chunks. For the final prompt
+chunk it runs attention, its output projection and the feed-forward
+network for the last position. The last hidden row is written back to its
+original slab position. Pooling and speculative verification request
+all positions. Set `GOPHERLLM_NO_METAL_PREFILL_TAIL=1` for the
+full-output schedule. This change covers resident dense quantized
+graphs.
+
+Each comparison alternated eight warm samples per schedule in one loaded
+process. Both schedules used a maximum chunk of 256 tokens and 32 forced
+decode steps. The longer inputs repeat the same 64 prompt IDs.
+
+| Checkpoint | Prompt tokens | All rows | Requested rows |
+| --- | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 64 | 727.56 | 746.76 |
+| Ministral 3 3B Q4_K_M | 256 | 839.77 | 864.88 |
+| Ministral 3 3B Q4_K_M | 512 | 800.89 | 827.57 |
+| Qwen3 4B Q8_0 | 64 | 747.59 | 761.49 |
+| Qwen3 4B Q8_0 | 256 | 757.28 | 771.54 |
+| Qwen3 4B Q8_0 | 512 | 664.92 | 688.60 |
+
+Rates are median prefill tokens/s. Both schedules chose the same 33
+tokens for every run. With 64 prompt tokens all choices also matched llama.cpp.
+Qwen's longer runs had overlapping timing ranges. One-minute host load
+ranged from 5.90 to 7.31.
 
 ### Striping packed weights across output rows
 
@@ -180,6 +352,32 @@ and some samples had wide ranges. The interleaved 256-token medians favor
 the existing kernel in every case. The three prototypes stayed out of the
 runtime. [Apple SIMD-group synchronization guidance](https://developer.apple.com/documentation/apple-silicon/porting-your-metal-code-to-apple-silicon)
 
+A full-model follow-up reused the existing FP32 matrix kernel. Each tile
+paired 16 gate and 16 up rows with the same token columns. It staged the
+two output tiles in threadgroup memory and applied SiLU before writing
+the hidden row. The experiment compared 32- and 64-token tiles with the
+concurrent separate projections. The FFN down projection used split-K
+in all three schedules. The 64-, 128- and 256-token workloads each ran
+as one prompt chunk, followed by 32 forced decode steps.
+
+| Checkpoint | Prompt tokens | Separate | Fused, 64-token tile | Fused, 32-token tile |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 64 | 721.14 | 727.52 | 664.91 |
+| Ministral 3 3B Q4_K_M | 128 | 811.69 | 811.99 | 716.95 |
+| Ministral 3 3B Q4_K_M | 256 | 771.01 | 773.50 | 668.93 |
+| Qwen3 4B Q8_0 | 64 | 741.39 | 751.18 | 696.24 |
+| Qwen3 4B Q8_0 | 128 | 797.67 | 802.21 | 740.08 |
+| Qwen3 4B Q8_0 | 256 | 749.80 | 786.09 | 706.28 |
+
+Rates are median prefill tokens/s from six interleaved warm repetitions
+per schedule. The 32-token tiles slowed all six cases. The 64-token tile
+had overlapping sample ranges with the baseline in every case,
+including Qwen at 256 tokens. One-minute host load ranged from 19.54
+to 28.25. Every run matched all 33 baseline selections. At 64 prompt
+tokens they also matched llama.cpp. This follow-up kept separate
+projections in the runtime.
+[Metal threadgroup storage](https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setthreadgroupmemorylength(_:index:))
+
 ### Metal Performance Shaders with a temporary FP32 matrix
 
 The same four layer-0 matrices were benchmarked with
@@ -239,6 +437,70 @@ Mac reported nominal thermal state at all process boundaries and was powered
 by AC. The one-minute load averages were between 4.39 and 5.23. This
 observation cannot determine the thermal state during earlier runs that had
 no host telemetry. [Apple thermal state reference](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum)
+
+### Q8_0 weight loads during Qwen decode
+
+A temporary resident decode kernel read each group of four signed weight
+bytes as two aligned 16-bit words, then reinterpreted the same bytes as
+the original signed values. The reduction order and FP32 operations were
+identical. On Qwen3 4B Q8_0 the 64-prompt/32-decode comparison alternated
+eight processes in ABBA/BAAB order, with three timed repetitions after
+each warm-up. All 33 choices matched llama.cpp in every repetition.
+
+The baseline median was 57.09 decode tokens/s (40.07–60.60), and the
+16-bit load variant reached 57.61 (50.88–63.43). Other workloads were
+active and one-minute host load rose from 18.25 to 98.00. These ranges
+provide insufficient evidence of a model-level speedup.
+
+A correctness-only Metal run used Qwen's real layer-0 gate and down
+matrices. Computing two or four output rows per SIMD group allowed those
+rows to share the same activation load. With either byte or 16-bit weight
+loads, every output matched the single-row byte-load kernel bit for bit.
+
+A follow-up measured GPU command-buffer intervals for the byte-load
+variants on two FFN matrices and three mmap-backed projections from
+Qwen's GGUF. The values are medians of 11 interleaved warm submissions
+per shape, in milliseconds. All five projections matched bit for bit.
+
+| Qwen layer-0 projection | One row/SIMD group | Two rows | Four rows |
+| --- | ---: | ---: | ---: |
+| Gate | 0.16817 | 0.12854 | 0.11921 |
+| Down | 0.20913 | 0.14404 | 0.13600 |
+| Key | 0.01887 | 0.01675 | 0.01825 |
+| Query | 0.06025 | 0.06271 | 0.04642 |
+| Tied vocabulary projection | 2.45312 | 1.90250 | 1.58188 |
+
+A separate vocabulary sweep varied two, four and eight SIMD groups per
+threadgroup. The four-row/four-group variant had the lowest median, 1.300
+ms versus 1.549 ms for one row and four groups in that sweep. System load
+was high and the vocabulary timing ranges overlapped.
+
+The full model ran all three configurations in one loaded process
+with six interleaved warm samples per configuration. Decode medians were
+58.97 tokens/s with one row, 59.86 with four rows for eligible plain
+matvecs, and 58.93 when the four-row schedule also handled fused gate/up.
+All 33 choices matched llama.cpp in every run. Heavy concurrent builds
+raised one-minute load from 375 to 440. Full-model timing ranges overlapped
+and the operator timing gains did not carry over reliably.
+[MLX multi-row quantized matvec schedules](https://github.com/ml-explore/mlx/blob/main/mlx/backend/metal/kernels/quantized.h)
+
+Restricting four rows to the vocabulary projection gave 55.49 tokens/s,
+and including the long FFN down projection gave 55.76. The baseline in
+that run was 55.96. Each configuration contributed 12 interleaved warm
+measurements. All 33 choices still matched llama.cpp. Host load fell
+from 691 to 125 over the run. The single-row decode path stays in use.
+
+### Fusing Qwen's vocabulary projection and greedy reduction
+
+Two prototypes kept Q8_0 weights packed and emitted a winner per
+threadgroup, followed by the existing final reduction. The comparison
+alternated 12 warm samples per variant within a loaded Qwen3 process,
+with 64 prompt IDs and 32 forced decode steps. Decode medians were
+67.41 tokens/s with separate projection and reduction, 65.64 fused
+with one row per SIMD group, and 67.32 fused with four rows. All 33
+choices matched llama.cpp for every run, with one-minute host load
+between 4.33 and 4.42. The separate projection and reduction stay in
+use.
 
 ## Inkling expert decode
 
@@ -401,6 +663,47 @@ exceeded 100 at the boundaries of this follow-up. The sample ranges
 overlapped again, and all 33 llama.cpp selections matched in each
 repetition. The prototypes stayed out of the runtime pending a clearer
 model-level result.
+
+### Vector loads in Q5_K decode
+
+The vector kernel assigns one output row to a SIMD group. Eight lanes
+read each GGUF block in four-weight slices, sharing the fifth-bit plane
+across its eight sub-blocks. FP32 accumulation preserves the meaning of
+the saved scale and minimum values. The benchmark reads mapped
+UD-Q3_K_XL weights and uses medians of 11 interleaved warm GPU
+command-buffer intervals.
+
+| Inkling projection, output rows | Existing, ms | Vector, ms |
+| --- | ---: | ---: |
+| Attention key, 1,024 | 0.06800 | 0.05013 |
+| Attention query, 3,072 | 0.13463 | 0.10946 |
+| Relative attention, 384 | 0.04438 | 0.02942 |
+| Vocabulary, 201,024 | 2.22963 | 1.91688 |
+
+The vector run uses four SIMD groups per threadgroup. The existing
+dispatch uses two groups with two output rows per group. Relative L2
+error against the existing kernel stayed below 2.1e-7. Two and four
+vectorized rows per SIMD group lost on every measured projection. For
+example, the best multi-row vocabulary time was 3.373 ms versus
+1.917 ms for one vectorized row in the same sweep.
+[Apple guidance on Metal launch geometry](https://developer.apple.com/videos/play/tech-talks/10580/)
+
+A four-way full-model comparison of the existing path, vector decode,
+matrix prefill, and both yielded prefill medians of 93.80, 86.33,
+90.04 and 93.13 tokens/s. All 33 choices agreed with llama.cpp in all
+repetitions. One-minute host load grew from 155 to 578, and the
+prefill measurements overlapped. The matrix prefill remains an
+experiment.
+
+The vector-only follow-up used eight timed repetitions per path, with
+alternating runs in the same loaded process at 64 prompt and 32 decode
+tokens. Median decode improved from 24.97 to 25.30 tokens/s. Warm
+baseline values occupied 24.80–25.20 tokens/s. Seven vector samples
+were 25.17–25.43, and one fell to 22.39. All 33 choices matched the
+reference in each run. One-minute load fell from 263 to 122.
+The vector kernel is used when the device can launch four 32-lane
+SIMD groups. Set `GOPHERLLM_NO_METAL_Q5_VECTOR=1` to replay the
+original path.
 
 ## Inkling changes in the runtime
 
@@ -693,6 +996,30 @@ selections. Numbers are medians in tokens/s.
 The host load at the process boundaries ranged from 9.23 to 17.49.
 The IQ4_NL fused prefill samples ranged from 72.61 to 79.86 tokens/s.
 
+### Batched residual convolutions
+
+Grouped prefill computes the attention-post and FFN residual convolutions
+for every position and channel in a prompt block. Earlier positions in
+the block supply raw inputs directly. Older positions read from the
+history ring. After those reads finish, a separate dispatch publishes
+the last ringful of raw inputs. The convolved rows reuse an available
+prefill buffer. Set `GOPHERLLM_NO_INKLING_BATCH_RESIDUAL_CONV=1` before
+creating the graph state to use the per-position residual convolution.
+
+On the M2 Max, one loaded process per checkpoint interleaved four warm
+runs per variant using 64 fixed prompt IDs and two forced decode steps.
+All three selections matched the stored llama.cpp reference in each
+run. Prefill medians in tokens/s were:
+
+| Checkpoint | Per position | Serial by channel | Parallel by position and channel | Serial attention-post only |
+| --- | ---: | ---: | ---: | ---: |
+| UD-Q3_K_XL | 104.91 | 107.38 | 107.94 | 105.97 |
+| IQ4_NL | 123.72 | 126.98 | 128.01 | 125.15 |
+
+The parallel schedule was fastest on both checkpoints. The
+one-minute host load ranged from 2.79 to 3.54.
+[Apple's Metal synchronization guidance](https://developer.apple.com/documentation/apple-silicon/porting-your-metal-code-to-apple-silicon)
+
 ### Batched FFN preparation
 
 The grouped prompt graph prepares the FFN input for all positions in a
@@ -770,6 +1097,31 @@ timing ranges that overlapped the baseline. The existing four-group
 dispatches stay in use.
 [Apple guidance on threadgroup sizing and occupancy](https://developer.apple.com/videos/play/tech-talks/10580/)
 
+### Shared activations in grouped expert down projections
+
+For IQ4_NL and NVFP4, one SIMD group now computes two adjacent down
+rows for the same expert. Groups with multiple positions reuse the
+activation vectors across both rows, while each output keeps its own
+scale and accumulation order. One-position groups keep their original
+dot products. Set `GOPHERLLM_NO_INKLING_PAIRED_DOWN=1` before creating
+the graph state to select one output row per SIMD group.
+
+Each checkpoint used one loaded process and four interleaved warm
+samples per variant after warming each mode. All 64 positions used
+grouped Metal experts and the three greedy selections, including two
+forced decode steps, matched llama.cpp in every run.
+
+| Checkpoint | Separate rows | Paired rows | Change |
+| --- | ---: | ---: | ---: |
+| Inkling 2 Mini UD-Q3_K_XL | 86.37 | 95.63 | +10.7% |
+| Inkling 2 Mini IQ4_NL | 110.16 | 117.31 | +6.5% |
+
+Rates are median prefill tokens/s. The IQ4_NL sample ranges were
+109.81–111.01 and 115.37–119.87. UD-Q3_K_XL had one very slow baseline
+and overlapping ranges, 6.85–88.79 and 86.75–99.60. Other workloads
+were active and one-minute load remained unusually high (649–712).
+These are within-process A/B results.
+
 ### CPU logit softcap
 
 Both checkpoints apply a nonlinear softcap before token selection.
@@ -782,6 +1134,35 @@ row gave 2.390 → 0.671 ms with four threads and 2.461 → 0.803 ms
 with eight threads, with zero allocations per operation. Both timings
 include resetting the input from the same source row. This measures
 the CPU stage in isolation.
+
+### Exact greedy selection with bounded softcap work
+
+Inkling's deterministic decoder can bound the scores of weak candidates
+before evaluating the softcap. On the small positive branch, the
+existing float32 tanh polynomial multiplies its argument by a value in
+[0, 1]. The search uses this bound and the actual rounded multiplications
+to compute a cutoff whenever a new positive winner appears. All other
+candidates use the original scalar transform. Penalties of at least one
+only lower scores, including for repeated IDs, so candidates that might
+win apply the usual penalties before comparison. Sampling and requests
+with penalties that can raise a candidate retain the materialized path.
+`GOPHERLLM_NO_INKLING_GREEDY_SOFTCAP=1` selects materialized output for
+the deterministic path as well.
+
+Each real checkpoint ran 64 prompt IDs and 32 forced decode steps with
+a repeat penalty of 1.1 and a 64-token history. Baseline and candidate
+contributed eight interleaved warm samples in one loaded process.
+
+| Checkpoint | Materialized, decode tokens/s | Bounded selection, decode tokens/s |
+| --- | ---: | ---: |
+| Inkling 2 Mini UD-Q3_K_XL | 25.00 | 25.44 |
+| Inkling 2 Mini IQ4_NL | 28.07 | 28.79 |
+
+All 33 selections matched the materialized path in every run. One-minute
+host load remained between 3.35 and 3.60. The earlier prototype that
+computed a bound separately for each candidate had overlapping decode
+ranges and medians of 25.08 → 24.99 and 28.03 → 28.29 tokens/s at the
+same penalty. The reused cutoff gave a larger gain.
 
 ### Split attention for long decode
 
