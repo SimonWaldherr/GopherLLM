@@ -6,6 +6,7 @@ typedef struct {
     uint32_t dim, hidden, gate_up_row_bytes, down_row_bytes;
     uint32_t gate_up_type, down_type, count, batch;
     float gate_cap, up_cap;
+    uint32_t shared_gate_up;
 } GLLMInklingParams;
 
 typedef struct {

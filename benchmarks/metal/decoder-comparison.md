@@ -254,3 +254,18 @@ nominal state at the other boundaries.
 
 The isolated FFN A/B on both Inkling files used a shorter decode
 suffix. [Batched FFN measurements](optimization-experiments.md#batched-ffn-preparation)
+
+## Shared activations in grouped Inkling experts
+
+The M2 Max ran each engine in sequence on the same GGUFs and fixed
+64-prompt/32-decode workloads. Each engine warmed once and contributed
+three timed samples. All 33 greedy selections matched in every
+repetition. The host reported nominal thermal state at all boundaries.
+llama.cpp was build 12774 (`171527522`).
+
+| Checkpoint | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: |
+| Inkling 2 Mini UD-Q3_K_XL | 98.94 | 152.34 | 24.88 | 26.67 |
+| Inkling 2 Mini IQ4_NL | 115.18 | 182.80 | 27.73 | 28.58 |
+
+Rates are median tokens/s. [Isolated A/B](optimization-experiments.md#shared-activations-in-grouped-expert-gateup)

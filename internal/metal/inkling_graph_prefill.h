@@ -240,7 +240,8 @@ static bool gllm_ig_batch_visit(id<MTLComputeCommandEncoder> e, GLLMInklingGraph
     if (group_moe) {
         // Attention no longer needs the staged inputs. Reuse two of those
         // slabs for normalized MoE input and the per-token reduction.
-        if (!gllm_inkling_graph_moe_encode_rows(e, l->moe, batch->moe, batch->inputs[0], 0, batch->inputs[1], 0, count)) return false;
+        if (!gllm_inkling_graph_moe_encode_rows(e, l->moe, batch->moe, batch->inputs[0], 0,
+                batch->inputs[1], 0, count, s->shared_group_gate)) return false;
         for (uint32_t i = 0; i < count; ++i) {
             GLLMInklingView ffn = {batch->inputs[1], (NSUInteger)i * dim * sizeof(float)};
             gllm_ig_apply_ffn(e, &slots[i], l, s, state, pos+i, ffn);

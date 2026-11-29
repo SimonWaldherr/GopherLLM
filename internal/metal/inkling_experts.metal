@@ -5,6 +5,7 @@ struct InklingExpertsParams {
     uint dim, hidden, gate_up_row_bytes, down_row_bytes;
     uint gate_up_type, down_type, count, batch;
     float gate_cap, up_cap;
+    uint shared_gate_up;
 };
 
 struct InklingExpertChoice {

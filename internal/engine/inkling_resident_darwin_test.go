@@ -158,7 +158,7 @@ func TestInklingResidentResidualSchedules(t *testing.T) {
 	t.Setenv("GOPHERLLM_NO_INKLING_MOE_BATCH", "")
 	// With two layers per block, attention's post-convolution both starts
 	// new residual blocks and adds to the current block within each pass.
-	_, device := openInklingResidentFixtureWithLoop(t, false, inklingFixtureLoop{start: 2, end: 4, blockSize: 2})
+	_, device := openInklingResidentFixtureWithLoop(t, true, inklingFixtureLoop{start: 2, end: 4, blockSize: 2})
 	if device.inkling.resident == nil {
 		t.Fatalf("prepare resident graph: %s", MetalError())
 	}
@@ -166,9 +166,11 @@ func TestInklingResidentResidualSchedules(t *testing.T) {
 	const positions, chunkStart, chunkEnd = 12, 4, 8
 	t.Setenv("GOPHERLLM_NO_INKLING_RESIDUAL_CONV", "1")
 	t.Setenv("GOPHERLLM_NO_INKLING_BATCH_FFN_CONTROL", "1")
+	t.Setenv("GOPHERLLM_NO_INKLING_SHARED_GROUP_GATE", "1")
 	staged := graph.NewState(positions, 0)
 	t.Setenv("GOPHERLLM_NO_INKLING_RESIDUAL_CONV", "")
 	t.Setenv("GOPHERLLM_NO_INKLING_BATCH_FFN_CONTROL", "")
+	t.Setenv("GOPHERLLM_NO_INKLING_SHARED_GROUP_GATE", "")
 	fused := graph.NewState(positions, 0)
 	if staged == nil || fused == nil {
 		t.Fatal("allocate staged and fused graph states")

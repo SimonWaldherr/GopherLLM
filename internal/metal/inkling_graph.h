@@ -67,7 +67,7 @@ typedef struct {
     uint32_t next, length, kv_width, history;
     uint32_t batched_tokens, moe_batched_tokens;
     bool split_attention, split_prefill_attention, wide_attention, fixed_attention;
-    bool batch_control, batch_ffn_control, parallel_control, residual_conv;
+    bool batch_control, batch_ffn_control, parallel_control, residual_conv, shared_group_gate;
     GLLMInklingGraphVisit *visits;
 } GLLMInklingGraphState;
 
@@ -396,6 +396,8 @@ static void *gllm_ig_state_new(void *handle, uint32_t length, uint32_t next) {
         s->batch_control = no_control == NULL || strcmp(no_control, "1") != 0;
         const char *no_ffn_control = getenv("GOPHERLLM_NO_INKLING_BATCH_FFN_CONTROL");
         s->batch_ffn_control = no_ffn_control == NULL || strcmp(no_ffn_control, "1") != 0;
+        const char *no_shared_gate = getenv("GOPHERLLM_NO_INKLING_SHARED_GROUP_GATE");
+        s->shared_group_gate = no_shared_gate == NULL || strcmp(no_shared_gate, "1") != 0;
         const char *no_parallel_control = getenv("GOPHERLLM_NO_INKLING_PARALLEL_CONTROL");
         s->parallel_control = [g->pair length] >= 6 * (NSUInteger)c.dim * sizeof(float) &&
             (no_parallel_control == NULL || strcmp(no_parallel_control, "1") != 0);

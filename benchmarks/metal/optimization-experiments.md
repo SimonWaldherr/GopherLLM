@@ -718,6 +718,58 @@ The ranges were 73.06–73.70 versus 93.43–93.67 tokens/s for UD-Q3_K_XL
 and 76.99–79.45 versus 102.65–103.97 for IQ4_NL. All timings ran
 sequentially on the host.
 
+### Shared activations in grouped expert gate/up
+
+For IQ4_NL and NVFP4, grouped gate/up uses one activation load for both
+projections within each quantization block. Each projection retains its
+own scales and FP32 accumulator. The existing dot products cover
+single-position groups and other formats. Set
+`GOPHERLLM_NO_INKLING_SHARED_GROUP_GATE=1` before creating the graph state
+to select the previous schedule.
+
+On the M2 Max, both settings ran in the same loaded process per
+checkpoint, with 64 fixed prompt IDs and two forced decode steps.
+Each setting contributed four interleaved warm samples. All 64 positions
+used grouped Metal MoE, both decode steps remained resident, and all
+three selections matched the stored llama.cpp reference.
+
+| Checkpoint | Independent loads | Shared loads |
+| --- | ---: | ---: |
+| UD-Q3_K_XL | 90.87 tokens/s | 98.24 tokens/s |
+| IQ4_NL | 103.75 tokens/s | 115.82 tokens/s |
+
+The sample ranges were 88.86–91.21 and 96.96–98.72 tokens/s for UD-Q3_K_XL,
+and 103.28–104.08 and 115.39–116.37 for IQ4_NL. The one-minute host load
+averages ranged from 5.29 to 6.12. The runs were sequential.
+[Apple guidance on measuring GPU memory bandwidth](https://developer.apple.com/documentation/xcode/measuring-the-gpus-use-of-memory-bandwidth)
+
+### Threadgroup sizes for grouped experts
+
+With shared gate/up activation loads enabled, a temporary build varied the
+SIMD-group count for gate/up and down independently. Each setting kept
+one output row per SIMD group. Both Inkling checkpoints used 64 fixed
+prompt IDs and two forced decode steps with three interleaved warm
+repetitions per setting after warming all nine shapes. All prompt
+positions used grouped Metal experts, and all three greedy selections
+matched llama.cpp in every repetition.
+
+| SIMD groups, gate/up × down | UD-Q3_K_XL prefill | IQ4_NL prefill |
+| --- | ---: | ---: |
+| 4 × 4 | 98.26 | 114.54 |
+| 2 × 4 | 97.40 | 114.70 |
+| 8 × 4 | 99.13 | 115.01 |
+| 4 × 2 | 98.66 | 114.32 |
+| 4 × 8 | 98.78 | 114.86 |
+| 2 × 2 | 98.42 | 114.68 |
+| 8 × 8 | 99.02 | 115.93 |
+| 2 × 8 | 98.86 | 115.51 |
+| 8 × 2 | 99.18 | 114.86 |
+
+Rates are medians in tokens/s. The best changes were under 1.3%, with
+timing ranges that overlapped the baseline. The existing four-group
+dispatches stay in use.
+[Apple guidance on threadgroup sizing and occupancy](https://developer.apple.com/videos/play/tech-talks/10580/)
+
 ### CPU logit softcap
 
 Both checkpoints apply a nonlinear softcap before token selection.

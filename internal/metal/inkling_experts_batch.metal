@@ -125,6 +125,40 @@ static inline float4 inkling_group_dots(const device uchar* row, const device fl
     return float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
 }
 
+template<bool NV>
+static inline void inkling_group_gate_pair(const device uchar* gate, const device uchar* up,
+    const device float4* x, uint4 offsets, uint cols, uint lane, uint count,
+    thread float4& g, thread float4& u) {
+    const uint segment = NV ? 16 : 32;
+    const uint part = NV ? lane % 2 : lane % 4;
+    const uint width = NV ? 2 : 4;
+    float4 gs = 0.0f, us = 0.0f;
+    for (uint b = lane / width; b < cols / segment; b += 32 / width) {
+        uint block = NV ? (b / 4) * 36 : b * 18;
+        uint sub = b & 3u;
+        uint byte = NV ? 4 + sub * 8 + part * 4 : 2 + part * 4;
+        uchar4 gq = *reinterpret_cast<const device packed_uchar4*>(gate + block + byte);
+        uchar4 uq = *reinterpret_cast<const device packed_uchar4*>(up + block + byte);
+        float4 gl = NV ? nvfp4_lookup(gq & uchar4(15)) : iq4_nl_lookup(gq & uchar4(15));
+        float4 gh = NV ? nvfp4_lookup(gq >> uchar4(4)) : iq4_nl_lookup(gq >> uchar4(4));
+        float4 ul = NV ? nvfp4_lookup(uq & uchar4(15)) : iq4_nl_lookup(uq & uchar4(15));
+        float4 uh = NV ? nvfp4_lookup(uq >> uchar4(4)) : iq4_nl_lookup(uq >> uchar4(4));
+        float gscale = NV ? read_nvfp4_scale(gate[block + sub]) : read_scale(gate + block);
+        float uscale = NV ? read_nvfp4_scale(up[block + sub]) : read_scale(up + block);
+        uint col = b * (segment / 4) + part;
+        #pragma clang loop unroll(full)
+        for (uint t = 0; t < 4; ++t) {
+            if (t < count) {
+                float4 a = x[offsets[t] + col], z = x[offsets[t] + col + width];
+                gs[t] += gscale * (dot(gl, a) + dot(gh, z));
+                us[t] += uscale * (dot(ul, a) + dot(uh, z));
+            }
+        }
+    }
+    g = float4(simd_sum(gs.x), simd_sum(gs.y), simd_sum(gs.z), simd_sum(gs.w));
+    u = float4(simd_sum(us.x), simd_sum(us.y), simd_sum(us.z), simd_sum(us.w));
+}
+
 kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], const device float* x [[buffer(1)]],
     device float* hidden [[buffer(2)]], constant InklingExpertsParams& p [[buffer(3)]],
     const device InklingExpertChoice* choices [[buffer(4)]], const device uchar* table [[buffer(5)]],
@@ -140,8 +174,17 @@ kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], con
     uint4 offsets = 0;
     for (uint i = 0; i < work.count; ++i) offsets[i] = (choices[i].slot / p.count) * p.dim;
     uint type = inkling_expert_type == 0 ? p.gate_up_type : inkling_expert_type;
-    float4 gate = inkling_group_dots(gate_row, x, table, p.dim, type, lane, offsets, work.count);
-    float4 up = inkling_group_dots(up_row, x, table, p.dim, type, lane, offsets, work.count);
+    float4 gate, up;
+    if (p.shared_gate_up && work.count > 1 && type == 20) {
+        inkling_group_gate_pair<false>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
+            offsets / 4, p.dim, lane, work.count, gate, up);
+    } else if (p.shared_gate_up && work.count > 1 && type == 40) {
+        inkling_group_gate_pair<true>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
+            offsets / 4, p.dim, lane, work.count, gate, up);
+    } else {
+        gate = inkling_group_dots(gate_row, x, table, p.dim, type, lane, offsets, work.count);
+        up = inkling_group_dots(up_row, x, table, p.dim, type, lane, offsets, work.count);
+    }
     if (lane == 0) {
         for (uint i = 0; i < work.count; ++i) {
             float g = gate[i] * choices[i].gate_up_scale, u = up[i] * choices[i].gate_up_scale;
