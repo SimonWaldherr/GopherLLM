@@ -37,11 +37,15 @@ func expertDownBatchReady(w ExpertWeight, selected []ExpertScore) bool {
 		return false
 	}
 	if w.Weight.F32 == nil {
-		if w.Input%256 != 0 {
-			return false
-		}
 		switch w.Weight.Type {
+		case GGMLTypeIQ4_NL:
+			if w.Input%iq4NLBlockSize != 0 {
+				return false
+			}
 		case GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeQ8_0, GGMLTypeMXFP4:
+			if w.Input%256 != 0 {
+				return false
+			}
 		default:
 			return false
 		}
@@ -116,6 +120,8 @@ func (t *expertDownTask) runRows(start, end int) {
 					out[row] = DotQ8_0F32(raw, x, cols)
 				case GGMLTypeMXFP4:
 					out[row] = DotMXFP4F32(raw, x, cols)
+				case GGMLTypeIQ4_NL:
+					out[row] = dotIQ4NLRow(raw, x, cols)
 				}
 			}
 		}
@@ -136,7 +142,7 @@ func expertDownBatchInto(w ExpertWeight, selected []ExpertScore, scratch *moeDow
 	var lease q8ScratchLease
 	if w.Weight.F32 == nil {
 		task.rowBytes, _ = w.Weight.Type.DataSize(cols)
-		task.useQ8 = useQ8Activations.Load()
+		task.useQ8 = w.Weight.Type != GGMLTypeIQ4_NL && useQ8Activations.Load()
 		lease = task.prepareInputs(&scratch.sums)
 	}
 	parallelRowsTask(n*w.Output, task)

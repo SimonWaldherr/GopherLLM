@@ -95,6 +95,13 @@ func kvCacheStorageBytes(cache *KVCache) int64 {
 	if cache == nil {
 		return 0
 	}
+	if cache.inkling != nil {
+		var bytes int64
+		for _, visit := range cache.inkling.visits {
+			bytes += 4 * (int64(cap(visit.key)) + int64(cap(visit.value)) + int64(cap(visit.conv)))
+		}
+		return bytes
+	}
 	return kvCacheBytes(cache.layerCount(), cache.PerPosKDim, cache.PerPosVDim, cache.MaxLen, cache.kvFormat())
 }
 
@@ -191,7 +198,7 @@ func (r *Runner) prefixCacheSupportedWithMTP(cache *KVCache, useMTP bool) bool {
 	}
 	// Nemotron-H's recurrent state has no prefix snapshot yet. Reusing only
 	// its attention K/V rows (or none at all for pure Mamba2) would be wrong.
-	return r.kind != loadedNemotronH && r.kind != loadedMamba2
+	return r.kind != loadedNemotronH && r.kind != loadedMamba2 && r.kind != loadedInkling
 }
 
 // prefixReuse returns the exact number of resident KV positions that match.
@@ -256,6 +263,9 @@ func (r *Runner) generationChatWorkspace(cacheLen int, enableMTP bool) (*KVCache
 }
 
 func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool, enableMTP ...bool) (*KVCache, *DecodeBuffer) {
+	if r.kind == loadedInkling {
+		return r.inklingWorkspace(cacheLen)
+	}
 	useMTP := len(enableMTP) > 0 && enableMTP[0] && r.kind == loadedQwen35 && r.qwen35.MTP != nil
 	kDim, vDim, maxHead, maxKV, maxVal := r.cacheDims()
 	layers := r.kvCacheLayerCount()

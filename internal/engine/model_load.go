@@ -619,14 +619,28 @@ func inferAttentionShape(config *Config, tensors map[string]TensorInfo) {
 // mmap it remains in its packed scalar representation. Supported quantized
 // types stay in their packed byte form, borrowed from data when borrow is set
 // or copied otherwise.
-// forceF32 additionally dequantizes Q8_0/Q4_0 at load (used for norm vectors
+// forceF32 also dequantizes quantized tensors at load (used for norm vectors
 // that must be plain floats).
 func loadWeight(data []byte, dataOffset int, name string, tensors map[string]TensorInfo, inferred map[string]int, forceF32, borrow, prepareQuantized, useMetal bool, lazyScalars ...bool) (Weight, error) {
 	info, ok := tensors[name]
 	if !ok {
 		return Weight{}, fmt.Errorf("missing tensor: %s", name)
 	}
-	numel := info.Numel()
+	var numel int
+	if info.DType == GGMLTypeIQ4_NL {
+		if len(info.Dims) == 0 || info.Dims[0]%iq4NLBlockSize != 0 {
+			return Weight{}, fmt.Errorf("tensor %s has invalid IQ4_NL dimensions %v", name, info.Dims)
+		}
+		numel = 1
+		for _, dim := range info.Dims {
+			if dim == 0 || dim > uint64(math.MaxInt/numel) {
+				return Weight{}, fmt.Errorf("tensor %s has invalid IQ4_NL dimensions %v", name, info.Dims)
+			}
+			numel *= int(dim)
+		}
+	} else {
+		numel = info.Numel()
+	}
 	byteSize, ok := info.DType.DataSize(numel)
 	if !ok {
 		byteSize = inferred[name]
@@ -636,14 +650,19 @@ func loadWeight(data []byte, dataOffset int, name string, tensors map[string]Ten
 	// mapping for an out-of-core split model. Everything below is expressed
 	// against it, so the two layouts share one code path.
 	container, offset := tensorContainer(data, dataOffset, info)
-	if inferredSize := inferred[name]; inferredSize > 0 {
+	if offset < 0 || offset > len(container) {
+		return Weight{}, fmt.Errorf("tensor %s offset out of range", name)
+	}
+	if info.DType == GGMLTypeIQ4_NL {
+		inferredSize, known := inferred[name]
+		if uint64(offset) < info.Offset || byteSize > len(container)-offset || (known && byteSize > inferredSize) {
+			return Weight{}, fmt.Errorf("tensor %s exceeds its IQ4_NL byte range", name)
+		}
+	} else if inferredSize := inferred[name]; inferredSize > 0 {
 		end := offset + byteSize
 		if end > len(container) || byteSize == 0 {
 			byteSize = inferredSize
 		}
-	}
-	if offset < 0 || offset > len(container) {
-		return Weight{}, fmt.Errorf("tensor %s offset out of range", name)
 	}
 	rawEnd := min(offset+byteSize, len(container))
 	raw := container[offset:rawEnd]
@@ -703,7 +722,7 @@ func loadWeight(data []byte, dataOffset int, name string, tensors map[string]Ten
 		return Weight{F32: f}, nil
 	case GGMLTypeQ8_0, GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_1, GGMLTypeQ8_K,
 		GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeTQ1_0, GGMLTypeTQ2_0,
-		GGMLTypeMXFP4, GGMLTypeQ1_0, GGMLTypeQ2_0:
+		GGMLTypeMXFP4, GGMLTypeQ1_0, GGMLTypeQ2_0, GGMLTypeIQ4_NL:
 		if forceF32 {
 			f, ok := dequantTensor(info.DType, raw, numel)
 			if !ok {
@@ -750,6 +769,10 @@ func dequantTensor(t GGMLType, raw []byte, numel int) ([]float32, bool) {
 		return DequantRowQ4_0(raw, numel), true
 	case GGMLTypeQ4_1:
 		return DequantRowQ4_1(raw, numel), true
+	case GGMLTypeIQ4_NL:
+		f := make([]float32, numel)
+		dequantRowIQ4NLInto(raw, numel, f)
+		return f, true
 	case GGMLTypeQ5_0:
 		return DequantRowQ5_0(raw, numel), true
 	case GGMLTypeQ5_1:

@@ -357,6 +357,8 @@ func (r *Runner) tokenEmbedding() Weight {
 		return r.bert.TokenEmbd
 	case loadedQwen35:
 		return r.qwen35.TokenEmbd
+	case loadedInkling:
+		return r.inkling.TokenEmbd
 	default:
 		return r.standard.TokenEmbd
 	}

@@ -1485,8 +1485,13 @@ deepseek2, kimi_k2,
 phi2, phi3, granite (dense), granitemoe, exaone, exaone4, smollm3, internlm2, stablelm,
 olmo2, gpt-oss, gemma, gemma2, gemma3, gemma4,
 nemotron_h, nemotron_h_moe, mamba2, bert, nomic-bert,
+inkling2_loop,
 gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, command-r, minicpm
 ```
+
+**Inkling 2 Mini** runs locally with the native Go CPU text decoder. Use the
+published IQ4_NL GGUF for a compact download. See the [Inkling 2 Mini guide](docs/inkling2.md)
+for launch commands and supported features.
 
 The architecture value is only accepted when its execution graph and expected
 tensor layout are implemented; an unknown GGUF is not treated as Llama merely

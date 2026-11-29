@@ -48,6 +48,10 @@ func (t *expertGateUpTask) runRows(start, end int) {
 			} else {
 				dotQ6KRowsWithXSums(plane.Raw, t.x, t.sums, cols, t.rowBytes, lo, hi, dst)
 			}
+		case GGMLTypeIQ4_NL:
+			for row := lo; row < hi; row++ {
+				dst[row] = dotIQ4NLRow(plane.Raw[row*t.rowBytes:(row+1)*t.rowBytes], t.x, cols)
+			}
 		}
 	}
 }
@@ -64,8 +68,11 @@ func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, 
 		return false
 	}
 	f32 := gate.Weight.F32 != nil && up.Weight.F32 != nil
+	dtype := gate.Weight.Type
+	kQuant := dtype == GGMLTypeQ4_K || dtype == GGMLTypeQ6_K
+	iq4NL := dtype == GGMLTypeIQ4_NL
 	if !f32 && (gate.Weight.F32 != nil || up.Weight.F32 != nil || gate.Weight.Type != up.Weight.Type ||
-		cols%256 != 0 || gate.Weight.Type != GGMLTypeQ4_K && gate.Weight.Type != GGMLTypeQ6_K) {
+		!(kQuant && cols%256 == 0 || iq4NL && cols%iq4NLBlockSize == 0)) {
 		return false
 	}
 	for _, w := range []ExpertWeight{gate, up} {
@@ -88,6 +95,8 @@ func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, 
 	var lease q8ScratchLease
 	if !f32 {
 		task.rowBytes, _ = gate.Weight.Type.DataSize(cols)
+	}
+	if !f32 && kQuant {
 		if gate.Weight.Type == GGMLTypeQ4_K && q4Sums != nil {
 			task.sums = fillQ4KXSums(x, cols, q4Sums)
 		} else {

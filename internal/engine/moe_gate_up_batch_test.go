@@ -12,7 +12,7 @@ func TestExpertGateUpBatchFusedPlanes(t *testing.T) {
 	const input, output, experts = 512, 37, 8
 	selected := []ExpertScore{{Index: 7}, {Index: 0}, {Index: 3}, {Index: 1}, {Index: 7}}
 	for _, threads := range []int{1, 3, 8} {
-		for _, typ := range []GGMLType{GGMLTypeF32, GGMLTypeQ4_K, GGMLTypeQ6_K} {
+		for _, typ := range []GGMLType{GGMLTypeF32, GGMLTypeQ4_K, GGMLTypeQ6_K, GGMLTypeIQ4_NL} {
 			for _, q8 := range []bool{false, true} {
 				t.Run(fmt.Sprintf("threads=%d/%s/q8=%t", threads, typ, q8), func(t *testing.T) {
 					setPerformanceThreads(t, threads)
@@ -30,9 +30,10 @@ func TestExpertGateUpBatchFusedPlanes(t *testing.T) {
 							t.Fatal("fused planes declined")
 						}
 						for j, choice := range selected {
-							var wantG, wantU, sums []float32
+							var wantG, wantU, sums, row []float32
 							if !expertMatvec2Into(gate, up, choice.Index, x, &sums, &wantG, &wantU) {
-								t.Fatal("reference declined")
+								expertMatvecInto(gate, choice.Index, x, &wantG, &row)
+								expertMatvecInto(up, choice.Index, x, &wantU, &row)
 							}
 							for i := range output {
 								if math.Float32bits(g[j*output+i]) != math.Float32bits(wantG[i]) || math.Float32bits(u[j*output+i]) != math.Float32bits(wantU[i]) {

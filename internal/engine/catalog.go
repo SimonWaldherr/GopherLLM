@@ -531,12 +531,94 @@ func inspectModel(root, path string) (ModelEntry, error) {
 		IsSupported:   ArchitectureSupported(resolvedArch),
 		Reasoning:     modelSupportsReasoning(resolvedArch, fileName, modelName, gguf),
 	}
+	if inkling, identified := inklingCatalogHeader(path, gguf, resolvedArch); identified {
+		entry.Architecture = inklingArch
+		entry.Reasoning = true
+		entry.IsSupported = false
+		if inkling != nil {
+			cfg, _, configErr := inklingConfigFromGGUF(inkling)
+			entry.ContextLength = cfg.MaxSeqLen
+			entry.IsSupported = declaredArch == inklingArch && configErr == nil && validateInklingTensorEncodings(inkling) == nil
+		}
+		return entry, nil
+	}
 	if isProjector {
 		entry.visionDimension, entry.visionPixtralProjector = pixtralProjectorCatalogInfo(gguf)
 	} else {
 		entry.visionDimension, entry.visionTemplateCapable = pixtralTextCatalogInfo(gguf, entry.IsSupported, entry.IsEmbedding)
 	}
 	return entry, nil
+}
+
+// The first Inkling shard carries the architecture and tokenizer. Check the
+// complete set's tensor descriptors before offering it as a selectable model.
+// Continuation shards are recognized so they do not appear as runnable Llama
+// files through the fallback for missing architecture metadata.
+func inklingCatalogHeader(path string, gguf *GGUFFile, arch string) (*GGUFFile, bool) {
+	isInkling := arch == inklingArch
+	no, count, split := splitInfo(gguf)
+	if !split {
+		return gguf, isInkling
+	}
+	declared, _ := gguf.GetString("general.architecture")
+	if !isInkling && declared != "" {
+		return nil, false
+	}
+	prefix, valid := splitPathPrefix(path)
+	if !valid || count > 99999 {
+		return nil, isInkling
+	}
+	first := splitShardPath(prefix, 1, count)
+	if path != first {
+		if isInkling {
+			return nil, true
+		}
+		head, err := readCatalogGGUFHeader(first)
+		if err != nil {
+			return nil, false
+		}
+		headArch, _ := ResolveArchitecture(head)
+		return nil, headArch == inklingArch
+	}
+	shardNo, valid := gguf.Metadata["split.no"].AsU32()
+	if !isInkling || no != 0 || !valid || shardNo != 0 {
+		return nil, isInkling
+	}
+	combined := *gguf
+	combined.Tensors = append([]TensorInfo(nil), gguf.Tensors...)
+	for i := 1; i < count; i++ {
+		part, err := readCatalogGGUFHeader(splitShardPath(prefix, i+1, count))
+		if err != nil {
+			return nil, true
+		}
+		partNo, partCount, ok := splitInfo(part)
+		shardNo, hasNo := part.Metadata["split.no"].AsU32()
+		partArch, _ := part.GetString("general.architecture")
+		if !ok || partCount != count || partNo != i || !hasNo || shardNo != uint32(i) ||
+			(partArch != "" && partArch != inklingArch) {
+			return nil, true
+		}
+		combined.Tensors = append(combined.Tensors, part.Tensors...)
+	}
+	if n, ok := gguf.Metadata["split.tensors.count"]; ok {
+		total, valid := n.AsU32()
+		if !valid || uint64(total) != uint64(len(combined.Tensors)) {
+			return nil, true
+		}
+	}
+	if len(indexTensors(&combined)) != len(combined.Tensors) {
+		return nil, true
+	}
+	return &combined, true
+}
+
+func readCatalogGGUFHeader(path string) (*GGUFFile, error) {
+	mmap, err := OpenMmap(path)
+	if err != nil {
+		return nil, err
+	}
+	defer mmap.Close()
+	return ParseGGUFQuiet(mmap.Bytes())
 }
 
 func inspectPhonon(path string, data []byte) (string, error) {
@@ -621,7 +703,7 @@ func pixtralTextCatalogInfo(gguf *GGUFFile, supported, embedding bool) (dimensio
 // ships both instruct and reasoning variants under the same architecture.
 func modelSupportsReasoning(arch, fileName, modelName string, gguf *GGUFFile) bool {
 	switch strings.ToLower(arch) {
-	case "qwen3", "qwen3moe", "qwen35", "qwen35moe", "gpt-oss", "nemotron_h", "nemotron_h_moe":
+	case "qwen3", "qwen3moe", "qwen35", "qwen35moe", "gpt-oss", "nemotron_h", "nemotron_h_moe", inklingArch:
 		return true
 	}
 	label := strings.ToLower(fileName + " " + modelName)

@@ -6,6 +6,10 @@ import (
 )
 
 func (r *Runner) isStopToken(token uint32) bool {
+	if r.arch == inklingArch {
+		id, ok := r.tok.SpecialID(inklingEndSampling)
+		return ok && token == id
+	}
 	if slices.Contains(r.tok.EOGIDs, token) {
 		return true
 	}
@@ -90,6 +94,9 @@ func (r *Runner) UsesMistralThinkProtocol() bool {
 func (r *Runner) chatTemplateKind() string {
 	if r == nil || r.tok == nil {
 		return ""
+	}
+	if r.arch == inklingArch {
+		return "inkling"
 	}
 	if r.gguf != nil {
 		if v, ok := r.gguf.Metadata["tokenizer.chat_template"]; ok {

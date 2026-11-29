@@ -123,7 +123,7 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 	// "gpt2". In particular, Kimi K2 GGUFs identify their tiktoken vocabulary
 	// through tokenizer.ggml.pre = "kimi-k2". Classify the pre-tokenizer rather
 	// than silently treating such vocabularies as SentencePiece.
-	if strings.EqualFold(model, "gpt2") || strings.Contains(preLower, "qwen") || strings.Contains(preLower, "gpt") || strings.Contains(preLower, "tekken") || strings.Contains(preLower, "kimi") {
+	if strings.EqualFold(model, "gpt2") || strings.Contains(preLower, "qwen") || strings.Contains(preLower, "gpt") || strings.Contains(preLower, "tekken") || strings.Contains(preLower, "kimi") || preLower == "inkling2" {
 		mode = TokenizerGPT2BPE
 	} else if strings.EqualFold(model, "bert") {
 		mode = TokenizerWordPiece
@@ -131,6 +131,9 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 	enc, dec := buildByteMaps()
 	bosID, eosID, unkID, sepID := uint32(1), uint32(2), uint32(0), uint32(2)
 	addBOS, addEOS, addSEP := true, false, false
+	if preLower == "inkling2" {
+		addBOS = false
+	}
 	sepFromVocab := false
 	if mode == TokenizerWordPiece {
 		bosID, eosID, unkID, sepID = 101, 102, 100, 102
@@ -470,6 +473,14 @@ func (t *Tokenizer) encodeGPT2BPE(text string) []uint32 {
 		if mapped == "" {
 			continue
 		}
+		if t.Pre == "inkling2" {
+			// The released tokenizer sets ignore_merges. Some vocabulary
+			// entries cannot be assembled by any registered BPE merge.
+			if id, ok := t.TokenToID[mapped]; ok {
+				out = append(out, id)
+				continue
+			}
+		}
 		syms = bpeSymbolsFromRunes(syms, mapped)
 		mergeBPESymbols(syms, &heap,
 			func(l, r *bpeSymbol) (float64, uint32, bool) {
@@ -533,6 +544,8 @@ func (t *Tokenizer) decodeGPT2Bytes(raw string) string {
 
 func (t *Tokenizer) pretokenize(text string) []string {
 	switch t.Pre {
+	case "inkling2":
+		return pretokenizeInkling2(text)
 	case "llama-bpe":
 		return pretokenizeLlamaQwenBPE(text, 3)
 	case "qwen3":

@@ -569,10 +569,7 @@ func run() error {
 		promptMessage = gopherllm.UserMessageWithImages(cfg.prompt, gopherllm.ImageContent{Bytes: imgBytes})
 	}
 	result, err := runWithTimeout(cfg.timeout, func() (gopherllm.GenerationResult, error) {
-		return gopherllm.RunAgenticChat(runner, []gopherllm.ChatMessage{promptMessage}, cfg.options, skills, func(s string) bool {
-			fmt.Print(s)
-			return true
-		})
+		return gopherllm.RunAgenticChat(runner, []gopherllm.ChatMessage{promptMessage}, cfg.options, skills, printChatStream(runner, cfg.options, skills))
 	})
 	if err != nil {
 		return err
@@ -708,11 +705,27 @@ func autoTuneOptions(effort string) gopherllm.AutoTuneOptions {
 	return gopherllm.AutoTuneOptionsForEffort(effort)
 }
 
-// printReasoningAndToolCalls surfaces the parts of a gopherllm.GenerationResult that the
-// CLI's plain stdout stream doesn't otherwise show: any chain-of-thought the
-// model separated out, and any tool call the model wants that the CLI (unlike
-// the HTTP server) has no client to hand it back to. Both go to stderr so
-// stdout stays just the visible answer for piping.
+func printChatStream(r *gopherllm.Runner, options gopherllm.GenerationOptions, skills []gopherllm.Skill) func(string) bool {
+	printText := func(text string) bool {
+		fmt.Print(text)
+		return true
+	}
+	if r.Architecture() != "inkling2_loop" {
+		return printText
+	}
+	if _, buffered := gopherllm.AgenticOptionsForTools(options, skills, nil); buffered {
+		return printText
+	}
+	var splitter gopherllm.InklingStreamSplitter
+	return func(text string) bool {
+		return splitter.Push(text, func(reasoning bool, content string) bool {
+			return reasoning || content == "" || printText(content)
+		})
+	}
+}
+
+// printReasoningAndToolCalls sends reasoning and any unanswered tool calls to
+// stderr so stdout stays usable as the visible answer.
 func printReasoningAndToolCalls(result gopherllm.GenerationResult) {
 	if result.ReasoningText != "" {
 		fmt.Fprintf(os.Stderr, "[reasoning]\n%s\n[/reasoning]\n", result.ReasoningText)
@@ -1470,7 +1483,7 @@ func runREPL(r *gopherllm.Runner, options gopherllm.GenerationOptions, skills []
 		if prompt == "" {
 			return nil
 		}
-		result, err := gopherllm.RunAgenticChat(r, []gopherllm.ChatMessage{gopherllm.UserMessage(prompt)}, options, skills, func(s string) bool { fmt.Print(s); return true })
+		result, err := gopherllm.RunAgenticChat(r, []gopherllm.ChatMessage{gopherllm.UserMessage(prompt)}, options, skills, printChatStream(r, options, skills))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}

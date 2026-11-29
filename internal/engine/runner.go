@@ -67,6 +67,7 @@ const (
 	loadedMamba2
 	loadedBERT
 	loadedQwen35
+	loadedInkling
 )
 
 // Runner is a fully loaded model ready to generate: parsed GGUF header,
@@ -89,6 +90,7 @@ type Runner struct {
 	mamba2    Mamba2Weights
 	bert      BERTWeights
 	qwen35    Qwen35Weights
+	inkling   inklingWeights
 	// modelMu protects the lifecycle of all CPU/GPU weight storage. The
 	// lock order for resource-consuming work is modelMu, then genLock, then
 	// visionMu (and finally visionCacheMu when needed).
@@ -257,7 +259,7 @@ var supportedArchitectureList = []string{
 	"qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "deepseek2",
 	"kimi_k2", "phi3", "granite", "granitemoe", "exaone", "internlm2", "stablelm",
 	"gpt-oss", "gemma", "gemma2", "gemma3", "gemma4", "nemotron_h", "nemotron_h_moe",
-	"mamba2", "bert", "nomic-bert",
+	"mamba2", "bert", "nomic-bert", inklingArch,
 	"smollm3", "exaone4",
 	"gpt2", "gptneox", "gptj", "bloom", "mpt", "falcon", "starcoder", "starcoder2",
 	"chatglm", "glm4", "command-r", "minicpm",
@@ -403,13 +405,28 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		return nil, err
 	}
 	r := &Runner{gguf: gguf, arch: arch, tok: tok, outOfCore: options.OutOfCore}
-	if options.UseMetal && borrowQuantized {
+	if options.UseMetal && borrowQuantized && arch != inklingArch {
 		r.metalMapping = data
 	}
 	if options.OutOfCore {
 		fmt.Fprintln(logw, "Out-of-core: CPU mmap mode; sparse experts remain demand-paged (Metal and prepared quantization disabled)")
 	}
 	switch arch {
+	case inklingArch:
+		if len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "" {
+			return nil, fmt.Errorf("Inkling 2: vision projectors are unsupported by the native text decoder")
+		}
+		if err := validateInklingChatTokenizer(tok); err != nil {
+			return nil, err
+		}
+		config, weights, err := loadInklingModel(data, gguf, borrowQuantized, options.PrepareQuantized, logw)
+		if err != nil {
+			return nil, err
+		}
+		r.config, r.inkling, r.kind = config, weights, loadedInkling
+		if options.UseMetal {
+			fmt.Fprintln(logw, "Inkling 2: using the native CPU text decoder (Metal is unavailable for this architecture)")
+		}
 	case "bert", "nomic-bert":
 		config, weights, err := LoadBERTModel(data, gguf, borrowQuantized, options.PrepareQuantized, options.UseMetal, logw, options.OutOfCore)
 		if err != nil {
@@ -520,7 +537,7 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		fmt.Fprintf(logw, "Vision: loaded Pixtral-style encoder (%d layers, %d-dim, %dx merge)\n", vc.BlockCount, vc.EmbeddingLength, vc.SpatialMergeSize)
 	}
 
-	r.warmupMetalPipelines(options.UseMetal)
+	r.warmupMetalPipelines(options.UseMetal && r.kind != loadedInkling)
 	return r, nil
 }
 
@@ -716,4 +733,5 @@ func (r *Runner) clearWeightContainers() {
 	r.mamba2 = Mamba2Weights{}
 	r.bert = BERTWeights{}
 	r.qwen35 = Qwen35Weights{}
+	r.inkling = inklingWeights{}
 }

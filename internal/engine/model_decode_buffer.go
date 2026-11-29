@@ -10,6 +10,7 @@ package engine
 // paths grow their scratch on first use. Not safe for concurrent use;
 // Runner.genLock serializes requests.
 type DecodeBuffer struct {
+	inkling      inklingScratch
 	coreMLFFN    coreMLFFNSet // installed only for ordinary prompt prefill
 	metalDense   *metalDenseState
 	metalMapping []byte

@@ -73,6 +73,8 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 		MatvecQ4_0Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeQ4_1:
 		MatvecQ4_1Into(w.Raw, x, w.Rows, w.Cols, out)
+	case GGMLTypeIQ4_NL:
+		matvecIQ4NLInto(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeQ5_0:
 		MatvecQ5_0Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeQ5_1:
@@ -525,6 +527,9 @@ func (w Weight) RowInto(row, cols int, out *[]float32) {
 	case GGMLTypeQ4_1:
 		rowBytes := (cols / 32) * 20
 		DequantRowQ4_1Into(w.Raw[row*rowBytes:min((row+1)*rowBytes, len(w.Raw))], cols, *out)
+	case GGMLTypeIQ4_NL:
+		rowBytes := cols / iq4NLBlockSize * iq4NLBlockBytes
+		dequantRowIQ4NLInto(w.Raw[row*rowBytes:(row+1)*rowBytes], cols, *out)
 	case GGMLTypeQ5_0:
 		rowBytes := (cols / 32) * 22
 		DequantRowQ5_0Into(w.Raw[row*rowBytes:min((row+1)*rowBytes, len(w.Raw))], cols, *out)

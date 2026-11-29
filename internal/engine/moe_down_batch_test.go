@@ -23,7 +23,7 @@ func TestExpertDownBatchMatchesIndependentExperts(t *testing.T) {
 	enableExpertDownBatchForTest(t)
 	const input, output, experts = 512, 37, 8
 	selected := []ExpertScore{{Index: 7}, {Index: 0}, {Index: 3}, {Index: 1}, {Index: 7}}
-	for _, typ := range []GGMLType{GGMLTypeF32, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeQ8_0, GGMLTypeMXFP4} {
+	for _, typ := range []GGMLType{GGMLTypeF32, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeQ8_0, GGMLTypeMXFP4, GGMLTypeIQ4_NL} {
 		for _, q8 := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/q8=%t", typ, q8), func(t *testing.T) {
 				if q8 && !q8ActivationsAvailable() {
@@ -202,6 +202,34 @@ func BenchmarkSparseMoEDownBatch(b *testing.B) {
 		b.Run(fmt.Sprintf("serial_down=%t", disabled), func(b *testing.B) {
 			previous := disableExpertDownBatch.Swap(disabled)
 			defer disableExpertDownBatch.Store(previous)
+			buf := &DecodeBuffer{}
+			sparseMoEForward(w, x, buf)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				sparseMoEForward(w, x, buf)
+			}
+		})
+	}
+}
+
+func BenchmarkInklingIQ4NLExperts(b *testing.B) {
+	const dim, hidden, experts = 2304, 1152, 8
+	fused := quantExpertWeightForTest(GGMLTypeIQ4_NL, dim, hidden*2, experts, 35010)
+	fused.StorageOutput, fused.Output = hidden*2, hidden
+	up := fused
+	up.RowOffset = hidden
+	w := &SparseMoEWeights{
+		Router: Weight{F32: randomExpertInput(experts*dim, 35011)},
+		Gate:   fused, Up: up, Down: quantExpertWeightForTest(GGMLTypeIQ4_NL, hidden, dim, experts, 35012),
+		NormalizeTopK: true, Scale: 2, ExpertUsed: experts, RoutingSigmoid: true, SituGateCap: 4, SituUpCap: 25,
+	}
+	x := randomExpertInput(dim, 35013)
+	for _, batched := range []bool{false, true} {
+		b.Run(fmt.Sprintf("batch=%t", batched), func(b *testing.B) {
+			setPerformanceThreads(b, 8)
+			previous := disableExpertGateUpBatchForTest.Swap(!batched)
+			defer disableExpertGateUpBatchForTest.Store(previous)
 			buf := &DecodeBuffer{}
 			sparseMoEForward(w, x, buf)
 			b.ReportAllocs()

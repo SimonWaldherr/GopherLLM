@@ -14,6 +14,9 @@ import (
 // tool-call history into ordinary system/user/assistant text before
 // delegating to the per-family renderer below.
 func (r *Runner) renderMessages(messages []ChatMessage, systemPrompt string, tools []ToolDefinition) []uint32 {
+	if r.arch == inklingArch {
+		return r.renderInklingMessages(messages, systemPrompt, tools)
+	}
 	if r.arch == "gpt-oss" {
 		return r.renderGptOssMessages(messages, systemPrompt)
 	}

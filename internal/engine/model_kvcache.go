@@ -7,6 +7,7 @@ package engine
 // length) and reused by Runner when capacity permits; there is no ring/eviction
 // and generation stops at its request-local cache length.
 type KVCache struct {
+	inkling    *inklingCache
 	K          [][]float32
 	V          [][]float32
 	PerPosKDim int

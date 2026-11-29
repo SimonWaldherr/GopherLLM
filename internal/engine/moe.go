@@ -69,6 +69,8 @@ type SparseMoEWeights struct {
 	NormalizeTopK  bool
 	Scale          float32
 	OAIActivation  bool
+	SituGateCap    float32
+	SituUpCap      float32
 	ExpertUsed     int
 	RoutingSigmoid bool
 	// GroupCount/GroupUsed implement DeepSeek-V3's group-limited noaux
@@ -498,6 +500,10 @@ func sparseMoERoutingWeights(logits []float32, selected []ExpertScore, normalize
 // selected contains indices ranked by score + exp_probs_b; scores deliberately
 // contains the *uncorrected* sigmoid(router) values used as mixture weights.
 func sparseMoESigmoidRoutingWeights(scores []float32, selected []ExpertScore, normalizeTopK bool, out *[]float32) []float32 {
+	return sparseMoESigmoidRoutingWeightsWithDenominator(scores, selected, normalizeTopK, 0, out)
+}
+
+func sparseMoESigmoidRoutingWeightsWithDenominator(scores []float32, selected []ExpertScore, normalizeTopK bool, epsilon float32, out *[]float32) []float32 {
 	ensureLenNoClear(out, len(selected))
 	weights := *out
 	var sum float32
@@ -510,8 +516,10 @@ func sparseMoESigmoidRoutingWeights(scores []float32, selected []ExpertScore, no
 		sum += weight
 	}
 	if normalizeTopK {
-		if sum < moeWeightFloor {
-			sum = moeWeightFloor
+		if epsilon > 0 {
+			sum += epsilon
+		} else {
+			sum = max(sum, moeWeightFloor)
 		}
 		ScaleF32(weights, 1/sum)
 	}
@@ -625,7 +633,11 @@ func sparseMoERoute(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) ([]Expe
 		} else {
 			selected = selectTopExperts(buf.RouterSelection, w.ExpertUsed, &buf.TopExperts)
 		}
-		routing = sparseMoESigmoidRoutingWeights(buf.RouterLogits, selected, w.NormalizeTopK, &buf.ExpertProbs)
+		epsilon := float32(0)
+		if w.SituGateCap > 0 {
+			epsilon = 1e-20
+		}
+		routing = sparseMoESigmoidRoutingWeightsWithDenominator(buf.RouterLogits, selected, w.NormalizeTopK, epsilon, &buf.ExpertProbs)
 	} else {
 		selected = selectTopExperts(buf.RouterLogits, w.ExpertUsed, &buf.TopExperts)
 		routing = sparseMoERoutingWeights(buf.RouterLogits, selected, w.NormalizeTopK, &buf.ExpertProbs)
@@ -673,7 +685,15 @@ func sparseMoEForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) {
 			if batchedDown {
 				hidden = buf.moeDown.hidden[i*out : (i+1)*out]
 			}
-			if w.OAIActivation {
+			if w.SituGateCap > 0 {
+				for j := range out {
+					gate, up := gateVals[j], upVals[j]
+					if w.SituUpCap > 0 {
+						up = w.SituUpCap * float32(math.Tanh(float64(up/w.SituUpCap)))
+					}
+					hidden[j] = w.SituGateCap * float32(math.Tanh(float64(gate/w.SituGateCap))) * nemotronSigmoid(gate) * up
+				}
+			} else if w.OAIActivation {
 				for j := range out {
 					gate := min(gateVals[j], float32(7))
 					up := clamp(upVals[j], -7, 7)
@@ -704,7 +724,7 @@ func sparseMoEForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) {
 // unless every row fills both ARM64's four- and AMD64's eight-lane vectors;
 // otherwise batching would move scalar tails onto a different rounding path.
 func sparseMoEActivateBatch(w *SparseMoEWeights, gate, up, hidden []float32) bool {
-	if w.OAIActivation || len(w.GateBias.Values) != 0 || len(w.UpBias.Values) != 0 ||
+	if w.OAIActivation || w.SituGateCap > 0 || len(w.GateBias.Values) != 0 || len(w.UpBias.Values) != 0 ||
 		w.Gate.Output <= 0 || w.Gate.Output%8 != 0 {
 		return false
 	}

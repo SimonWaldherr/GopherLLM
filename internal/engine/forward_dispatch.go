@@ -11,6 +11,9 @@ import (
 
 func (r *Runner) forwardTokenInto(cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) {
 	switch r.kind {
+	case loadedInkling:
+		r.forwardInklingBody(cache, buf, token, pos)
+		r.projectInklingLogits(buf, logits)
 	case loadedNemotronH:
 		ForwardNemotronHInto(r.config, r.nemotronH, cache, buf, token, pos, logits)
 	case loadedMamba2:
@@ -58,6 +61,8 @@ func (r *Runner) mtpDraftTokenCount(options GenerationOptions) (int, error) {
 // restores the established materialized-logits fallback for the sampler.
 func (r *Runner) greedyOutputToken(buf *DecodeBuffer, recent []uint32, repeatPenalty float32, logits *[]float32) (uint32, bool) {
 	switch r.kind {
+	case loadedInkling:
+		r.projectInklingLogits(buf, logits)
 	case loadedNemotronH:
 		if next, ok := argmaxOutputTokenPenalizedInto(r.config, ModelWeights{Output: r.nemotronH.Output}, buf, recent, repeatPenalty, logits); ok {
 			return next, true
@@ -107,6 +112,8 @@ func (r *Runner) forwardGreedyToken(cache *KVCache, buf *DecodeBuffer, token uin
 		}
 	}
 	switch r.kind {
+	case loadedInkling:
+		r.forwardInklingBody(cache, buf, token, pos)
 	case loadedNemotronH:
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:
@@ -129,6 +136,8 @@ func (r *Runner) forwardGreedyToken(cache *KVCache, buf *DecodeBuffer, token uin
 
 func (r *Runner) forwardHiddenToken(cache *KVCache, buf *DecodeBuffer, token uint32, pos int) []float32 {
 	switch r.kind {
+	case loadedInkling:
+		r.forwardInklingBody(cache, buf, token, pos)
 	case loadedNemotronH:
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:
@@ -365,6 +374,8 @@ func prefillChunkDefault(config Config) int {
 
 func (r *Runner) forwardPrefillToken(cache *KVCache, buf *DecodeBuffer, token uint32, pos int) {
 	switch r.kind {
+	case loadedInkling:
+		r.forwardInklingBody(cache, buf, token, pos)
 	case loadedNemotronH:
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:

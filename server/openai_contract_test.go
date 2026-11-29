@@ -75,7 +75,7 @@ func TestToolRoundtripContract(t *testing.T) {
 	}
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
-	streamChatWithGenerator(w, req, io.Discard, "test", "llama", "test", false, options, true, func(func(string) bool, func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+	streamChatWithGenerator(w, req, io.Discard, "test", "llama", "test", false, false, options, true, func(func(string) bool, func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
 		return result, nil
 	})
 	var reconstructed []gopherllm.ToolCall
@@ -112,7 +112,7 @@ func TestToolRoundtripContract(t *testing.T) {
 func TestSSEUnexpectedEmptyAndFailure(t *testing.T) {
 	for _, inferenceErr := range []error{nil, errors.New("failed")} {
 		w := httptest.NewRecorder()
-		streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "llama", "model", false, gopherllm.DefaultGenerationOptions(), false, func(func(string) bool, func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+		streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "llama", "model", false, false, gopherllm.DefaultGenerationOptions(), false, func(func(string) bool, func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
 			return gopherllm.GenerationResult{}, inferenceErr
 		})
 		if !strings.Contains(w.Body.String(), `"error":`) || strings.Contains(w.Body.String(), `"finish_reason":"stop"`) {
@@ -129,7 +129,7 @@ func TestSSEUnexpectedEmptyAndFailure(t *testing.T) {
 // <think> splitter and leak "[THINK]"/"[/THINK]" as literal content.
 func TestStreamMistralThinkProtocolKeyedOnFlagNotArchString(t *testing.T) {
 	w := httptest.NewRecorder()
-	streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "mistral", "model", true, gopherllm.DefaultGenerationOptions(), false,
+	streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "mistral", "model", true, false, gopherllm.DefaultGenerationOptions(), false,
 		func(onToken func(string) bool, observe func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
 			onToken("[THINK]reasoning[/THINK]answer")
 			return gopherllm.GenerationResult{FinishReason: "stop"}, nil
@@ -145,6 +145,40 @@ func TestStreamMistralThinkProtocolKeyedOnFlagNotArchString(t *testing.T) {
 		t.Fatalf("[THINK]/[/THINK] markers must not leak into any delta, got %s", body)
 	}
 }
+
+func TestStreamInklingChat(t *testing.T) {
+	w := httptest.NewRecorder()
+	streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "inkling2_loop", "model", false, false, gopherllm.DefaultGenerationOptions(), false,
+		func(onToken func(string) bool, _ func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+			onToken("<|message_model|><|content_thinking|>reasoning<|end_message|>")
+			onToken("<|message_model|>call<|content_invoke_tool_json|>raw arguments<|end_message|>")
+			onToken("<|message_model|><|content_text|>answer<|end_message|>")
+			return gopherllm.GenerationResult{Text: "answer", FinishReason: "stop", ReasoningText: "reasoning"}, nil
+		})
+	body := w.Body.String()
+	if strings.Count(body, `"reasoning_content":"reasoning"`) != 1 || !strings.Contains(body, `"content":"answer"`) {
+		t.Fatalf("expected separate Inkling reasoning and content deltas, got %s", body)
+	}
+	if strings.Contains(body, "content_thinking") || strings.Contains(body, "raw arguments") {
+		t.Fatalf("unexpected raw Inkling syntax in an SSE delta, got %s", body)
+	}
+}
+
+func TestStreamInklingBufferedAnswerPreservesLiteralMarkers(t *testing.T) {
+	w := httptest.NewRecorder()
+	const answer = "<|message_model|><|content_text|> is literal text"
+	streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "inkling2_loop", "model", false, true, gopherllm.DefaultGenerationOptions(), false,
+		func(onToken func(string) bool, _ func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+			onToken(answer)
+			return gopherllm.GenerationResult{Text: answer, FinishReason: "stop", ReasoningText: "reasoning"}, nil
+		})
+	body := w.Body.String()
+	quoted, _ := json.Marshal(answer)
+	if !strings.Contains(body, `"content":`+string(quoted)) || !strings.Contains(body, `"reasoning_content":"reasoning"`) {
+		t.Fatalf("expected the agent's classified literal answer and reasoning, got %s", body)
+	}
+}
+
 func TestAdmissionRejectsWithoutQueueAndReleases(t *testing.T) {
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}

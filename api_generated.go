@@ -860,6 +860,11 @@ func NewMistralThinkStreamSplitter() MistralThinkStreamSplitter {
 	return engineimpl.NewMistralThinkStreamSplitter()
 }
 
+// InklingStreamSplitter consumes TMLv0 model blocks and streams their text
+// and reasoning separately. Tool calls are collected by the final classifier.
+// Plain text is also accepted for grammar-constrained or agentic generation.
+type InklingStreamSplitter = engineimpl.InklingStreamSplitter
+
 // Flux3ImageKleinModel implements native text-to-image inference for BFL's
 // base and flow-map (distilled) checkpoints. Reference-image editing and
 // layout conditioning are not supported. It owns all mapped component files.
