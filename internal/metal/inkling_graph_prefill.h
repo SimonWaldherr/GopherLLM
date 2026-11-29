@@ -47,16 +47,11 @@ static void gllm_ig_batch_projection(id<MTLComputeCommandEncoder> e, GLLMMetalWe
 }
 
 static void gllm_ig_batch_control(id<MTLComputeCommandEncoder> e, GLLMInklingGraphBatch *batch,
-    GLLMInklingGraphLayer *l, uint32_t slot, uint32_t dim, uint32_t count) {
+    GLLMInklingGraphLayer *l, uint32_t slot, id<MTLBuffer> x, id<MTLBuffer> message, uint32_t dim, uint32_t count) {
     GLLMMetalWeight *down = l->control[3*slot], *gain = l->control[3*slot+1], *forget = l->control[3*slot+2];
-    id<MTLBuffer> x = batch->inputs[slot], message = batch->control_message;
-    // The attention projection consumes this slab later in the same visit.
+    // Attention and control use this slab at disjoint steps of a visit.
     id<MTLBuffer> latent = batch->attention;
-    [e setComputePipelineState:gllm_ig_pipe[IG_CONTROL_PAIR]];
-    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:message offset:0 atIndex:1];
-    [e setBuffer:batch->control_pair offset:0 atIndex:2];
-    [e setBytes:&dim length:sizeof(dim) atIndex:3];
-    [e dispatchThreadgroups:MTLSizeMake(2, count, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    gllm_ig_control_pair(e, x, message, (GLLMInklingView){batch->control_pair, 0}, dim, count);
     gllm_ig_barrier(e);
     gllm_ig_batch_projection(e, down, 0, batch->control_pair, latent, count);
     gllm_ig_barrier(e);
@@ -74,7 +69,7 @@ static void gllm_ig_batch_control(id<MTLComputeCommandEncoder> e, GLLMInklingGra
 
 static bool gllm_ig_batch_prepare_attention(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *slots,
     GLLMInklingGraphLayer *l, uint32_t bank, uint32_t blocks, uint32_t count, bool controlled,
-    uint32_t prior_first, uint32_t prior_count) {
+    uint32_t prior_first, uint32_t prior_count, id<MTLBuffer> ffn_messages) {
     GLLMInklingGraphBatch *batch = slots[0].batch;
     uint32_t dim = slots[0].cfg.dim;
     uint32_t projections = l->local && !controlled ? 1 : 3;
@@ -101,8 +96,10 @@ static bool gllm_ig_batch_prepare_attention(id<MTLComputeCommandEncoder> e, GLLM
             }
         }
         if (controlled) {
-            gllm_ig_mix(e, slot->blocks[1-bank], prior_count == 0 ? 0 : prior_first, prior_count, slot->prior,
-                l->vectors, l->offset[IG_LOOP_QUERY] + 3 * dim, slot->messages[3], dim, false);
+            GLLMInklingView message = ffn_messages == nil ?
+                (GLLMInklingView){slot->messages[3], 0} : (GLLMInklingView){ffn_messages, offset};
+            gllm_ig_mix_to(e, slot->blocks[1-bank], prior_count == 0 ? 0 : prior_first, prior_count, slot->prior,
+                l->vectors, l->offset[IG_LOOP_QUERY] + 3 * dim, message, dim, false);
         }
     }
     gllm_ig_barrier(e);
@@ -121,13 +118,59 @@ static bool gllm_ig_batch_prepare_attention(id<MTLComputeCommandEncoder> e, GLLM
             }
             // Message, pair and latent slabs can be reused after this control.
             gllm_ig_barrier(e);
-            gllm_ig_batch_control(e, batch, l, j, dim, count);
+            gllm_ig_batch_control(e, batch, l, j, batch->inputs[j], batch->control_message, dim, count);
         }
         gllm_ig_rms_rows(e, batch->inputs[j], l->vectors, l->offset[IG_QNORM+j],
             batch->inputs[j], 0, dim, slots[0].cfg.epsilon, count);
     }
     gllm_ig_barrier(e);
     return true;
+}
+
+// Convolution still advances in token order. The remaining FFN preparation
+// uses disjoint residual rows and can share the same batch as the experts.
+static void gllm_ig_batch_prepare_ffn(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *slots, GLLMInklingGraphLayer *l,
+    GLLMInklingGraphState *s, GLLMInklingGraphVisit v, uint32_t physical, uint32_t pos, uint32_t bank,
+    uint32_t *blocks, uint32_t count, bool controlled) {
+    GLLMInklingGraphConfig c = slots[0].cfg;
+    GLLMInklingGraphBatch *batch = slots[0].batch;
+    uint32_t dim = c.dim;
+    NSUInteger row_bytes = (NSUInteger)dim * sizeof(float), history = v.conv + 2*s->kv_width*(c.conv_width-1);
+    bool new_block = physical % c.block_size == 0;
+    if (new_block) {
+        for (uint32_t i = 0; i < count; ++i) {
+            gllm_ig_rms(e, slots[i].cur, nil, 0, slots[i].blocks[bank], (NSUInteger)*blocks * dim, dim, 1e-6f);
+        }
+        ++*blocks;
+        gllm_ig_barrier(e);
+    }
+    // Each causal convolution consumes the history row published by its
+    // predecessor. Other FFN preparation has disjoint positions.
+    for (uint32_t i = 0; i < count; ++i) {
+        GLLMInklingView post = {batch->output[IG_WO], i * row_bytes};
+        if (s->residual_conv) {
+            gllm_ig_residual_conv(e, &slots[i], l, post, IG_POSTCONV, s->conv, history, pos+i, !new_block);
+        } else {
+            gllm_ig_conv_at(e, &slots[i], l, post, IG_POSTCONV, (GLLMInklingView){0}, s->conv, history, dim, pos+i);
+        }
+        gllm_ig_barrier(e);
+    }
+    if (!s->residual_conv) {
+        for (uint32_t i = 0; i < count; ++i) {
+            gllm_ig_vec_from(e, slots[i].cur, batch->output[IG_WO], i * row_bytes, dim, !new_block);
+        }
+        gllm_ig_barrier(e);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        gllm_ig_mix_to(e, slots[i].blocks[bank], 0, *blocks, slots[i].cur, l->vectors, l->offset[IG_FFN_QUERY],
+            (GLLMInklingView){batch->inputs[0], i * row_bytes}, dim, true);
+    }
+    gllm_ig_barrier(e);
+    if (controlled) {
+        gllm_ig_batch_control(e, batch, l, 3, batch->inputs[0], batch->moe->down, dim, count);
+    }
+    gllm_ig_rms_rows(e, batch->inputs[0], l->vectors, l->offset[IG_FFN_NORM], batch->inputs[0], 0, dim, c.epsilon, count);
+    gllm_ig_barrier(e);
 }
 
 static bool gllm_ig_batch_visit(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *slots,
@@ -138,12 +181,21 @@ static bool gllm_ig_batch_visit(id<MTLComputeCommandEncoder> e, GLLMInklingGraph
     GLLMInklingGraphBatch *batch = g->batch;
     uint32_t dim = g->cfg.dim;
     bool shared = l->local && !controlled;
-    if (!s->batch_control ||
-            !gllm_ig_batch_prepare_attention(e, slots, l, bank, *blocks, count, controlled, prior_first, prior_count)) {
+    // Use the pre-expert down buffer as a contiguous loop-message slab.
+    // Grouped expert projection reclaims it only after FFN input preparation.
+    bool batch_ffn = group_moe && s->batch_ffn_control;
+    if (controlled && batch_ffn) {
+        batch_ffn = [batch->moe->down length] >= (NSUInteger)count * dim * sizeof(float) &&
+            [batch->attention length] >= (NSUInteger)count * l->control[9]->rows * sizeof(float);
+    }
+    id<MTLBuffer> ffn_messages = controlled && batch_ffn ? batch->moe->down : nil;
+    bool prepared = s->batch_control &&
+        gllm_ig_batch_prepare_attention(e, slots, l, bank, *blocks, count, controlled, prior_first, prior_count, ffn_messages);
+    if (!prepared) {
         for (uint32_t i = 0; i < count; ++i) {
             GLLMInklingGraph *slot = &slots[i];
             gllm_ig_prepare_attention(e, slot, l, slot->blocks[bank], *blocks,
-                controlled ? slot->blocks[1-bank] : nil, prior_first, prior_count, batch->inputs, (NSUInteger)i * dim);
+                controlled ? slot->blocks[1-bank] : nil, prior_first, prior_count, batch->inputs, (NSUInteger)i * dim, false);
         }
     }
     id<MTLBuffer> q = batch->inputs[0], k = shared ? q : batch->inputs[1], v = shared ? q : batch->inputs[2];
@@ -168,17 +220,21 @@ static bool gllm_ig_batch_visit(id<MTLComputeCommandEncoder> e, GLLMInklingGraph
     gllm_ig_batch_projection(e, l->matrix[IG_WO], l->type[IG_WO], batch->attention, batch->output[IG_WO], count);
     gllm_ig_barrier(e);
 
-    uint32_t prev_blocks = *blocks;
-    for (uint32_t i = 0; i < count; ++i) {
-        GLLMInklingGraph *slot = &slots[i];
-        *blocks = prev_blocks;
-        NSUInteger offset = (NSUInteger)i * dim * sizeof(float);
-        GLLMInklingView post = {batch->output[IG_WO], offset};
-        if (group_moe) {
-            gllm_ig_prepare_ffn(e, slot, l, s, state, physical, pos+i, slot->blocks[bank], blocks, controlled, post,
-                (GLLMInklingView){batch->inputs[0], offset});
-        } else if (!gllm_ig_finish_visit(e, slot, l, s, state, physical, pos+i, slot->blocks[bank], blocks, controlled, post)) {
-            return false;
+    if (prepared && batch_ffn) {
+        gllm_ig_batch_prepare_ffn(e, slots, l, s, state, physical, pos, bank, blocks, count, controlled);
+    } else {
+        uint32_t prev_blocks = *blocks;
+        for (uint32_t i = 0; i < count; ++i) {
+            GLLMInklingGraph *slot = &slots[i];
+            *blocks = prev_blocks;
+            NSUInteger offset = (NSUInteger)i * dim * sizeof(float);
+            GLLMInklingView post = {batch->output[IG_WO], offset};
+            if (group_moe) {
+                gllm_ig_prepare_ffn(e, slot, l, s, state, physical, pos+i, slot->blocks[bank], blocks, controlled, post,
+                    (GLLMInklingView){batch->inputs[0], offset});
+            } else if (!gllm_ig_finish_visit(e, slot, l, s, state, physical, pos+i, slot->blocks[bank], blocks, controlled, post)) {
+                return false;
+            }
         }
     }
     if (group_moe) {

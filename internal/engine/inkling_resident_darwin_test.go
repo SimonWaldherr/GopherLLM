@@ -17,10 +17,10 @@ import (
 // Reuse the small fixed-loop fixture's metadata and attention geometry, but
 // enlarge model and expert inputs to one complete Q8_0 block. The attention
 // heads intentionally stay narrow to exercise tails within a SIMD group.
-func inklingResidentFixture(t *testing.T, packedProjections bool) string {
+func inklingResidentFixture(t *testing.T, packedProjections bool, loop inklingFixtureLoop) string {
 	t.Helper()
 	const dim, hidden = 32, 32
-	data, gguf := inklingGGUFFixture(t,
+	data, gguf := inklingGGUFFixtureWithLoop(t, loop,
 		ggufTensor{"blk.1.ffn_gate_up_exps.scale", []uint64{3}, GGMLTypeF32, f32Bytes([]float32{0.5, 0.75, 1.25})},
 		ggufTensor{"blk.1.ffn_down_exps.scale", []uint64{3}, GGMLTypeF32, f32Bytes([]float32{1.5, 1.1, 0.8})},
 	)
@@ -125,13 +125,18 @@ func openInklingResidentFixture(t *testing.T) (cpu, device *Runner) {
 
 func openInklingResidentFixtureWithPackedProjections(t *testing.T, packedProjections bool) (cpu, device *Runner) {
 	t.Helper()
+	return openInklingResidentFixtureWithLoop(t, packedProjections, inklingFixtureLoop{})
+}
+
+func openInklingResidentFixtureWithLoop(t *testing.T, packedProjections bool, loop inklingFixtureLoop) (cpu, device *Runner) {
+	t.Helper()
 	if !MetalAvailable() {
 		t.Skipf("Metal unavailable: %s", MetalError())
 	}
 	t.Setenv("GOPHERLLM_NO_METAL_WARMUP", "1")
 	t.Setenv("GOPHERLLM_INKLING_METAL_DECODE_EXPERTS", "0")
 	t.Setenv("GOPHERLLM_NO_INKLING_RESIDENT", "")
-	path := inklingResidentFixture(t, packedProjections)
+	path := inklingResidentFixture(t, packedProjections, loop)
 	open := func(metal bool) *Runner {
 		t.Helper()
 		r, _, err := RunnerFromPathWithOptions(path, LoadOptions{UseMetal: metal})
@@ -148,8 +153,87 @@ func openInklingResidentFixtureWithPackedProjections(t *testing.T, packedProject
 	return cpu, device
 }
 
+func TestInklingResidentResidualSchedules(t *testing.T) {
+	t.Setenv("GOPHERLLM_NO_INKLING_LAYER_BATCH", "")
+	t.Setenv("GOPHERLLM_NO_INKLING_MOE_BATCH", "")
+	// With two layers per block, attention's post-convolution both starts
+	// new residual blocks and adds to the current block within each pass.
+	_, device := openInklingResidentFixtureWithLoop(t, false, inklingFixtureLoop{start: 2, end: 4, blockSize: 2})
+	if device.inkling.resident == nil {
+		t.Fatalf("prepare resident graph: %s", MetalError())
+	}
+	graph := device.inkling.resident.graph
+	const positions, chunkStart, chunkEnd = 12, 4, 8
+	t.Setenv("GOPHERLLM_NO_INKLING_RESIDUAL_CONV", "1")
+	t.Setenv("GOPHERLLM_NO_INKLING_BATCH_FFN_CONTROL", "1")
+	staged := graph.NewState(positions, 0)
+	t.Setenv("GOPHERLLM_NO_INKLING_RESIDUAL_CONV", "")
+	t.Setenv("GOPHERLLM_NO_INKLING_BATCH_FFN_CONTROL", "")
+	fused := graph.NewState(positions, 0)
+	if staged == nil || fused == nil {
+		t.Fatal("allocate staged and fused graph states")
+	}
+	t.Cleanup(staged.Close)
+	t.Cleanup(fused.Close)
+
+	dim, vocab := device.config.Dim, device.config.VocabSize
+	input, taus := make([]float32, positions*dim), make([]float32, positions)
+	tokens := [...]uint32{2, 4, 0, 5, 1, 3, 4, 0, 1, 5, 2, 3}
+	for pos, token := range tokens {
+		row := input[pos*dim : (pos+1)*dim : (pos+1)*dim]
+		device.inklingEmbedding(token, &row)
+		taus[pos] = device.inkling.positionScale(pos)
+	}
+	wantLogits, gotLogits := make([]float32, vocab), make([]float32, vocab)
+	wantHidden, gotHidden := make([]float32, dim), make([]float32, dim)
+	checkBits := func(pos int, label string, got, want []float32) {
+		t.Helper()
+		for i, w := range want {
+			if !finite32(got[i]) || math.Float32bits(got[i]) != math.Float32bits(w) {
+				t.Fatalf("position %d %s %d: fused %g, staged %g", pos, label, i, got[i], w)
+			}
+		}
+	}
+	step := func(pos int) {
+		t.Helper()
+		row := input[pos*dim : (pos+1)*dim]
+		if !staged.Step(pos, taus[pos], row, wantLogits) || !fused.Step(pos, taus[pos], row, gotLogits) {
+			t.Fatalf("decode at position %d: %s", pos, MetalError())
+		}
+		checkBits(pos, "logit", gotLogits, wantLogits)
+	}
+	for pos := range chunkStart {
+		step(pos)
+	}
+	part, chunkTaus := input[chunkStart*dim:chunkEnd*dim], taus[chunkStart:chunkEnd]
+	if !staged.Prefill(chunkStart, chunkTaus, part, wantLogits, wantHidden) ||
+		!fused.Prefill(chunkStart, chunkTaus, part, gotLogits, gotHidden) {
+		t.Fatalf("prefill across the convolution ring: %s", MetalError())
+	}
+	if staged.MoEBatchedTokens() != chunkEnd-chunkStart || fused.MoEBatchedTokens() != chunkEnd-chunkStart {
+		t.Fatal("both schedules must exercise grouped prefill")
+	}
+	checkBits(chunkEnd-1, "hidden", gotHidden, wantHidden)
+	checkBits(chunkEnd-1, "logit", gotLogits, wantLogits)
+	for pos := chunkEnd; pos < positions; pos++ {
+		step(pos)
+	}
+}
+
 func TestInklingResidentDecode(t *testing.T) {
 	cpu, device := openInklingResidentFixture(t)
+	t.Run("ParallelControl", func(t *testing.T) {
+		t.Setenv("GOPHERLLM_NO_INKLING_PARALLEL_CONTROL", "")
+		testInklingResidentDecode(t, cpu, device)
+	})
+	t.Run("SerialControl", func(t *testing.T) {
+		t.Setenv("GOPHERLLM_NO_INKLING_PARALLEL_CONTROL", "1")
+		testInklingResidentDecode(t, cpu, device)
+	})
+}
+
+func testInklingResidentDecode(t *testing.T, cpu, device *Runner) {
+	t.Helper()
 	const rows = 16
 	// Starting with a CPU prefix beyond the local window exercises upload
 	// from an already wrapped ring. New requests reuse the same workspace

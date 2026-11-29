@@ -8,7 +8,7 @@ enum {
 enum { IG_Q, IG_K, IG_V, IG_REL, IG_SINK, IG_GATE, IG_WO, IG_KPROJ, IG_VPROJ, IG_MATRIX_COUNT };
 enum {
     IG_F32, IG_F32_BATCH, IG_Q8_BATCH, IG_RMS, IG_MIX,
-    IG_CONTROL, IG_CONTROL_PAIR, IG_CONTROL_BATCH, IG_VECTOR, IG_CONV, IG_QKV,
+    IG_CONTROL, IG_CONTROL_PAIR, IG_CONTROL_BATCH, IG_VECTOR, IG_CONV, IG_RESIDUAL_CONV, IG_QKV,
     IG_ATTN, IG_ATTN_DEFERRED, IG_ATTN_LONG, IG_ATTN_LONG_WIDE,
     IG_ATTN_PREFILL, IG_ATTN_PREFILL_DEFERRED, IG_PIPE_COUNT,
 };
@@ -66,7 +66,8 @@ typedef struct {
     id<MTLBuffer> key, value, conv;
     uint32_t next, length, kv_width, history;
     uint32_t batched_tokens, moe_batched_tokens;
-    bool split_attention, split_prefill_attention, wide_attention, fixed_attention, batch_control;
+    bool split_attention, split_prefill_attention, wide_attention, fixed_attention;
+    bool batch_control, batch_ffn_control, parallel_control, residual_conv;
     GLLMInklingGraphVisit *visits;
 } GLLMInklingGraphState;
 
@@ -118,7 +119,7 @@ static bool gllm_ig_init(const char *source) {
         }
         NSString *names[] = {@"inkling_graph_f32", @"inkling_graph_f32_batch", @"inkling_graph_q8_batch", @"inkling_graph_rms", @"inkling_graph_mix",
             @"inkling_graph_control_update", @"inkling_graph_control_pair", @"inkling_graph_control_batch",
-            @"inkling_graph_vector", @"inkling_graph_conv", @"inkling_graph_qkv"};
+            @"inkling_graph_vector", @"inkling_graph_conv", @"inkling_graph_residual_conv", @"inkling_graph_qkv"};
         for (int i = 0; i < IG_PIPE_COUNT; i++) {
             uint32_t parts = gllm_ig_attention_parts(i);
             if (i >= IG_ATTN) {
@@ -134,7 +135,7 @@ static bool gllm_ig_init(const char *source) {
                 continue;
             }
             if ([gllm_ig_pipe[i] threadExecutionWidth] != 32 || [gllm_ig_pipe[i] maxTotalThreadsPerThreadgroup] < 128) {
-                if (i == IG_CONTROL_PAIR || i == IG_CONTROL_BATCH) {
+                if (i == IG_CONTROL_PAIR || i == IG_CONTROL_BATCH || i == IG_RESIDUAL_CONV) {
                     [gllm_ig_pipe[i] release];
                     gllm_ig_pipe[i] = nil;
                     continue;
@@ -295,7 +296,11 @@ static void *gllm_ig_new(const GLLMInklingGraphConfig *cfg, void *head,
         for (int i = 0; i < 2; i++) g->blocks[i] = gllm_ig_buffer((NSUInteger)dim * g->block_count);
         for (int i = 0; i < 3; i++) g->inputs[i] = gllm_ig_buffer(dim);
         for (int i = 0; i < 4; i++) g->messages[i] = gllm_ig_buffer(dim);
-        g->pair = gllm_ig_buffer(2 * dim);
+        if (cfg->loop_count > 1 && gllm_ig_pipe[IG_CONTROL_PAIR] != nil) {
+            g->pair = [gllm_device newBufferWithLength:6 * (NSUInteger)dim * sizeof(float)
+                options:MTLResourceStorageModePrivate];
+        }
+        if (g->pair == nil) g->pair = gllm_ig_buffer(2 * dim);
         g->attn = gllm_ig_buffer(cfg->heads * cfg->head_dim);
         g->ffn = gllm_ig_buffer(dim);
         g->hidden = gllm_ig_buffer(dim);
@@ -389,6 +394,14 @@ static void *gllm_ig_state_new(void *handle, uint32_t length, uint32_t next) {
         s->length = length;
         const char *no_control = getenv("GOPHERLLM_NO_INKLING_BATCH_CONTROL");
         s->batch_control = no_control == NULL || strcmp(no_control, "1") != 0;
+        const char *no_ffn_control = getenv("GOPHERLLM_NO_INKLING_BATCH_FFN_CONTROL");
+        s->batch_ffn_control = no_ffn_control == NULL || strcmp(no_ffn_control, "1") != 0;
+        const char *no_parallel_control = getenv("GOPHERLLM_NO_INKLING_PARALLEL_CONTROL");
+        s->parallel_control = [g->pair length] >= 6 * (NSUInteger)c.dim * sizeof(float) &&
+            (no_parallel_control == NULL || strcmp(no_parallel_control, "1") != 0);
+        const char *no_residual_conv = getenv("GOPHERLLM_NO_INKLING_RESIDUAL_CONV");
+        s->residual_conv = gllm_ig_pipe[IG_RESIDUAL_CONV] != nil &&
+            (no_residual_conv == NULL || strcmp(no_residual_conv, "1") != 0);
         const char *no_split = getenv("GOPHERLLM_NO_INKLING_SPLIT_ATTENTION");
         s->split_attention = no_split == NULL || strcmp(no_split, "1") != 0;
         const char *decode_parts = getenv("GOPHERLLM_INKLING_DECODE_ATTN_PARTS");
@@ -502,17 +515,18 @@ static void gllm_ig_mix(id<MTLComputeCommandEncoder> e, id<MTLBuffer> blocks, ui
     gllm_ig_mix_to(e, blocks, first, count, cur, vectors, query, (GLLMInklingView){out, 0}, dim, normalize_current);
 }
 
+static void gllm_ig_f32_project(id<MTLComputeCommandEncoder> e, GLLMMetalWeight *w, GLLMInklingView x) {
+    uint32_t p[] = {(uint32_t)w->rows, (uint32_t)w->cols};
+    [e setComputePipelineState:gllm_ig_pipe[IG_F32]];
+    [e setBuffer:w->weights offset:w->weight_offset atIndex:0];
+    [e setBuffer:x.buffer offset:x.offset atIndex:1]; [e setBuffer:w->out offset:0 atIndex:2];
+    [e setBytes:p length:sizeof(p) atIndex:3];
+    gllm_ig_groups(e, (w->rows+3)/4, 128);
+}
+
 static bool gllm_ig_project(id<MTLComputeCommandEncoder> e, GLLMMetalWeight *w, uint32_t type, id<MTLBuffer> x) {
     switch (type) {
-    case 0: {
-        uint32_t p[] = {w->rows, w->cols};
-        [e setComputePipelineState:gllm_ig_pipe[IG_F32]];
-        [e setBuffer:w->weights offset:w->weight_offset atIndex:0];
-        [e setBuffer:x offset:0 atIndex:1]; [e setBuffer:w->out offset:0 atIndex:2];
-        [e setBytes:p length:sizeof(p) atIndex:3];
-        gllm_ig_groups(e, (w->rows+3)/4, 128);
-        return true;
-    }
+    case 0: gllm_ig_f32_project(e, w, (GLLMInklingView){x, 0}); return true;
     case 8: gllm_metal_encode_q8_0_to(e, w, x, w->out, 1); return true;
     case 12: gllm_metal_encode_q4k(e, w, x, 4); return true;
     case 13: gllm_metal_encode_q5k(e, w, x); return true;
@@ -522,25 +536,59 @@ static bool gllm_ig_project(id<MTLComputeCommandEncoder> e, GLLMMetalWeight *w, 
     }
 }
 
-static void gllm_ig_control(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, GLLMInklingGraphLayer *l,
+static void gllm_ig_control_pair(id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, id<MTLBuffer> message,
+    GLLMInklingView pair, uint32_t dim, uint32_t count) {
+    [e setComputePipelineState:gllm_ig_pipe[IG_CONTROL_PAIR]];
+    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:message offset:0 atIndex:1];
+    [e setBuffer:pair.buffer offset:pair.offset atIndex:2];
+    [e setBytes:&dim length:sizeof(dim) atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(2, count, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+static void gllm_ig_control_update(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, GLLMInklingGraphLayer *l,
     uint32_t slot, id<MTLBuffer> x) {
     uint32_t dim = g->cfg.dim;
     GLLMMetalWeight *down = l->control[3*slot], *gain = l->control[3*slot+1], *forget = l->control[3*slot+2];
-    id<MTLBuffer> msg = g->messages[slot];
-    gllm_ig_rms(e, x, nil, 0, g->pair, 0, dim, 1e-6f);
-    gllm_ig_rms(e, msg, nil, 0, g->pair, dim, dim, 1e-6f);
-    gllm_ig_barrier(e);
-    gllm_ig_project(e, down, 0, g->pair);
-    gllm_ig_barrier(e);
-    uint32_t p[] = {dim, down->rows};
+    uint32_t p[] = {dim, (uint32_t)down->rows};
     [e setComputePipelineState:gllm_ig_pipe[IG_CONTROL]];
-    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:msg offset:0 atIndex:1];
+    [e setBuffer:x offset:0 atIndex:0]; [e setBuffer:g->messages[slot] offset:0 atIndex:1];
     [e setBuffer:down->out offset:0 atIndex:2];
     [e setBuffer:gain->weights offset:gain->weight_offset atIndex:3];
     [e setBuffer:forget->weights offset:forget->weight_offset atIndex:4];
     [e setBytes:p length:sizeof(p) atIndex:5];
     gllm_ig_groups(e, (dim+3)/4, 128);
+}
+
+static void gllm_ig_control(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, GLLMInklingGraphLayer *l,
+    uint32_t slot, id<MTLBuffer> x) {
+    uint32_t dim = g->cfg.dim;
+    gllm_ig_rms(e, x, nil, 0, g->pair, 0, dim, 1e-6f);
+    gllm_ig_rms(e, g->messages[slot], nil, 0, g->pair, dim, dim, 1e-6f);
     gllm_ig_barrier(e);
+    gllm_ig_f32_project(e, l->control[3*slot], (GLLMInklingView){g->pair, 0});
+    gllm_ig_barrier(e);
+    gllm_ig_control_update(e, g, l, slot, x);
+    gllm_ig_barrier(e);
+}
+
+static bool gllm_ig_parallel_qkv_control(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, GLLMInklingGraphLayer *l) {
+    id<MTLBuffer> q = l->control[0]->out, k = l->control[3]->out, v = l->control[6]->out;
+    // SetLayer permits shared weights. Their projection outputs must be
+    // distinct for the three down projections to run concurrently.
+    if (q == k || q == v || k == v) return false;
+    uint32_t dim = g->cfg.dim;
+    NSUInteger stride = 2 * (NSUInteger)dim * sizeof(float);
+    for (uint32_t i = 0; i < 3; ++i) {
+        gllm_ig_control_pair(e, g->inputs[i], g->messages[i], (GLLMInklingView){g->pair, i * stride}, dim, 1);
+    }
+    gllm_ig_barrier(e);
+    for (uint32_t i = 0; i < 3; ++i) {
+        gllm_ig_f32_project(e, l->control[3*i], (GLLMInklingView){g->pair, i * stride});
+    }
+    gllm_ig_barrier(e);
+    for (uint32_t i = 0; i < 3; ++i) gllm_ig_control_update(e, g, l, i, g->inputs[i]);
+    gllm_ig_barrier(e);
+    return true;
 }
 
 static void gllm_ig_conv_at(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, GLLMInklingGraphLayer *l,
@@ -554,6 +602,19 @@ static void gllm_ig_conv_at(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g,
     [e setBuffer:history offset:offset*sizeof(float) atIndex:3];
     [e setBytes:p length:sizeof(p) atIndex:4];
     gllm_ig_groups(e, (width+127)/128, 128);
+}
+
+static void gllm_ig_residual_conv(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, GLLMInklingGraphLayer *l,
+    GLLMInklingView input, uint32_t weights, id<MTLBuffer> history, NSUInteger offset, uint32_t pos, bool add) {
+    uint32_t dim = g->cfg.dim;
+    uint32_t p[] = {dim, g->cfg.conv_width, pos, add};
+    [e setComputePipelineState:gllm_ig_pipe[IG_RESIDUAL_CONV]];
+    [e setBuffer:input.buffer offset:input.offset atIndex:0];
+    [e setBuffer:l->vectors offset:l->offset[weights]*sizeof(float) atIndex:1];
+    [e setBuffer:g->cur offset:0 atIndex:2];
+    [e setBuffer:history offset:offset*sizeof(float) atIndex:3];
+    [e setBytes:p length:sizeof(p) atIndex:4];
+    gllm_ig_groups(e, (dim+127)/128, 128);
 }
 
 typedef struct {
@@ -656,7 +717,7 @@ static bool gllm_ig_attention(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *
 
 static void gllm_ig_prepare_attention(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, GLLMInklingGraphLayer *l,
     id<MTLBuffer> blocks, uint32_t count, id<MTLBuffer> prior_blocks, uint32_t prior_first, uint32_t prior_count,
-    const id<MTLBuffer> *normalized, NSUInteger out_offset) {
+    const id<MTLBuffer> *normalized, NSUInteger out_offset, bool parallel_control) {
     GLLMInklingGraphConfig c = g->cfg;
     uint32_t dim = c.dim;
     bool controlled = prior_blocks != nil;
@@ -679,8 +740,9 @@ static void gllm_ig_prepare_attention(id<MTLComputeCommandEncoder> e, GLLMInklin
         for (int i = 0; i < (shared ? 1 : 3); i++) gllm_ig_vec(e, g->inputs[i], g->cur, dim, false);
     }
     gllm_ig_barrier(e);
+    bool controllers_ready = controlled && parallel_control && gllm_ig_parallel_qkv_control(e, g, l);
     for (uint32_t i = 0; i < (shared ? 1u : 3u); i++) {
-        if (controlled) gllm_ig_control(e, g, l, i, g->inputs[i]);
+        if (controlled && !controllers_ready) gllm_ig_control(e, g, l, i, g->inputs[i]);
         gllm_ig_rms(e, g->inputs[i], l->vectors, l->offset[IG_QNORM+i], normalized[i], out_offset, dim, c.epsilon);
     }
     gllm_ig_barrier(e);
@@ -692,11 +754,18 @@ static void gllm_ig_prepare_ffn(id<MTLComputeCommandEncoder> e, GLLMInklingGraph
     GLLMInklingGraphConfig c = g->cfg;
     uint32_t dim = c.dim;
     NSUInteger post_history = v.conv + 2*s->kv_width*(c.conv_width-1);
-    gllm_ig_conv_at(e, g, l, post, IG_POSTCONV, (GLLMInklingView){0}, s->conv, post_history, dim, pos);
     bool new_block = physical % c.block_size == 0;
+    if (!s->residual_conv) {
+        gllm_ig_conv_at(e, g, l, post, IG_POSTCONV, (GLLMInklingView){0}, s->conv, post_history, dim, pos);
+    }
+    // Publish the prior residual block before replacing the current row.
     if (new_block) gllm_ig_rms(e, g->cur, nil, 0, blocks, (*count)++ * (NSUInteger)dim, dim, 1e-6f);
-    gllm_ig_barrier(e);
-    gllm_ig_vec_from(e, g->cur, post.buffer, post.offset, dim, !new_block);
+    if (new_block || !s->residual_conv) gllm_ig_barrier(e);
+    if (s->residual_conv) {
+        gllm_ig_residual_conv(e, g, l, post, IG_POSTCONV, s->conv, post_history, pos, !new_block);
+    } else {
+        gllm_ig_vec_from(e, g->cur, post.buffer, post.offset, dim, !new_block);
+    }
     gllm_ig_barrier(e);
 
     id<MTLBuffer> ffn = g->inputs[0];
@@ -711,9 +780,13 @@ static void gllm_ig_apply_ffn(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *
     GLLMInklingGraphState *s, GLLMInklingGraphVisit v, uint32_t pos, GLLMInklingView ffn) {
     const uint32_t dim = g->cfg.dim;
     const NSUInteger history = v.conv + (2*s->kv_width + dim) * (g->cfg.conv_width-1);
-    gllm_ig_conv_at(e, g, l, ffn, IG_FFNCONV, (GLLMInklingView){0}, s->conv, history, dim, pos);
-    gllm_ig_barrier(e);
-    gllm_ig_vec_from(e, g->cur, ffn.buffer, ffn.offset, dim, true);
+    if (s->residual_conv) {
+        gllm_ig_residual_conv(e, g, l, ffn, IG_FFNCONV, s->conv, history, pos, true);
+    } else {
+        gllm_ig_conv_at(e, g, l, ffn, IG_FFNCONV, (GLLMInklingView){0}, s->conv, history, dim, pos);
+        gllm_ig_barrier(e);
+        gllm_ig_vec_from(e, g->cur, ffn.buffer, ffn.offset, dim, true);
+    }
     gllm_ig_barrier(e);
 }
 
@@ -731,7 +804,7 @@ static bool gllm_ig_visit(id<MTLComputeCommandEncoder> e, GLLMInklingGraph *g, G
     id<MTLBuffer> prior_blocks, uint32_t prior_first, uint32_t prior_count) {
     GLLMInklingGraphLayer *l = &g->layer[physical];
     bool controlled = prior_blocks != nil;
-    gllm_ig_prepare_attention(e, g, l, blocks, *count, prior_blocks, prior_first, prior_count, g->inputs, 0);
+    gllm_ig_prepare_attention(e, g, l, blocks, *count, prior_blocks, prior_first, prior_count, g->inputs, 0, s->parallel_control);
     GLLMInklingGraphVisit v = s->visits[visit];
     if (!gllm_ig_attention(e, g, l, s, v, pos, tau, l->local && !controlled)) return false;
     gllm_ig_barrier(e);

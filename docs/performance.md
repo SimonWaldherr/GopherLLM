@@ -615,6 +615,42 @@ For complete recent experiments with raw data and reproduction commands, see
   multi-second page-in tax. Set `GOPHERLLM_NO_PREFAULT=1` to restore pure lazy
   paging.
 
+## Apple silicon execution paths
+
+- **GPU and unified memory.** The Metal decoder can bind mapped GGUF
+  weights directly and keep intermediate tensors on the GPU. For large
+  checkpoints, measure the model, KV cache, scratch and any second weight
+  layout together. `MTLDevice.recommendedMaxWorkingSetSize` gives a
+  working-set estimate. Process footprint, page-ins and swap show where
+  memory pressure is affecting a whole generation run. For Inkling,
+  reducing KV storage and on-GPU token selection are candidates to
+  test against the existing FP32 cache and logit path.
+  [Metal shared storage](https://developer.apple.com/documentation/metal/mtlstoragemode/shared) ·
+  [Metal working-set estimate](https://developer.apple.com/documentation/metal/mtldevice/recommendedmaxworkingsetsize)
+- **Neural Engine.** Core ML already has a tested path for RAG embeddings.
+  The M2 Max Granite FP16 embedding benchmark measured 5.26 ms on CPU and
+  3.18 ms with CPU and ANE allowed. The FFN export tests show one-layer
+  gains on some prefill shapes. A whole-model throughput gain remains
+  unverified. Use `MLComputePlan` to inspect device placement and time
+  the complete workload, including transfers and any CPU work.
+  [Embedding results](../benchmarks/coreml/README.md) ·
+  [FFN results](../benchmarks/coreml/ffn.md) ·
+  [Apple Core ML performance analysis](https://developer.apple.com/documentation/coreml/analyzing-a-core-ml-model-s-performance-in-xcode)
+- **ARM CPU.** The M2 Max development machine exposes NEON dot product,
+  I8MM and BF16. It reports no SME or SME2. Existing paths use NEON/SDOT
+  for quantized weights and Accelerate for suitable dense prefill work.
+  An I8MM prototype for Qwen Q8_0 did not consistently improve end-to-end
+  projection time. Other packed kernels can be tested against SDOT
+  with activation packing included in the timing.
+  [I8MM trial](../benchmarks/metal/optimization-experiments.md#arm-i8mm-for-qwen-q8_0-prefill) ·
+  [Arm I8MM implementation notes](https://developer.arm.com/community/arm-community-blogs/b/ai-blog/posts/optimize-llama-cpp-with-arm-i8mm-instruction) ·
+  [Apple Accelerate](https://developer.apple.com/accelerate/)
+- **Newer GPUs.** M5-generation GPUs have matrix accelerators accessible
+  through Metal TensorOps. These are part of the GPU, separate from the
+  Core ML Neural Engine path. A future kernel can select them by device
+  and OS capability and retain the current Metal path on M2 Max.
+  [Apple Metal TensorOps](https://developer.apple.com/videos/play/wwdc2026/330/)
+
 ## M2 Max, M4 and M4 Pro Macs
 
 The CPU mix and memory interface differ substantially between these chips:

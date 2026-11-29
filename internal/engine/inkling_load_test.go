@@ -12,8 +12,20 @@ import (
 	"testing"
 )
 
+type inklingFixtureLoop struct {
+	start, end, blockSize uint32
+}
+
 func inklingGGUFFixture(t testing.TB, extras ...ggufTensor) ([]byte, *GGUFFile) {
 	t.Helper()
+	return inklingGGUFFixtureWithLoop(t, inklingFixtureLoop{}, extras...)
+}
+
+func inklingGGUFFixtureWithLoop(t testing.TB, loop inklingFixtureLoop, extras ...ggufTensor) ([]byte, *GGUFFile) {
+	t.Helper()
+	if loop.blockSize == 0 {
+		loop = inklingFixtureLoop{start: 1, end: 3, blockSize: 1}
+	}
 	const (
 		dim       = 4
 		layers    = 4
@@ -58,10 +70,10 @@ func inklingGGUFFixture(t testing.TB, extras ...ggufTensor) ([]byte, *GGUFFile) 
 		{"embedding_length", dim}, {"block_count", layers}, {"context_length", 32},
 		{"vocab_size", padded}, {"vocab_size_unpadded", vocab}, {"attention.head_count_kv", kvHeads},
 		{"attention.key_length", headDim}, {"attention.value_length", headDim},
-		{"attn_res.block_size", 1}, {"shortconv.l_cache", conv}, {"attention.sliding_window", window},
+		{"attn_res.block_size", loop.blockSize}, {"shortconv.l_cache", conv}, {"attention.sliding_window", window},
 		{"attention.relative_length", relative}, {"attention.relative_extent", relExtent}, {"attention.log_scale_floor", 2},
 		{"expert_count", experts}, {"expert_used_count", 2}, {"expert_feed_forward_length", inner},
-		{"loop.start", 1}, {"loop.end", 3}, {"loop.count", 2}, {"loop.gate_rank", rank},
+		{"loop.start", loop.start}, {"loop.end", loop.end}, {"loop.count", 2}, {"loop.gate_rank", rank},
 	} {
 		metadata = append(metadata, ggufKV{"inkling2_loop." + kv.key, ggufU32, kv.val})
 	}
@@ -132,7 +144,7 @@ func inklingGGUFFixture(t testing.TB, extras ...ggufTensor) ([]byte, *GGUFFile) 
 		add(p+"exp_probs_b.bias", experts)
 		add(p+"ffn_gate_up_exps.weight", dim, 2*inner, experts)
 		add(p+"ffn_down_exps.weight", inner, dim, experts)
-		if i == 1 || i == 2 {
+		if uint32(i) >= loop.start && uint32(i) < loop.end {
 			add(p+"loop_msg_query.weight", dim, 4)
 			for _, control := range []string{"q", "k", "v", "ffn"} {
 				name := p + "loop_" + control + "_ctrl_"

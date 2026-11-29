@@ -75,6 +75,71 @@ slowed Q6_K and made little difference on the other matrices. The
 matrix path keeps its byte-based loaders.
 [Metal Shading Language packed type layout](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 
+### Striping packed weights across output rows
+
+A prototype reorganized the packed layer-0 matrices into 32-row by
+32-column stripes. In the compact layout, quantized codes and scales
+occupy separate contiguous planes and the number of weight bytes stays
+the same. CPU unpacking matched the original layout bit for bit, and
+the FP32 GPU outputs matched across the measured prompt sizes.
+
+| Matrix, 256 tokens | GGUF layout | Compact stripes |
+| --- | ---: | ---: |
+| Ministral Q4_K gate | 2.538 ms | 2.339 ms |
+| Ministral Q6_K down | 2.684 ms | 2.559 ms |
+| Qwen Q8_0 gate | 2.141 ms | 2.101 ms |
+| Qwen Q8_0 down | 2.177 ms | 2.201 ms |
+
+The seven interleaved warm GPU samples gave disjoint timing ranges
+for both Ministral projections. Qwen's gate ranges overlapped at 256
+tokens and the gate slowed from 1.236 to 1.664 ms at 64 tokens. An
+expanded-scale variant took 2.218 ms for Q4_K and 2.540 ms for Q6_K
+at 256 tokens, with 33% and 22% more weight bytes respectively. These
+are projection measurements. Serving both the existing decode layout
+and the striped layout requires a second weight representation.
+
+Two temporary whole-prefill builds then tried the compact Ministral
+layout on all 78 FFN projections. One retained a second packed copy.
+The other repacked each layer on the GPU and reused one private
+scratch buffer. Each value is the median of four warm timings per
+path in one loaded process at each prompt length. Both builds
+produced bit-identical logits for all 131,072 vocabulary entries
+in the fixed 64-token validation case.
+
+| Prompt | Retained copy baseline → candidate | GPU scratch baseline → candidate |
+| --- | ---: | ---: |
+| 64 tokens | 89.301 → 85.032 ms | 89.379 → 107.110 ms |
+| 128 tokens | 152.656 → 145.685 ms | 152.935 → 161.415 ms |
+| 256 tokens | 305.011 → 290.650 ms | 304.467 → 306.989 ms |
+
+The retained layout added 1,275 MiB of weight copies and took 0.841 s
+to prepare on this host. Repacks into a 52.5 MiB scratch buffer made
+all three cases slower. The existing packed layout stays in use.
+
+### ARM I8MM for Qwen Q8_0 prefill
+
+The M2 Max exposes I8MM as well as the existing SDOT instructions. Two
+prototypes used I8MM to compute two output rows by two tokens together
+with the original Q8_0 weight bytes. One reordered the current SDOT
+activation layout at load time. The other used a layout prepared for
+I8MM. Both matched SDOT bit for bit for every output row in a 12-token
+validation using real Qwen layer-0 gate and down weights.
+
+The table gives median milliseconds for activation packing and
+projection combined, using eight workers and three measurements
+of four iterations for each case. These timings isolate a projection.
+
+| Matrix and prompt | SDOT | I8MM with SDOT layout | I8MM with its own layout |
+| --- | ---: | ---: | ---: |
+| Qwen Q8_0 gate, 32 | 2.887 | 3.853 | 6.198 |
+| Qwen Q8_0 gate, 128 | 13.639 | 14.841 | 14.209 |
+| Qwen Q8_0 down, 32 | 2.585 | 3.582 | 3.596 |
+| Qwen Q8_0 down, 128 | 14.499 | 14.130 | 14.424 |
+
+The ranges overlapped for down at 128 tokens and both I8MM approaches
+were slower in the other cases. The CPU path keeps SDOT.
+[Arm I8MM implementation notes](https://developer.arm.com/community/arm-community-blogs/b/ai-blog/posts/optimize-llama-cpp-with-arm-i8mm-instruction)
+
 ### SIMD-group staging and fused SwiGLU
 
 Two more matrix sweeps kept the existing FP32 multiplication and output
@@ -580,6 +645,91 @@ Simulator activity produced unusually high host load during this run.
 The IQ4_NL sample ranges were 53.88–55.17 and 75.04–76.62 tokens/s.
 The UD-Q3_K_XL ranges were 38.20–44.86 and 41.92–67.19 tokens/s.
 [Apple Metal resource synchronization](https://developer.apple.com/documentation/metal/resource-synchronization)
+
+### Overlapping single-token Q/K/V controllers
+
+The single-token graph encodes normalization, down projection and
+controller update in three stages. Each stage dispatches all three
+independent Q/K/V controllers before the buffer barrier. The extra
+pair scratch is 36 KiB at width 2304. The per-controller schedule
+remains available for aliased outputs, insufficient scratch, or with
+`GOPHERLLM_NO_INKLING_PARALLEL_CONTROL=1` before state creation.
+
+The A/B used one loaded M2 Max process per checkpoint, 64 fixed prompt
+IDs and 32 decode steps. It warmed each schedule and interleaved four
+timed repetitions per schedule. Every run used grouped Metal prefill
+for all 64 prompt positions and matched all 33 llama.cpp selections.
+Benchmarks ran sequentially on the host.
+
+| Checkpoint | Serial decode | Overlapped decode |
+| --- | ---: | ---: |
+| UD-Q3_K_XL | 23.20 tokens/s | 24.86 tokens/s |
+| IQ4_NL | 26.11 tokens/s | 27.85 tokens/s |
+
+The host's one-minute load average fell from about 30 to 16 across the
+two comparisons. The overlapped IQ4_NL samples ranged from 22.47 to
+28.04 tokens/s. Prefill medians differed by less than 1% for both files.
+
+### Fused residual convolutions
+
+The attention post-convolution and FFN convolution can write their
+results directly to the residual row in the same dispatch. At block
+boundaries the old residual is still normalized and stored before
+replacement. The temporal ring continues to store the unconvolved
+inputs. K/V convolutions retain their dynamic taps and output buffers.
+Set `GOPHERLLM_NO_INKLING_RESIDUAL_CONV=1` before creating a graph state
+to compare with the separate convolution and vector dispatches.
+
+The M2 Max used 64 fixed prompt IDs and 32 decode steps and
+interleaved four warm runs per setting in one process per checkpoint.
+All runs used the grouped Metal path and matched all 33 llama.cpp
+selections. Numbers are medians in tokens/s.
+
+| Checkpoint | Prefill staged → fused | Decode staged → fused |
+| --- | ---: | ---: |
+| UD-Q3_K_XL | 71.55 → 72.36 | 25.01 → 25.04 |
+| IQ4_NL | 77.54 → 79.17 | 28.46 → 28.80 |
+
+The host load at the process boundaries ranged from 9.23 to 17.49.
+The IQ4_NL fused prefill samples ranged from 72.61 to 79.86 tokens/s.
+
+### Batched FFN preparation
+
+The grouped prompt graph prepares the FFN input for all positions in a
+chunk before running the experts. Residual block snapshots still precede
+their replacements. Causal convolutions advance in position order.
+The FFN controller shares weights across prompt positions and briefly
+uses the expert-down buffer for its messages. The allocation budget
+stays the same. `GOPHERLLM_NO_INKLING_BATCH_FFN_CONTROL=1` selects the
+per-position schedule when creating a state.
+
+The M2 Max runs used 64 fixed prompt IDs and two decode steps.
+Each loaded process warmed both schedules and interleaved four samples
+per schedule. Both schedules enabled fused residual convolutions. All
+64 prompt positions used grouped Metal MoE and both decode steps stayed
+on Metal. All three selections matched the stored llama.cpp reference.
+
+| Checkpoint | Per-position preparation | Batched preparation |
+| --- | ---: | ---: |
+| UD-Q3_K_XL | 73.28 tokens/s | 93.55 tokens/s |
+| IQ4_NL | 79.32 tokens/s | 103.50 tokens/s |
+
+The ranges were 73.06–73.70 versus 93.43–93.67 tokens/s for UD-Q3_K_XL
+and 76.99–79.45 versus 102.65–103.97 for IQ4_NL. All timings ran
+sequentially on the host.
+
+### CPU logit softcap
+
+Both checkpoints apply a nonlinear softcap before token selection.
+Large vocabularies now use the existing Go worker pool to apply the
+same scalar transform to disjoint ranges. Bitwise tests cover
+nonfinite values, range boundaries and the full vocabulary length.
+
+On the M2 Max, three warm measurements per setting on a 200,058-logit
+row gave 2.390 → 0.671 ms with four threads and 2.461 → 0.803 ms
+with eight threads, with zero allocations per operation. Both timings
+include resetting the input from the same source row. This measures
+the CPU stage in isolation.
 
 ### Split attention for long decode
 

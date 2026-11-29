@@ -7,25 +7,44 @@ struct InklingGraphConvParams {
 
 // The persistent ring holds unconvolved inputs. Static taps are in oldest
 // first order. Optional per-KV-head dynamic taps run from current to oldest.
+static inline float inkling_conv_channel(float input, const device float* static_taps,
+        const device float* dyn, device float* history, uint width, uint taps, uint pos, uint ch) {
+    const uint ring = taps - 1;
+    float sum = input * static_taps[ring];
+    if (dyn != nullptr) sum += input * dyn[0];
+    for (uint lag = 1; lag <= min(pos, ring); ++lag) {
+        float value = history[ulong((pos - lag) % ring) * width + ch];
+        sum += value * static_taps[ring - lag];
+        if (dyn != nullptr) sum += value * dyn[lag];
+    }
+    history[ulong(pos % ring) * width + ch] = input;
+    float divisor = float(1 + taps + (dyn != nullptr ? taps : 0));
+    return (input + sum) * (1.0f / sqrt(divisor));
+}
+
 kernel void inkling_graph_conv(device float* x [[buffer(0)]],
         const device float* weights [[buffer(1)]], const device float* dynamic [[buffer(2)]],
         device float* history [[buffer(3)]], constant InklingGraphConvParams& p [[buffer(4)]],
         uint ch [[thread_position_in_grid]]) {
     if (ch >= p.width) return;
-    const uint ring = p.taps - 1;
-    const device float* static_taps = weights + ulong(ch) * p.taps;
     const device float* dyn = p.has_dynamic ? dynamic + (ch / p.head_width) * p.taps : nullptr;
-    float input = x[ch];
-    float sum = input * static_taps[ring];
-    if (dyn != nullptr) sum += input * dyn[0];
-    for (uint lag = 1; lag <= min(p.pos, ring); ++lag) {
-        float value = history[ulong((p.pos - lag) % ring) * p.width + ch];
-        sum += value * static_taps[ring - lag];
-        if (dyn != nullptr) sum += value * dyn[lag];
-    }
-    history[ulong(p.pos % ring) * p.width + ch] = input;
-    float divisor = float(1 + p.taps + (p.has_dynamic ? p.taps : 0));
-    x[ch] = (input + sum) * (1.0f / sqrt(divisor));
+    x[ch] = inkling_conv_channel(x[ch], weights + ulong(ch) * p.taps, dyn, history, p.width, p.taps, p.pos, ch);
+}
+
+struct InklingGraphResidualConvParams {
+    uint width, taps, pos, add;
+};
+
+// The convolved row is consumed here, so only the next residual and the
+// unmodified input in the history ring need to be stored.
+kernel void inkling_graph_residual_conv(const device float* x [[buffer(0)]],
+        const device float* weights [[buffer(1)]], device float* residual [[buffer(2)]],
+        device float* history [[buffer(3)]], constant InklingGraphResidualConvParams& p [[buffer(4)]],
+        uint ch [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    if (ch >= p.width) return;
+    float value = inkling_conv_channel(x[ch], weights + ulong(ch) * p.taps, nullptr, history, p.width, p.taps, p.pos, ch);
+    residual[ch] = p.add != 0 ? residual[ch] + value : value;
 }
 
 struct InklingGraphAttentionParams {

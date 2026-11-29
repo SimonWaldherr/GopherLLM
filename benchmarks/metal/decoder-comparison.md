@@ -222,3 +222,35 @@ improved long-context decode from 19.38 to 22.80 tokens/s for
 UD-Q3_K_XL and from 14.06 to 20.14 for IQ4_NL. The IQ4_NL baseline
 varied under elevated host load, so the result does not establish its
 speedup under idle conditions. [Fixed attention measurements](optimization-experiments.md#fixed-attention-dimensions)
+
+## Single-token Inkling control overlap
+
+The M2 Max comparison used the same four GGUFs and fixed 64-prompt/32-decode
+workload. Each engine ran in sequence, with one warm-up and three timed
+repetitions. All 33 greedy selections matched in every repetition.
+llama.cpp was build 12774 (`171527522`). All host snapshots reported
+nominal thermal state and AC power. One-minute load averages were
+9.29–14.79.
+
+| Checkpoint | GopherLLM prefill | llama.cpp prefill | GopherLLM decode | llama.cpp decode |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3 3B Q4_K_M | 698.21 | 895.37 | 90.91 | 90.32 |
+| Qwen3 4B Q8_0 | 677.68 | 810.95 | 65.78 | 57.20 |
+| Inkling 2 Mini UD-Q3_K_XL | 71.23 | 149.96 | 25.06 | 26.67 |
+| Inkling 2 Mini IQ4_NL | 75.95 | 182.02 | 27.95 | 29.08 |
+
+Rates are warm median tokens/s. The separate A/B isolates the Inkling
+controller scheduling change within one loaded GopherLLM process per
+checkpoint. [Inkling overlap measurements](optimization-experiments.md#overlapping-single-token-qkv-controllers)
+
+## Batched Inkling FFN preparation
+
+The integrated build processed UD-Q3_K_XL at 92.61 prefill and 25.10
+decode tokens/s. The same 64-prompt/32-decode workload on llama.cpp
+build 12774 reached 151.88 and 26.86 tokens/s. One warm-up and three
+timed repetitions per engine matched all 33 greedy selections. The
+host reported fair thermal state before the llama.cpp run and
+nominal state at the other boundaries.
+
+The isolated FFN A/B on both Inkling files used a shorter decode
+suffix. [Batched FFN measurements](optimization-experiments.md#batched-ffn-preparation)

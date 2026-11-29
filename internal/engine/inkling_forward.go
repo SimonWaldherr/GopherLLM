@@ -208,6 +208,7 @@ type inklingScratch struct {
 	forget, mixScores        []float32
 	rel, sinks, tapsK, tapsV []float32
 	attention                inklingAttentionTask
+	logitSoftcap             inklingLogitSoftcapTask
 }
 
 func (s *inklingScratch) prepare(dim, blockCount int) {
@@ -467,6 +468,27 @@ func (r *Runner) projectInklingLogits(buf *DecodeBuffer, logits *[]float32) {
 	r.inkling.Output.MatvecInto(buf.XN, logits)
 	*logits = (*logits)[:r.config.VocabSize]
 	if r.inkling.LogitSoftcap > 0 {
-		softcapF32(*logits, r.inkling.LogitSoftcap)
+		buf.inkling.softcapLogits(*logits, r.inkling.LogitSoftcap)
 	}
+}
+
+type inklingLogitSoftcapTask struct {
+	logits []float32
+	cap    float32
+}
+
+func (t *inklingLogitSoftcapTask) runRows(start, end int) {
+	softcapF32(t.logits[start:end], t.cap)
+}
+
+func (s *inklingScratch) softcapLogits(logits []float32, cap float32) {
+	if len(logits) < 32*1024 {
+		softcapF32(logits, cap)
+		return
+	}
+	// The published Inkling vocabulary has about 200k output rows. Each
+	// worker transforms a contiguous disjoint slice with the scalar kernel.
+	s.logitSoftcap = inklingLogitSoftcapTask{logits: logits, cap: cap}
+	parallelRowsBatchedTask(len(logits), &s.logitSoftcap)
+	s.logitSoftcap = inklingLogitSoftcapTask{}
 }

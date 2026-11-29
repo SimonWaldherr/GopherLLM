@@ -73,11 +73,14 @@ visible answer. The Go generation result exposes both separately.
 
 CPU prefill visits each layer for up to 32 prompt tokens at a time. The
 expert stage can group routed tokens by expert and applies the FFN
-convolution in position order. Both backends keep independent attention
-and convolution histories for each loop pass. The vision
+convolution in position order. Metal also batches the FFN controller
+across the prompt chunk and can fuse residual updates into the
+convolution dispatch. Both backends keep independent attention and
+convolution histories for each loop pass. The vision
 projector, MLX layout, variable loops, and DSpark decoding remain unsupported.
 `GOPHERLLM_NO_BATCH_PREFILL=1` switches to token-by-token prefill. Prefix
 reuse is disabled for this model.
+[Metal FFN measurements](../benchmarks/metal/optimization-experiments.md#batched-ffn-preparation)
 
 On ARM64 with dot-product instructions, IQ4_NL projections can use int8
 activations with one FP32 scale per 32 values. Q8_0 projections
