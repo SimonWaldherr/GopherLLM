@@ -125,9 +125,9 @@ static inline float4 inkling_group_dots(const device uchar* row, const device fl
     return float4(simd_sum(acc.x), simd_sum(acc.y), simd_sum(acc.z), simd_sum(acc.w));
 }
 
-template<bool NV>
+template<bool NV, uint Count>
 static inline void inkling_group_row_pair(const device uchar* first, const device uchar* second,
-    const device float4* x, uint4 offsets, uint cols, uint lane, uint count,
+    const device float4* x, uint4 offsets, uint cols, uint lane,
     thread float4& first_dot, thread float4& second_dot) {
     const uint segment = NV ? 16 : 32;
     const uint part = NV ? lane % 2 : lane % 4;
@@ -147,16 +147,28 @@ static inline void inkling_group_row_pair(const device uchar* first, const devic
         float scale_b = NV ? read_nvfp4_scale(second[block + sub]) : read_scale(second + block);
         uint col = b * (segment / 4) + part;
         #pragma clang loop unroll(full)
-        for (uint t = 0; t < 4; ++t) {
-            if (t < count) {
-                float4 a = x[offsets[t] + col], z = x[offsets[t] + col + width];
-                sum_a[t] += scale_a * (dot(alo, a) + dot(ahi, z));
-                sum_b[t] += scale_b * (dot(blo, a) + dot(bhi, z));
-            }
+        for (uint t = 0; t < Count; ++t) {
+            float4 a = x[offsets[t] + col], z = x[offsets[t] + col + width];
+            sum_a[t] += scale_a * (dot(alo, a) + dot(ahi, z));
+            sum_b[t] += scale_b * (dot(blo, a) + dot(bhi, z));
         }
     }
     first_dot = float4(simd_sum(sum_a.x), simd_sum(sum_a.y), simd_sum(sum_a.z), simd_sum(sum_a.w));
     second_dot = float4(simd_sum(sum_b.x), simd_sum(sum_b.y), simd_sum(sum_b.z), simd_sum(sum_b.w));
+}
+
+template<bool NV>
+static inline void inkling_group_row_pair_tile(const device uchar* first, const device uchar* second,
+    const device float4* x, uint4 offsets, uint cols, uint lane, uint count,
+    thread float4& first_dot, thread float4& second_dot) {
+    // All lanes handle the same tile. Keep bounds checks out of the block loop.
+    if (count == 2) {
+        inkling_group_row_pair<NV, 2>(first, second, x, offsets, cols, lane, first_dot, second_dot);
+    } else if (count == 3) {
+        inkling_group_row_pair<NV, 3>(first, second, x, offsets, cols, lane, first_dot, second_dot);
+    } else {
+        inkling_group_row_pair<NV, 4>(first, second, x, offsets, cols, lane, first_dot, second_dot);
+    }
 }
 
 kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], const device float* x [[buffer(1)]],
@@ -176,10 +188,10 @@ kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], con
     uint type = inkling_expert_type == 0 ? p.gate_up_type : inkling_expert_type;
     float4 gate, up;
     if (p.shared_gate_up && work.count > 1 && type == 20) {
-        inkling_group_row_pair<false>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
+        inkling_group_row_pair_tile<false>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
             offsets / 4, p.dim, lane, work.count, gate, up);
     } else if (p.shared_gate_up && work.count > 1 && type == 40) {
-        inkling_group_row_pair<true>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
+        inkling_group_row_pair_tile<true>(gate_row, up_row, reinterpret_cast<const device float4*>(x),
             offsets / 4, p.dim, lane, work.count, gate, up);
     } else {
         gate = inkling_group_dots(gate_row, x, table, p.dim, type, lane, offsets, work.count);
@@ -215,9 +227,9 @@ kernel void inkling_group_down(const device uchar* weights [[buffer(0)]], const 
     // Reuse each activation load across adjacent rows of the same expert.
     if (p.paired_down && work.count > 1) {
         const device float4* input = reinterpret_cast<const device float4*>(hidden);
-        if (type == 20) inkling_group_row_pair<false>(data, data + p.down_row_bytes, input, offsets / 4,
+        if (type == 20) inkling_group_row_pair_tile<false>(data, data + p.down_row_bytes, input, offsets / 4,
             p.hidden, lane, work.count, sums, next);
-        else inkling_group_row_pair<true>(data, data + p.down_row_bytes, input, offsets / 4,
+        else inkling_group_row_pair_tile<true>(data, data + p.down_row_bytes, input, offsets / 4,
             p.hidden, lane, work.count, sums, next);
     } else {
         sums = inkling_group_dots(data, hidden, table, p.hidden, type, lane, offsets, work.count);

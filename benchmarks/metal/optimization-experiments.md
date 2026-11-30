@@ -1020,6 +1020,25 @@ The parallel schedule was fastest on both checkpoints. The
 one-minute host load ranged from 2.79 to 3.54.
 [Apple's Metal synchronization guidance](https://developer.apple.com/documentation/apple-silicon/porting-your-metal-code-to-apple-silicon)
 
+A follow-up used a Tier 2 Metal argument buffer with the addresses of
+the prompt residual rows. The convolution wrote those rows directly.
+The concurrent encoder registered the writable buffers explicitly and
+kept the barrier before publishing raw history. The synthetic residual
+schedule test passed with Metal API validation enabled. On the M2 Max,
+six interleaved warm runs per setting produced these prefill medians
+in tokens/s. Each run replayed 64 prompt IDs and two forced decode steps
+and matched all three stored llama.cpp selections.
+
+| Checkpoint | Convolve, then apply | Direct residual write |
+| --- | ---: | ---: |
+| UD-Q3_K_XL | 106.27 | 107.03 |
+| IQ4_NL | 126.11 | 126.48 |
+
+The samples overlapped on both files. The extra argument buffer and
+indirect resource tracking were removed.
+[Apple guidance on argument buffers](https://developer.apple.com/documentation/metal/improving-cpu-performance-by-using-argument-buffers) ·
+[Resource residency](https://developer.apple.com/documentation/metal/tracking-the-resource-residency-of-argument-buffers)
+
 ### Batched FFN preparation
 
 The grouped prompt graph prepares the FFN input for all positions in a
@@ -1098,6 +1117,12 @@ dispatches stay in use.
 [Apple guidance on threadgroup sizing and occupancy](https://developer.apple.com/videos/play/tech-talks/10580/)
 
 ### Shared activations in grouped expert down projections
+
+The paired IQ4_NL and NVFP4 kernels specialize tiles of two, three, or
+four inputs. Tile width is selected before the quantized block loop,
+allowing the compiler to unroll the activation loads. The measurements
+below cover adjacent-row pairing. The tile-width specialization has
+no separate throughput measurement.
 
 For IQ4_NL and NVFP4, one SIMD group now computes two adjacent down
 rows for the same expert. Groups with multiple positions reuse the
