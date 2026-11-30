@@ -232,7 +232,7 @@ type batchQ8MatvecTask struct {
 }
 
 func (t *batchQ8MatvecTask) runRows(start, end int) {
-	if batchQ8_0PackedRows4(t.w, t.outs[:t.p], t.q8All, t.q8Packed, t.xscAll, start, end) {
+	if batchQ8_0MatrixRows4(t.w, t.outs[:t.p], t.q8All, t.q8Packed, t.xscAll, start, end) {
 		return
 	}
 	if batchQ8_0Rows4(t.w, t.outs[:t.p], t.q8All, t.xscAll, start, end) {
@@ -275,9 +275,6 @@ var batchQ8MatvecTaskPool = sync.Pool{New: func() any { return new(batchQ8Matvec
 // re-decoding every weight row once per prompt token. Returns false (writing
 // nothing) for shapes and types it does not handle.
 func matvecBatchQ8(w Weight, xs, outs [][]float32) bool {
-	if !useQ8Activations.Load() {
-		return false
-	}
 	p := len(xs)
 	if p == 0 {
 		return false
@@ -319,7 +316,7 @@ func matvecBatchQ8(w Weight, xs, outs [][]float32) bool {
 	task := batchQ8MatvecTaskPool.Get().(*batchQ8MatvecTask)
 	task.w, task.outs, task.layout = w, outs, layout
 	task.q8All, task.xscAll, task.xsumsAll = q8All, xscAll, xsumsAll
-	if w.Type == GGMLTypeQ8_0 && prepareQ8_0PackedBatch(&scratch.q8Packed, q8All, cols, p) {
+	if w.Type == GGMLTypeQ8_0 && prepareQ8_0Batch(&scratch.q8Packed, q8All, cols, p) {
 		task.q8Packed = scratch.q8Packed
 	}
 	task.p, task.cols, task.blocks = p, cols, blocks
@@ -396,7 +393,7 @@ func (t *batchQ8FusedTask) runRows(start, end int) {
 		if localStart >= localEnd {
 			continue
 		}
-		if batchQ8_0PackedRows4(w, t.outs[wi][:t.p], t.q8All, t.q8Packed, t.xscAll, localStart, localEnd) {
+		if batchQ8_0MatrixRows4(w, t.outs[wi][:t.p], t.q8All, t.q8Packed, t.xscAll, localStart, localEnd) {
 			continue
 		}
 		if batchQ8_0Rows4(w, t.outs[wi][:t.p], t.q8All, t.xscAll, localStart, localEnd) {
@@ -505,7 +502,7 @@ func matvecBatchQ8Fused(task *batchQ8FusedTask, xs [][]float32) bool {
 	task.p, task.cols, task.blocks = p, cols, blocks
 	task.q8All, task.xscAll = q8All, xscAll
 	for wi := 0; wi < task.count; wi++ {
-		if task.weights[wi].Type == GGMLTypeQ8_0 && prepareQ8_0PackedBatch(&scratch.q8Packed, q8All, cols, p) {
+		if task.weights[wi].Type == GGMLTypeQ8_0 && prepareQ8_0Batch(&scratch.q8Packed, q8All, cols, p) {
 			task.q8Packed = scratch.q8Packed
 			break
 		}

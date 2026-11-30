@@ -203,6 +203,7 @@ func NewHandler(initialRunner *gopherllm.Runner, opts HandlerOptions) *Handler {
 		// This model is caller-owned. Drop the handler reference without closing
 		// it, including when the caller used an alias such as "wasm".
 		opts.ImageModelDir = ""
+		opts.ClipstralModel = nil
 		opts.DecisionModel = nil
 		opts.DecisionModelID = ""
 		// Browser deployment is an on-device inference profile, not a thin UI
@@ -345,6 +346,7 @@ func NewHandler(initialRunner *gopherllm.Runner, opts HandlerOptions) *Handler {
 	registerSystemRoutes(mux, state, deployment, remote, history, opts.Features)
 	registerChatWorkspaceRoutes(mux, history)
 	registerDecisionRoutes(mux, opts)
+	registerClipstralRoutes(mux, opts.ClipstralModel)
 	registerOpenAIRoutes(mux, state, embedder, chatSem, opts, skills, skillsFor, agenticToolsFor, logw)
 	registerOllamaRoutes(mux, state, embedder, chatSem, opts, skills, agenticToolsFor, logw)
 	// Shared across the one-shot and realtime audio routes below so a loaded

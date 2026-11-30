@@ -25,7 +25,15 @@ const (
 	hwcapASIMDDP = 1 << 20
 )
 
-func probeDotProd() bool {
+func probeDotProd() bool { return arm64AuxvHas(atHWCAP, hwcapASIMDDP) }
+
+func probeI8MM() bool {
+	const atHWCAP2 = 26
+	const hwcap2I8MM = 1 << 13
+	return arm64AuxvHas(atHWCAP2, hwcap2I8MM)
+}
+
+func arm64AuxvHas(featureTag, mask uint64) bool {
 	// auxv has no stat size on procfs; os.ReadFile grows its buffer to fit.
 	data, err := os.ReadFile("/proc/self/auxv")
 	if err != nil {
@@ -42,8 +50,8 @@ func probeDotProd() bool {
 		if tag == atNull {
 			break
 		}
-		if tag == atHWCAP {
-			return val&hwcapASIMDDP != 0
+		if tag == featureTag {
+			return val&mask != 0
 		}
 	}
 	return false

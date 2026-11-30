@@ -19,6 +19,7 @@ type LayaTokenizer struct {
 	metaspace      bool
 	nfc            bool
 	fallback       bool
+	ignoreMerges   bool
 	CLS, SEP, Mask uint32
 	MaskText       string
 	split          func(string) []string
@@ -212,6 +213,12 @@ func (t *LayaTokenizer) encodePlain(out []uint32, text string) ([]uint32, error)
 				b.WriteRune(t.bytes[piece[i]])
 			}
 			piece = b.String()
+		}
+		if t.ignoreMerges {
+			if id, ok := t.vocab[piece]; ok {
+				out = append(out, id)
+				continue
+			}
 		}
 		syms = bpeSymbolsFromRunes(syms, piece)
 		mergeBPESymbols(syms, &heap, func(l, r *bpeSymbol) (float64, uint32, bool) {

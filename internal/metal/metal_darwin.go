@@ -1583,6 +1583,8 @@ static void gllm_metal_encode_quantized_to(id<MTLComputeCommandEncoder> enc, GLL
 }
 
 #include "prefill.h"
+#include "encoder.h"
+
 
 // gllm_decode_project_qkv fuses a prompt chunk's Q, K, and V projections --
 // they all read the same normalized input and are otherwise independent of
@@ -3387,4 +3389,128 @@ func ProcessMemory() (resident, footprint, faults, pageins uint64, ok bool) {
 	var r, p, f, i C.uint64_t
 	ok = bool(C.gllm_process_memory(&r, &p, &f, &i))
 	return uint64(r), uint64(p), uint64(f), uint64(i), ok
+}
+
+//go:embed encoder.metal
+var encoderSource string
+
+var encoderInit = sync.OnceValue(func() bool {
+	source := C.CString(encoderSource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_encoder_init(source))
+})
+
+// EncoderGraph is a shared transformer encoder graph for 128-channel heads.
+type EncoderGraph struct {
+	mu          sync.Mutex
+	ptr         unsafe.Pointer
+	dim, layers int
+	loaded      uint64
+	affine      bool
+}
+
+type EncoderMatrix struct {
+	Data []byte // read-only OS mmap range
+	Type uint32
+}
+
+func NewEncoderGraph(dim, hidden, layers int, epsilon float32, affine bool) *EncoderGraph {
+	if dim < 1 || dim > 4096 || hidden < 1 || hidden > 16384 || layers < 1 || layers > 64 || !encoderInit() {
+		return nil
+	}
+	ptr := C.gllm_encoder_new(C.uint32_t(dim), C.uint32_t(hidden), C.uint32_t(layers), C.float(epsilon), C.bool(affine))
+	if ptr == nil {
+		return nil
+	}
+	return &EncoderGraph{ptr: ptr, dim: dim, layers: layers, affine: affine}
+}
+
+// SetLayer borrows matrix bytes from a mapping that must outlive the graph.
+func (g *EncoderGraph) SetLayer(i int, matrices [7]EncoderMatrix, parameters []float32) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ptr == nil || i < 0 || i >= g.layers || len(parameters) == 0 || g.loaded&(1<<i) != 0 {
+		return false
+	}
+	for j, m := range matrices {
+		if (len(m.Data) == 0) != (j == 4 && g.affine) {
+			return false
+		}
+	}
+	for j, m := range matrices {
+		if len(m.Data) == 0 {
+			continue
+		}
+		if !bool(C.gllm_encoder_set_matrix(g.ptr, C.uint32_t(i), C.uint32_t(j),
+			unsafe.Pointer(unsafe.SliceData(m.Data)), C.size_t(len(m.Data)), C.uint32_t(m.Type))) {
+			return false
+		}
+	}
+	if !bool(C.gllm_encoder_set_vectors(g.ptr, C.uint32_t(i), (*C.float)(unsafe.Pointer(&parameters[0])), C.size_t(len(parameters)))) {
+		return false
+	}
+	g.loaded |= 1 << i
+	return true
+}
+
+func (g *EncoderGraph) Close() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	C.gllm_encoder_close(g.ptr)
+	g.ptr = nil
+}
+
+// Forward executes a whole tower with GPU-resident intermediate activations.
+// A causal call copies back just the final row.
+func (g *EncoderGraph) Forward(ctx context.Context, x, phases []float32, sequence int, causal bool) (bool, error) {
+	return g.forward(ctx, x, phases, sequence, causal, nil)
+}
+
+// ForwardPacked runs independent causal sequences of varying lengths. ends
+// contains the exclusive end of every sequence. Only its last row is copied back.
+func (g *EncoderGraph) ForwardPacked(ctx context.Context, x, phases []float32, ends []uint32) (bool, error) {
+	if len(ends) == 0 || len(phases)%128 != 0 {
+		return false, nil
+	}
+	return g.forward(ctx, x, phases, len(phases)/128, true, ends)
+}
+
+func (g *EncoderGraph) forward(ctx context.Context, x, phases []float32, sequence int, causal bool, ends []uint32) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if g.ptr == nil || g.loaded != (uint64(1)<<g.layers)-1 || len(x) == 0 || len(x)%g.dim != 0 || sequence < 1 || sequence > 8192 || len(phases) != sequence*128 {
+		return false, nil
+	}
+	total := len(x) / g.dim
+	if total > 8192 {
+		return false, nil
+	}
+	first := uint32(0)
+	for _, end := range ends {
+		if end <= first || end > uint32(total) || end-first > uint32(sequence) {
+			return false, nil
+		}
+		first = end
+	}
+	if len(ends) > 0 && first != uint32(total) {
+		return false, nil
+	}
+	rows := C.uint32_t(total)
+	input := (*C.float)(unsafe.Pointer(&x[0]))
+	endsPtr := (*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(ends)))
+	count := C.uint32_t(len(ends))
+	ok := bool(C.gllm_encoder_forward(g.ptr, input, (*C.float)(unsafe.Pointer(&phases[0])), rows, C.uint32_t(sequence), C.bool(causal), endsPtr, count))
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if ok {
+		C.gllm_encoder_publish(g.ptr, input, rows, C.bool(causal), endsPtr, count)
+	}
+	return ok, nil
 }

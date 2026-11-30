@@ -1,0 +1,116 @@
+//go:build darwin && cgo && metal
+
+package engine
+
+import (
+	"encoding/binary"
+	"math"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/mmapfile"
+)
+
+func TestClipstralMetalSegmentedAttention(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip("Metal unavailable")
+	}
+	c := clipstralTowerConfig{dim: 128, heads: 1, headDim: 128, hidden: 128, layers: 1, eps: 1e-5, theta: 10000}
+	for _, kind := range []GGMLType{GGMLTypeBF16, GGMLTypeQ8_0} {
+		t.Run(kind.String(), func(t *testing.T) {
+			var raw []byte
+			row := make([]float32, c.dim)
+			for i := range c.dim {
+				for j := range row {
+					row[j] = 0.001 * float32((3*i+7*j)%17-8)
+				}
+				row[i] += 0.4
+				if kind == GGMLTypeQ8_0 {
+					raw = append(raw, QuantizeRowQ8_0(row, c.dim)...)
+				} else {
+					for _, value := range row {
+						raw = binary.LittleEndian.AppendUint16(raw, uint16(math.Float32bits(value)>>16))
+					}
+				}
+			}
+			path := filepath.Join(t.TempDir(), "matrix")
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mapping, err := mmapfile.OpenMapped(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = mapping.Close() })
+			matrix := Weight{Raw: mapping.Bytes(), Type: kind, Rows: c.dim, Cols: c.dim}
+			norm := make([]float32, c.dim)
+			for i := range norm {
+				norm[i] = 0.8 + 0.002*float32(i)
+			}
+			b := clipstralBlock{norm: norm, ffnNorm: norm, q: matrix, k: matrix, v: matrix, o: matrix, gate: matrix, up: matrix, down: matrix}
+			cpu := clipstralTower{config: c, blocks: []clipstralBlock{b}}
+			gpu, err := newClipstralMetal(c, false, func(int) ([7]Weight, []float32) {
+				return [7]Weight{b.q, b.k, b.v, b.o, b.gate, b.up, b.down}, flattenClipstralVectors(b.norm, b.ffnNorm)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(gpu.close)
+			const n = 20
+			s := new(clipstralScratch)
+			var input clipstralBatch
+			input.resize(2*n, c.dim)
+			for i := range input.rows {
+				for j := range input.rows[i] {
+					input.rows[i][j] = float32((j*(i+3)+i*i)%71-35)*0.07 + float32(i)/9
+				}
+			}
+			original := append([]float32(nil), input.flat...)
+			want := append([]float32(nil), original...)
+			rope := s.prepareRoPE(n, c.headDim, c.theta, 4)
+			for i := range 2 {
+				var local clipstralBatch
+				local.resize(n, c.dim)
+				copy(local.flat, want[i*n*c.dim:(i+1)*n*c.dim])
+				if err := cpu.forward(t.Context(), s, &local, rope, false); err != nil {
+					t.Fatal(err)
+				}
+				copy(want[i*n*c.dim:(i+1)*n*c.dim], local.flat)
+			}
+			if ok, err := gpu.forwardSegmented(t.Context(), c, &input, rope, n, false); err != nil || !ok {
+				t.Fatalf("Metal segmented forward used %v: %v", ok, err)
+			}
+			for i, v := range input.flat {
+				if !finite32(v) || abs32(v-want[i]) > 5e-5 {
+					t.Fatalf("position %d channel %d: Metal %.8f CPU %.8f", i/c.dim, i%c.dim, v, want[i])
+				}
+			}
+			copy(input.flat, original)
+			copy(want, original)
+			ends := []uint32{7, 29, 2 * n}
+			first := 0
+			for _, end := range ends {
+				n := int(end) - first
+				var local clipstralBatch
+				local.resize(n, c.dim)
+				copy(local.flat, want[first*c.dim:int(end)*c.dim])
+				if err := cpu.forward(t.Context(), s, &local, s.prepareRoPE(n, c.headDim, c.theta, 0), true); err != nil {
+					t.Fatal(err)
+				}
+				copy(want[(int(end)-1)*c.dim:int(end)*c.dim], local.rows[n-1])
+				first = int(end)
+			}
+			rope = s.prepareRoPE(22, c.headDim, c.theta, 0)
+			if ok, err := gpu.forwardPacked(t.Context(), c, &input, rope, ends); !ok || err != nil {
+				t.Fatalf("Metal packed forward used %v: %v", ok, err)
+			}
+			for i, v := range input.flat {
+				if !finite32(v) || abs32(v-want[i]) > 5e-5 {
+					t.Fatalf("packed position %d channel %d: Metal %.8f CPU %.8f", i/c.dim, i%c.dim, v, want[i])
+				}
+			}
+
+		})
+	}
+}

@@ -18,6 +18,10 @@ static const char* gllm_matrix_source =
 // Four adjacent columns have the same scale and min. Unaligned packed
 // loads let one lane unpack them together without moving weight bytes.
 "inline float4 weight4_at(const device uchar* row, uint col) {\n"
+" if(quant==30) {\n"
+"  const device packed_ushort4* data=(const device packed_ushort4*)(row+2*col);\n"
+"  return as_type<float4>(uint4(ushort4(*data))<<16);\n"
+" }\n"
 " if(quant==8) {\n"
 "  const device uchar* b=row+(col/32)*34;\n"
 "  return scale16(b)*float4(as_type<char4>(bytes4(b+2+col%32)));\n"
@@ -168,10 +172,12 @@ static const char* gllm_matrix_source =
 typedef enum { MATRIX_NARROW, MATRIX_WIDE, MATRIX_SPLIT, MATRIX_NARROW_REUSE, MATRIX_MODES } GLLMMatrixMode;
 
 static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t quant, GLLMMatrixMode mode) {
- static id<MTLComputePipelineState> pipelines[MATRIX_MODES*3]={nil};
- static bool attempted[MATRIX_MODES*3]={false};
+ if(quant!=4 && quant!=6 && quant!=8 && quant!=30) return nil;
+ if(quant==30 && (mode==MATRIX_NARROW_REUSE || mode==MATRIX_SPLIT)) return nil;
+ static id<MTLComputePipelineState> pipelines[MATRIX_MODES*4]={nil};
+ static bool attempted[MATRIX_MODES*4]={false};
  @synchronized(gllm_queue) {
-  int index=(quant==4?0:quant==6?1:2)+mode*3;
+  int index=(quant==4?0:quant==6?1:quant==8?2:3)+mode*4;
   if(!attempted[index]) {
    attempted[index]=true;
    NSError* error=nil;
@@ -196,7 +202,7 @@ static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t q
 }
 static id<MTLComputePipelineState> gllm_metal_matrix_pipeline(uint32_t quant) {
  const char* opt=getenv("GOPHERLLM_NO_METAL_MATRIX_BLOCK_REUSE");
- if(opt==NULL || strcmp(opt,"1")!=0) {
+ if(quant!=30 && (opt==NULL || strcmp(opt,"1")!=0)) {
   id<MTLComputePipelineState> narrow=gllm_metal_matrix_pipeline_variant(quant,MATRIX_NARROW_REUSE);
   if(narrow!=nil)return narrow;
  }

@@ -696,6 +696,25 @@ func DiscoverOllamaModelsDefault(logw io.Writer) ([]ModelEntry, error) {
 	return engineimpl.DiscoverOllamaModelsDefault(logw)
 }
 
+// ClipstralModel maps a Mistral Multimodal Embed checkpoint for local embeddings.
+type ClipstralModel = engineimpl.ClipstralModel
+
+// ClipstralOptions selects execution options for a model.
+type ClipstralOptions = engineimpl.ClipstralOptions
+
+// OpenClipstral maps an official checkpoint directory or a standalone GGUF
+// created by ConvertClipstralQ8. Call Close to release the mapping.
+func OpenClipstral(ctx context.Context, path string, options ...ClipstralOptions) (*ClipstralModel, error) {
+	return engineimpl.OpenClipstral(ctx, path, options...)
+}
+
+// ConvertClipstralQ8 streams a standalone Q8_0 GGUF from an official
+// Safetensors checkpoint directory. Norms, biases, and incompatible shapes
+// retain their original format. The destination must not already exist.
+func ConvertClipstralQ8(ctx context.Context, dir, dst string) error {
+	return engineimpl.ConvertClipstralQ8(ctx, dir, dst)
+}
+
 // ParseCompressFormat maps a CLI-facing format name to the GGMLType
 // CompressModel accepts, restricted to the formats quantize_rtn.go has
 // encoders for (the full GGMLType enum covers many more read-only formats
@@ -1022,6 +1041,8 @@ const GGMLTypeTQ1_0 = engineimpl.GGMLTypeTQ1_0
 const GGMLTypeTQ2_0 = engineimpl.GGMLTypeTQ2_0
 
 const GGMLTypeMXFP4 = engineimpl.GGMLTypeMXFP4
+
+const GGMLTypeNVFP4 = engineimpl.GGMLTypeNVFP4
 
 const GGMLTypeQ1_0 = engineimpl.GGMLTypeQ1_0
 

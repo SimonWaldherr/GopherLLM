@@ -13,6 +13,9 @@ import (
 
 // HandlerOptions configures the mountable HTTP API handler.
 type HandlerOptions struct {
+	// ClipstralModel enables POST /v1/multimodal/embeddings. The caller owns
+	// the model and closes it after the server stops accepting requests.
+	ClipstralModel *gopherllm.ClipstralModel
 	// DecisionModel enables native POST /v1/systemone classification. The caller
 	// owns the model and must close it after the handler/server stops.
 	DecisionModel *gopherllm.LayaModel

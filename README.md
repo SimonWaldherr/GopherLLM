@@ -159,6 +159,8 @@ apply to the recorded formats, backends and workloads.
 
 ### Embeddings, classification, speech and images
 
+[Clipstral text, image, and video embeddings with native Q8_0 conversion](docs/clipstral.md).
+
 | Model | Task | Upstream | Recorded validation |
 | --- | --- | --- | --- |
 | Granite Embedding 278m Multilingual, Q4_K_M | Embeddings / retrieval | IBM Granite · [@ibm-granite](https://github.com/ibm-granite) | [Source-GGUF/Core ML comparisons and a multilingual retrieval fixture](benchmarks/coreml/README.md#m2-max-results-2026-10-24) |

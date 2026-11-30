@@ -1,0 +1,274 @@
+# Clipstral embeddings
+
+GopherLLM runs the text, image, and video towers of Mistral Multimodal Embed
+in Go. The official checkpoint produces 1,024-dimensional, L2-normalized
+vectors in one space. Text pools the first EOS position in a causal encoder.
+Images use 2D RoPE, channel-first 2×2 patch merging, and global max pooling.
+Video runs the per-frame image tower, then attends jointly over the merged
+patches with 3D RoPE before pooling. See the [official model card and reference
+implementation](https://huggingface.co/mistralai/Mistral-Multimodal-Embed-1B).
+
+## Run locally
+
+Download `config.json`, `tokenizer.json`, and `model.safetensors` from the
+official checkpoint into one directory. The loader maps the weight file and
+borrows the original scalar matrix bytes. Small normalization parameters and
+biases are decoded to FP32. Inference uses the Go tokenizer and encoder.
+PyTorch and OpenCV are only used by the optional reference fixture generator.
+
+```sh
+go run ./cmd/clipstral-embed -model ./clipstral -text "iconic windmill"
+go run ./cmd/clipstral-embed -model ./clipstral -image windmill.jpg
+go run ./cmd/clipstral-embed -model ./clipstral -frame frame-00.png -frame frame-01.png
+```
+
+Images use Clipstral's keep-ratio area resize and RGB normalization. The
+longest side defaults to 448 pixels for images and 224 for video. Each side
+rounds up to the model's patch merge unit. `-size` overrides the longest side.
+Video input consists of decoded frames in presentation order. The caller
+controls decoding and sampling. The image and video pixel APIs also accept
+normalized planar RGB data for custom preprocessing.
+
+The Go API exposes `OpenClipstral`, `EmbedText`, `EmbedBatch`, `EmbedImage`,
+and `EmbedVideoFrames`. Pass the model to `rag.Options.Embedder` for text
+retrieval, or to `server.HandlerOptions.RAGEmbedder` with a stable
+`RAGEmbedderID` for the server knowledge base. Use different IDs for
+different checkpoints or activation precision. The text batch API packs
+causal sequences without padding. Each sequence starts its own RoPE
+positions, attends within its own prefix, and pools its first EOS token.
+Shared matrix projections run in chunks of up to 128 token rows. Longer
+inputs use a dedicated pass. Results preserve the caller's order.
+
+To serve multimodal requests, set `server.HandlerOptions.ClipstralModel` on
+the existing HTTP handler. POST `/v1/multimodal/embeddings` takes exactly one
+of `text`, `texts`, `image`, or `frames` in JSON. Use `texts` for batches
+of up to 128 strings. Images and frames are base64-encoded
+PNG or JPEG bytes. Use `size` to override the resize for visual inputs.
+The handler returns `{"object":"embedding","embedding":[...]}` for one
+input. A text batch returns `{"object":"list","data":[...]}` with one indexed
+embedding per input. The app owns the model and closes it after the handler
+has stopped.
+
+## Persistent Q8_0 and dynamic INT8
+
+```sh
+go run ./cmd/clipstral-embed -model ./clipstral -convert-q8 ./clipstral-q8_0.gguf
+go run ./cmd/clipstral-embed -model ./clipstral-q8_0.gguf -text "iconic windmill"
+go run ./cmd/clipstral-embed -model ./clipstral-q8_0.gguf -int8-activations -image windmill.jpg
+```
+
+The converter streams bounded chunks. It writes one standalone GGUF with
+`general.architecture = mistral_contrastive` and
+`gopherllm.clipstral.version = 1`. Its
+`gopherllm.clipstral.config_json` and `gopherllm.clipstral.tokenizer_json`
+string values contain the source JSON. Tensor names match Safetensors and
+the dimension list uses GGUF order. Two-dimensional weights with columns
+divisible by 32 use standard Q8_0 blocks. Norms, biases, and the rank-four
+patch convolution retain their original scalar type. Clipstral GGUF loads
+from a single mmap and uses `OpenClipstral` with the GGUF filename.
+
+By default, Q8_0 runs with FP32 activations. `-int8-activations` or
+`ClipstralOptions{INT8Activations: true}` selects dynamic INT8 quantization
+and INT32 dot products for eligible projections. The activation kernel
+operates on 256-element groups. Scales are applied when accumulating into
+the FP32 output. Other operations keep their floating-point path. The
+implementation reuses the existing ARM64 and AMD64 weight and projection
+kernels, and the existing Apple Accelerate path for eligible FP32 activation
+batches.
+
+## Apple Metal
+
+On macOS with a unified-memory GPU, build with `-tags metal` and choose
+`-metal` on the CLI or `ClipstralOptions{Metal: true}` in Go.
+
+```sh
+go run -tags metal ./cmd/clipstral-embed -metal -model ./clipstral -image windmill.jpg
+go run -tags metal ./cmd/clipstral-embed -metal -model ./clipstral-q8_0.gguf -frame 00.png -frame 01.png
+```
+
+The graph borrows the BF16 or Q8_0 weight ranges from the read-only mmap and
+keeps intermediate activations on the GPU. Text, vision and temporal blocks
+each run in a single command buffer per batch. The vision tower shares its
+projection batch across independent frames. Its attention remains within each
+frame until the temporal tower runs. The graph reuses the tiled matrix kernel
+and keeps activations in FP32. Weights remain in their on-disk representation.
+
+Each tower retains up to 256 MiB of workspace. Video frames are grouped
+within that budget. A single sequence that exceeds the GPU workspace runs
+on the CPU. Input preparation, the image stem and patch merge, pooling and the
+final projection currently use the CPU. Choose either Metal or CPU dynamic
+INT8 for a request.
+[Apple guidance on unified-memory storage modes](https://developer.apple.com/documentation/metal/choosing-a-resource-storage-mode-for-apple-gpus)
+
+## Reference check
+
+Create a temporary Python environment with `torch`, `torchvision`,
+`transformers`, `opencv-python-headless`, and `pillow`. Add the upstream
+Python model and processor sources to the local checkpoint. Download
+`image_00.jpg`, `image_01.jpg`, and `video_02.mp4` from
+[Mistral's example assets](https://github.com/mistralai/mistral-multimodal-embed/tree/main/assets).
+Then run
+
+```sh
+python scripts/clipstral_reference.py ./clipstral ./media /tmp/clipstral-reference
+GOPHERLLM_CLIPSTRAL_MODEL=./clipstral \
+GOPHERLLM_CLIPSTRAL_REFERENCE=/tmp/clipstral-reference \
+  go test ./internal/engine -run '^TestClipstralReference$' -count=1 -v
+```
+
+Set `GOPHERLLM_CLIPSTRAL_MODEL` to the GGUF filename for quantized parity.
+Set `GOPHERLLM_CLIPSTRAL_INT8=1` to exercise dynamic INT8. Set
+`GOPHERLLM_CLIPSTRAL_METAL=1` and add `-tags metal` to test the GPU graph.
+The fixture generator also accepts `--image-size 448 --video-size 224 --frames 16`
+for the larger model-card workloads.
+The fixture uses the upstream FP32 forward pass over the released BF16
+weights. It checks token IDs, embedding cosine and absolute error, and
+agreement on the top text match for two real images and one real clip.
+This fixture covers small retrieval examples. A broader retrieval corpus
+is needed to characterize quantization quality.
+
+## M2 Max measurements
+
+A serial run used Go 1.27.4 with `GOMAXPROCS=8` and the official weights.
+For each precision, the parity test ran four times in one process. The table
+uses the median of the last three runs. Timings cover one embedding request
+including tokenization or resize. The image and video files were decoded
+before timing. Peak RSS is the process maximum reported by `/usr/bin/time -l`,
+including resident mmap pages and all test iterations.
+
+| Weight and activation format | Checkpoint bytes | Peak RSS (GiB) | Short text | Image 00 (224) | Image 01 (224) | Video (4 frames, 112) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 with FP32 activations | 2,483,290,508 | 2.02 | 56.7 ms | 991 ms | 812 ms | 1,307 ms |
+| Q8_0 with FP32 activations | 1,337,049,120 | 1.22 | 148.9 ms | 439 ms | 453 ms | 1,125 ms |
+| Q8_0 with dynamic INT8 | 1,337,049,120 | 1.18 | 33.7 ms | 376 ms | 456 ms | 552 ms |
+
+All modes agreed with the PyTorch reference on the top text match in all
+three retrieval cases. Across the nine texts, two images, and one video,
+the minimum cosine similarity to PyTorch was 1.000000 at the precision
+reported by the test for BF16, 0.999807 for Q8_0 with FP32 activations,
+and 0.997892 for Q8_0 with dynamic INT8. The BF16 maximum absolute
+component error was 1.49e-6.
+
+The short-text Q8_0 weight-only path spent longer on the request than BF16.
+The vision timings also varied between repetitions. For example, image 01
+with dynamic INT8 ranged from 312 to 591 ms in the three measured rounds.
+This comparison covers single-request CPU latency, checkpoint size, and
+process RSS. Effective memory bandwidth still needs measurement.
+
+## Metal frame batching
+
+An ABBA comparison alternated two Metal builds on the M2 Max with
+`GOMAXPROCS=8`. Each checkpoint used four measured calls per setting after
+the first validation run in each process. Inputs were four frames at 112
+pixels. The full PyTorch parity and retrieval checks passed in every run.
+
+| Checkpoint | Per-frame vision graph | Shared vision batch |
+| --- | ---: | ---: |
+| BF16 | 154.2 ms | 127.5 ms |
+| Q8_0 | 147.6 ms | 109.8 ms |
+
+Rates in this table are median end-to-end video embedding latencies. The
+decoder produced the frame images before timing.
+
+## Warm throughput on the M2 Max
+
+The larger fixture uses 448-pixel stills and 16 video frames at 224 pixels.
+The benchmark warms each shape on a loaded model and times repeated
+embedding requests. Media decoding happens before timing. The runs are
+sequential and use `GOMAXPROCS=8`.
+
+```sh
+GOMAXPROCS=8 GOPHERLLM_CLIPSTRAL_METAL=1 \
+GOPHERLLM_CLIPSTRAL_MODEL=./clipstral \
+GOPHERLLM_CLIPSTRAL_REFERENCE=/tmp/clipstral-reference-large \
+  go test -tags metal ./internal/engine -run '^$' \
+    -bench '^BenchmarkClipstralCheckpoint$' -benchtime=2x -count=3
+```
+
+On BF16 Metal, replacing interface pixel reads with concrete RGBA, NRGBA,
+YCbCr and Gray accessors reduced the per-image allocation count from
+1,695,761 to 12 and per-video allocations from 23,363,701 to 122.
+The video median fell from 701 to 528 ms. The RGB unit test checks identical
+channel values, including alpha and subsampled JPEG color. With the larger
+fixture, BF16 Metal's maximum embedding component error was 1.49e-6.
+
+| Backend and precision | Short text | Nine texts before packing | Image at 448 px | Video, 16 frames at 224 px | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Metal BF16 weights, FP32 activations | 11.3 ms | 76.5 embeddings/s | 132 ms | 528 ms | 173 MiB |
+| Metal Q8_0 weights, FP32 activations | 16.8 ms | 60.8 embeddings/s | 132 ms | 552 ms | 200 MiB |
+| CPU Q8_0 weights, dynamic INT8 | 18.9 ms | 38.9 embeddings/s | 1,602 ms | 6,331 ms | 1,235 MiB |
+
+Each value uses the median of three benchmark rounds with two timed
+requests per round, except Peak RSS, which reports the maximum process RSS
+over the benchmark. One video produces one embedding. RSS includes
+resident host pages. Device allocations have separate accounting on unified memory.
+The larger BF16 and Q8_0 runs passed Metal API validation and agreed with
+the upstream reference on all three retrieval decisions. Q8_0 Metal's
+lowest embedding cosine similarity across the fixture was 0.999818.
+
+## Packed text batches
+
+Packed text batches share the projections without padding. Each token keeps
+its sequence boundary through RoPE and causal attention. The Metal graph
+copies back each EOS row for projection and normalization. This follows the
+sequence-boundary convention used by [FlashAttention's variable-length interface](https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/flash_attn_interface.py).
+
+A serial ABBA run with `GOMAXPROCS=8` compared independent and packed
+execution on the M2 Max. Each setting contributed four benchmark rounds
+of five timed batch calls on warm models. The short batch used the nine
+reference texts. The longer batch used three captions of 33, 41 and 49
+tokens. Rates are median embeddings per second.
+
+| Backend | Nine reference texts, independent → packed | Three longer texts, independent → packed |
+| --- | ---: | ---: |
+| Metal BF16 weights | 75.8 → 379.9 | 56.7 → 102.4 |
+| Metal Q8_0 weights | 60.7 → 370.8 | 57.7 → 99.7 |
+| CPU Q8_0 with dynamic INT8 | 33.5 → 52.1 | 9.84 → 10.18 |
+
+Short Metal batches benefited most. On the longer CPU batch the sample
+ranges overlapped. The reference test compares packed output to individual
+embeddings across chunk boundaries, including mixed lengths, empty text,
+a literal EOS, and a sequence exceeding the chunk size. The synthetic
+Metal test uses three different sequence lengths and verifies the EOS
+rows and the untouched host rows. The HTTP test checks batch ordering
+and compares its first vector to a single-input request.
+
+## ARM64 I8MM experiment
+
+Set `GOPHERLLM_Q8_I8MM=1` to try the I8MM kernel on supported macOS or
+Linux ARM64 CPUs. It prepackages four activation rows once per batch
+and computes two output rows at a time with SMMLA and INT32 block sums.
+The startup check and range tests compare outputs bit for bit with the
+SDOT path. SDOT remains the default.
+
+On the M2 Max, a serial ABBA run with `GOMAXPROCS=8` used the official
+Q8_0 checkpoint and CPU dynamic INT8. Each setting contributed four
+benchmark rounds of five timed calls on warm models. Median batch
+latency for nine short inputs was 198.6 ms with SDOT and 211.7 ms with
+I8MM. For three inputs of 33, 41 and 49 tokens, the medians were 284.5
+and 365.7 ms. The short-batch samples overlapped.
+
+## Metal dynamic INT8 experiments
+
+Two prototypes quantized activations on the GPU in groups of 32 and
+shared the quantized input across parallel projections. The first used
+signed INT32 dot products. The second computed the same integer block
+products with FP16 operands and FP32 accumulation on Metal's tiled
+matrix units. Each sum fits in the exact integer range of FP32.
+
+A serial interleaved comparison on the M2 Max used the same Q8_0
+checkpoint and reference inputs. These are warm request latencies in
+milliseconds.
+
+| Metal kernel | Short text | Nine texts | Image (224 px) | Video (4 frames, 112 px) |
+| --- | ---: | ---: | ---: | ---: |
+| FP32 activations | 16.4 | 24.0 | 38.8 | 57–58 |
+| Dynamic INT8, INT32 dot products | 16.7 | 186.5 | 321.1 | 405.1 |
+| Dynamic INT8, tiled matrix units | 16.7 | 31.5 | 49.6 | 66.9 |
+
+Both experiments reproduced the three reference retrieval decisions.
+The tiled prototype failed the strict single-versus-batch parity check.
+Its lowest single-versus-batch cosine was 0.999318 and maximum absolute
+component delta was 0.01368. Both prototypes were removed. The Metal
+graph uses the FP32 activation path.
+[Metal Shading Language specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)

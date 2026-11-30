@@ -8,6 +8,8 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/cpuinfo"
 )
 
 func TestQ8_0PackedActivationLayout(t *testing.T) {
@@ -93,6 +95,20 @@ func TestQ8_0PackedBatchBitExact(t *testing.T) {
 
 func TestQ8_0PackedBatchRowsTailAndRange(t *testing.T) {
 	requireDotProd(t)
+	t.Run("SDOT", func(t *testing.T) { testQ8_0PackedBatchRowsTailAndRange(t, false) })
+	t.Run("I8MM", func(t *testing.T) {
+		if !cpuinfo.HasI8MM() {
+			t.Skip("I8MM unavailable")
+		}
+		if !q8_0I8MMAvailable {
+			t.Fatal("I8MM startup self-check failed")
+		}
+		testQ8_0PackedBatchRowsTailAndRange(t, true)
+	})
+}
+
+func testQ8_0PackedBatchRowsTailAndRange(t *testing.T, i8mm bool) {
+	t.Helper()
 	rng := rand.New(rand.NewSource(9302))
 	const rows, cols = 19, 512
 	const blocks = cols / 256
@@ -112,8 +128,10 @@ func TestQ8_0PackedBatchRowsTailAndRange(t *testing.T) {
 			}
 		}
 		var packed []int8
-		prepareQ8_0PackedBatch(&packed, q8, cols, tokens)
-		if !batchQ8_0PackedRows4(Weight{Type: GGMLTypeQ8_0, Raw: raw, Rows: rows, Cols: cols}, outs, q8, packed, scales, 3, rows-1) {
+		if !packQ8_0Batch(&packed, q8, cols, tokens, i8mm) {
+			t.Fatal("valid activation batch declined")
+		}
+		if !batchQ8_0PackedRows(Weight{Type: GGMLTypeQ8_0, Raw: raw, Rows: rows, Cols: cols}, outs, q8, packed, scales, 3, rows-1, i8mm) {
 			t.Fatal("valid batch declined")
 		}
 		for token := range tokens {

@@ -33,6 +33,7 @@ const (
 	F32  DType = "F32"
 	F16  DType = "F16"
 	BF16 DType = "BF16"
+	I8   DType = "I8"
 )
 
 // SafetensorsTensorInfo is one tensor's entry in the safetensors header.
@@ -74,15 +75,22 @@ func Parse(data []byte) (*SafetensorsFile, error) {
 			continue
 		}
 		var entry struct {
-			DType       DType  `json:"dtype"`
-			Shape       []int  `json:"shape"`
-			DataOffsets [2]int `json:"data_offsets"`
+			DType       DType `json:"dtype"`
+			Shape       []int `json:"shape"`
+			DataOffsets []int `json:"data_offsets"`
 		}
 		if err := json.Unmarshal(msg, &entry); err != nil {
 			return nil, fmt.Errorf("safetensors: tensor %s: %w", name, err)
 		}
+		if len(entry.DataOffsets) != 2 || entry.DataOffsets[0] < 0 ||
+			entry.DataOffsets[0] > entry.DataOffsets[1] || entry.DataOffsets[1] > len(data)-dataOffset {
+			return nil, fmt.Errorf("safetensors: tensor %s byte range out of bounds", name)
+		}
 		numel := 1
 		for _, d := range entry.Shape {
+			if d < 0 || d != 0 && numel > math.MaxInt/d {
+				return nil, fmt.Errorf("safetensors: tensor %s has invalid shape %v", name, entry.Shape)
+			}
 			numel *= d
 		}
 		tensors[name] = SafetensorsTensorInfo{
@@ -90,53 +98,64 @@ func Parse(data []byte) (*SafetensorsFile, error) {
 			Begin: entry.DataOffsets[0], End: entry.DataOffsets[1], Numel: numel,
 		}
 	}
-	if dataOffset > len(data) {
-		return nil, fmt.Errorf("safetensors: header claims data section beyond file length")
-	}
 	return &SafetensorsFile{Tensors: tensors, DataOffset: dataOffset, Data: data}, nil
 }
 
-// F32 decodes a tensor to float32, converting from its stored dtype.
-// Quantized/integer dtypes are not supported -- official model releases
-// ship dense fp16/bf16/fp32 weights, never GGUF-style block quantization.
-func (s *SafetensorsFile) F32(name string) ([]float32, error) {
+// Bytes borrows a tensor's encoded data for the lifetime of the input mapping.
+func (s *SafetensorsFile) Bytes(name string) ([]byte, error) {
 	info, ok := s.Tensors[name]
 	if !ok {
 		return nil, fmt.Errorf("safetensors: missing tensor %s", name)
 	}
-	begin, end := s.DataOffset+info.Begin, s.DataOffset+info.End
-	if begin < 0 || end > len(s.Data) || begin > end {
+	if s.DataOffset < 0 || s.DataOffset > len(s.Data) ||
+		info.Begin < 0 || info.Begin > info.End || info.End > len(s.Data)-s.DataOffset {
 		return nil, fmt.Errorf("safetensors: tensor %s byte range [%d,%d) out of bounds", name, info.Begin, info.End)
 	}
-	raw := s.Data[begin:end]
+	width := 0
+	switch info.DType {
+	case F32:
+		width = 4
+	case F16, BF16:
+		width = 2
+	case I8:
+		width = 1
+	}
+	size := info.End - info.Begin
+	if width != 0 && (size%width != 0 || size/width != info.Numel) {
+		return nil, fmt.Errorf("safetensors: tensor %s has %d bytes for %d %s elements", name, size, info.Numel, info.DType)
+	}
+	return s.Data[s.DataOffset+info.Begin : s.DataOffset+info.End : s.DataOffset+info.End], nil
+}
+
+// F32 decodes a floating-point tensor to float32.
+func (s *SafetensorsFile) F32(name string) ([]float32, error) {
+	raw, err := s.Bytes(name)
+	if err != nil {
+		return nil, err
+	}
+	info := s.Tensors[name]
+	switch info.DType {
+	case F32, F16, BF16:
+	default:
+		return nil, fmt.Errorf("safetensors: tensor %s has unsupported dtype %s", name, info.DType)
+	}
 	out := make([]float32, info.Numel)
 	switch info.DType {
 	case F32:
-		if len(raw) != info.Numel*4 {
-			return nil, fmt.Errorf("safetensors: tensor %s has %d bytes, want %d for F32", name, len(raw), info.Numel*4)
-		}
 		for i := range out {
 			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:]))
 		}
 	case F16:
-		if len(raw) != info.Numel*2 {
-			return nil, fmt.Errorf("safetensors: tensor %s has %d bytes, want %d for F16", name, len(raw), info.Numel*2)
-		}
 		for i := range out {
 			out[i] = numeric.F16ToF32(binary.LittleEndian.Uint16(raw[i*2:]))
 		}
 	case BF16:
-		if len(raw) != info.Numel*2 {
-			return nil, fmt.Errorf("safetensors: tensor %s has %d bytes, want %d for BF16", name, len(raw), info.Numel*2)
-		}
 		for i := range out {
 			// bfloat16 is exactly the top 16 bits of a float32 (same sign/
 			// exponent width, a truncated mantissa), so widening is a shift,
 			// not a bit-pattern remap the way IEEE float16 needs.
 			out[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(raw[i*2:])) << 16)
 		}
-	default:
-		return nil, fmt.Errorf("safetensors: tensor %s has unsupported dtype %s", name, info.DType)
 	}
 	return out, nil
 }

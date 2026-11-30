@@ -17,6 +17,14 @@ func q8_0Rows4PackedAsm(row *byte, packed *int8, scales, lut *float32, blocks in
 // horizontal reductions and lane packing in every weight row. Complete token
 // groups occupy contiguous 4*cols regions; trailing tokens stay in q8.
 func prepareQ8_0PackedBatch(dst *[]int8, q8 []int8, cols, tokens int) bool {
+	return packQ8_0Batch(dst, q8, cols, tokens, false)
+}
+
+func prepareQ8_0Batch(dst *[]int8, q8 []int8, cols, tokens int) bool {
+	return packQ8_0Batch(dst, q8, cols, tokens, q8_0I8MMEnabled)
+}
+
+func packQ8_0Batch(dst *[]int8, q8 []int8, cols, tokens int, i8mm bool) bool {
 	if !q8_0PackedAsmOK || !q8_0DotAsmOK || cols <= 0 || cols%256 != 0 || tokens < 4 || tokens > len(q8)/cols {
 		return false
 	}
@@ -24,7 +32,11 @@ func prepareQ8_0PackedBatch(dst *[]int8, q8 []int8, cols, tokens int) bool {
 	ensureLenNoClear(dst, complete*cols)
 	for token := 0; token < complete; token += 4 {
 		off := token * cols
-		q8_0Pack4Asm(&q8[off], &(*dst)[off], cols)
+		if i8mm {
+			q8_0Pack4I8MMAsm(&q8[off], &(*dst)[off], cols)
+		} else {
+			q8_0Pack4Asm(&q8[off], &(*dst)[off], cols)
+		}
 	}
 	return true
 }
@@ -41,6 +53,14 @@ func q8_0RowBatch4Packed(row []byte, packed []int8, scales []float32, blocks int
 }
 
 func batchQ8_0PackedRows4(w Weight, outs [][]float32, q8, packed []int8, scales []float32, start, end int) bool {
+	return batchQ8_0PackedRows(w, outs, q8, packed, scales, start, end, false)
+}
+
+func batchQ8_0MatrixRows4(w Weight, outs [][]float32, q8, packed []int8, scales []float32, start, end int) bool {
+	return batchQ8_0PackedRows(w, outs, q8, packed, scales, start, end, q8_0I8MMEnabled)
+}
+
+func batchQ8_0PackedRows(w Weight, outs [][]float32, q8, packed []int8, scales []float32, start, end int, i8mm bool) bool {
 	if !q8_0PackedAsmOK || !q8_0DotAsmOK || w.Type != GGMLTypeQ8_0 || w.Cols <= 0 || w.Cols%256 != 0 || len(outs) < 4 {
 		return false
 	}
@@ -59,11 +79,35 @@ func batchQ8_0PackedRows4(w Weight, outs [][]float32, q8, packed []int8, scales 
 			return false
 		}
 	}
+	if i8mm {
+		for ; start+1 < end; start += 2 {
+			off := start * rowBytes
+			a, b := w.Raw[off:off+rowBytes], w.Raw[off+rowBytes:off+2*rowBytes]
+			token := 0
+			for ; token+4 <= len(outs); token += 4 {
+				v := q8_0Rows2Packed4I8MM(a, b, packed[token*cols:], scales[token*blocks:], blocks)
+				for i := range 4 {
+					outs[token+i][start] = v[0][i]
+					outs[token+i][start+1] = v[1][i]
+				}
+			}
+			for ; token < len(outs); token++ {
+				act, scale := q8[token*cols:], scales[token*blocks:]
+				outs[token][start] = q8_0DotQ8KRow(a, act, scale, blocks)
+				outs[token][start+1] = q8_0DotQ8KRow(b, act, scale, blocks)
+			}
+		}
+	}
 	for row := start; row < end; row++ {
-		raw := w.Raw[row*blocks*272 : (row+1)*blocks*272]
+		raw := w.Raw[row*rowBytes : (row+1)*rowBytes]
 		token := 0
 		for ; token+4 <= len(outs); token += 4 {
-			values := q8_0RowBatch4Packed(raw, packed[token*cols:], scales[token*blocks:], blocks)
+			var values [4]float32
+			if i8mm {
+				values = q8_0RowBatch4(raw, q8[token*cols:], scales[token*blocks:], cols, blocks)
+			} else {
+				values = q8_0RowBatch4Packed(raw, packed[token*cols:], scales[token*blocks:], blocks)
+			}
 			for i := range 4 {
 				outs[token+i][row] = values[i]
 			}
