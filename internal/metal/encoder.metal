@@ -1,4 +1,7 @@
 #include <metal_stdlib>
+#ifdef ENCODER_MATRIX_ATTENTION
+#include <metal_simdgroup_matrix>
+#endif
 using namespace metal;
 
 struct EncoderNorm {
@@ -110,6 +113,89 @@ kernel void encoder_attention(const device float* q [[buffer(0)]], const device 
         *reinterpret_cast<device float4*>(out + ulong(group.x)*p.dim + offset) = total/sum;
     }
 }
+
+#ifdef ENCODER_MATRIX_ATTENTION
+// Eight queries share a streaming tile of up to 32 keys and values. The
+// unnormalized output and the softmax denominator use the same running max.
+// The dispatcher guarantees complete eight-row groups within each sequence.
+kernel void encoder_attention_tiled(const device float* q [[buffer(0)]], const device float* k [[buffer(1)]],
+    const device float* v [[buffer(2)]], device float* out [[buffer(3)]],
+    constant EncoderAttention& p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]]) {
+    uint queryRow = group.x * 8, head = group.y * 128;
+    uint first = (queryRow / p.sequence) * p.sequence;
+    q += ulong(queryRow)*p.dim + head;
+    k += ulong(first)*p.dim + head;
+    v += ulong(first)*p.dim + head;
+    out += ulong(queryRow)*p.dim + head;
+
+    threadgroup float weights[8][32], partial[8][128];
+    threadgroup float correction[8], denominator[8];
+    float rowMax[2] = {-INFINITY, -INFINITY};
+    float rowSum[2] = {0, 0};
+    float acc[8] = {};
+    for (uint tile = 0; tile < p.sequence; tile += 32) {
+        uint count = min(p.sequence - tile, 32u);
+        if (simd * 8 < count) {
+            simdgroup_float8x8 scores(0.0f);
+            const device float* key = k + ulong(tile + simd*8)*p.dim;
+            for (uint col = 0; col < 128; col += 8) {
+                simdgroup_float8x8 queries, keys;
+                simdgroup_load(queries, q+col, p.dim);
+                simdgroup_load(keys, key+col, p.dim, ulong2(0), true);
+                simdgroup_multiply_accumulate(scores, queries, keys, scores);
+            }
+            simdgroup_store(scores, &weights[0][simd*8], 32);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0; i < 2; ++i) {
+            uint row = simd + 4*i;
+            float score = lane < count ? weights[row][lane] * 0.08838834765f : -INFINITY;
+            float next = max(rowMax[i], simd_max(score));
+            float scale = fast::exp(rowMax[i] - next);
+            float prob = fast::exp(score - next);
+            rowSum[i] = rowSum[i]*scale + simd_sum(prob);
+            rowMax[i] = next;
+            weights[row][lane] = prob;
+            if (lane == 0) {
+                correction[row] = scale;
+                denominator[row] = rowSum[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 c0(0.0f), c1(0.0f), c2(0.0f), c3(0.0f);
+        for (uint col = 0; col < count; col += 8) {
+            simdgroup_float8x8 probs, values;
+            simdgroup_load(probs, &weights[0][col], 32);
+            const device float* value = v + ulong(tile+col)*p.dim + simd*32;
+            simdgroup_load(values, value, p.dim);
+            simdgroup_multiply_accumulate(c0, probs, values, c0);
+            simdgroup_load(values, value+8, p.dim);
+            simdgroup_multiply_accumulate(c1, probs, values, c1);
+            simdgroup_load(values, value+16, p.dim);
+            simdgroup_multiply_accumulate(c2, probs, values, c2);
+            simdgroup_load(values, value+24, p.dim);
+            simdgroup_multiply_accumulate(c3, probs, values, c3);
+        }
+        simdgroup_store(c0, &partial[0][simd*32], 128);
+        simdgroup_store(c1, &partial[0][simd*32+8], 128);
+        simdgroup_store(c2, &partial[0][simd*32+16], 128);
+        simdgroup_store(c3, &partial[0][simd*32+24], 128);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint row = 0; row < 8; ++row) {
+            acc[row] = acc[row]*correction[row] + partial[row][tid];
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (uint row = 0; row < 8; ++row) {
+        out[ulong(row)*p.dim + tid] = acc[row] / denominator[row];
+    }
+}
+#endif
 
 // Compute GELU with the erf form. The polynomial approximates erfc for
 // nonnegative arguments with maximum absolute error below 2e-7.

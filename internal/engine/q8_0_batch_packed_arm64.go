@@ -12,6 +12,9 @@ func q8_0Pack4Asm(src, dst *int8, cols int)
 //go:noescape
 func q8_0Rows4PackedAsm(row *byte, packed *int8, scales, lut *float32, blocks int, out *float32)
 
+//go:noescape
+func q8_0Rows8PackedAsm(row *byte, packed *int8, scales, lut *float32, blocks int, out *float32)
+
 // prepareQ8_0PackedBatch interleaves four already-quantized token vectors in
 // groups of four bytes. A SIMD lane then holds one token's dot, avoiding the
 // horizontal reductions and lane packing in every weight row. Complete token
@@ -52,11 +55,11 @@ func q8_0RowBatch4Packed(row []byte, packed []int8, scales []float32, blocks int
 	return
 }
 
-func batchQ8_0PackedRows4(w Weight, outs [][]float32, q8, packed []int8, scales []float32, start, end int) bool {
+func batchQ8_0SDOTRows(w Weight, outs [][]float32, q8, packed []int8, scales []float32, start, end int) bool {
 	return batchQ8_0PackedRows(w, outs, q8, packed, scales, start, end, false)
 }
 
-func batchQ8_0MatrixRows4(w Weight, outs [][]float32, q8, packed []int8, scales []float32, start, end int) bool {
+func batchQ8_0MatrixRows(w Weight, outs [][]float32, q8, packed []int8, scales []float32, start, end int) bool {
 	return batchQ8_0PackedRows(w, outs, q8, packed, scales, start, end, q8_0I8MMEnabled)
 }
 
@@ -101,6 +104,15 @@ func batchQ8_0PackedRows(w Weight, outs [][]float32, q8, packed []int8, scales [
 	for row := start; row < end; row++ {
 		raw := w.Raw[row*rowBytes : (row+1)*rowBytes]
 		token := 0
+		if !i8mm {
+			for ; token+8 <= len(outs); token += 8 {
+				var values [8]float32
+				q8_0Rows8PackedAsm(&raw[0], &packed[token*cols], &scales[token*blocks], &f16LUT[0], blocks, &values[0])
+				for i, value := range values {
+					outs[token+i][row] = value
+				}
+			}
+		}
 		for ; token+4 <= len(outs); token += 4 {
 			var values [4]float32
 			if i8mm {

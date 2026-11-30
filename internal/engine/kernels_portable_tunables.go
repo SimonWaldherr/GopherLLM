@@ -6,6 +6,8 @@ import (
 	"os"
 	"runtime"
 	"sync"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/cpuinfo"
 )
 
 // The int8-activation ("Q8K") matvec path on every non-amd64 target.
@@ -232,7 +234,7 @@ type batchQ8MatvecTask struct {
 }
 
 func (t *batchQ8MatvecTask) runRows(start, end int) {
-	if batchQ8_0MatrixRows4(t.w, t.outs[:t.p], t.q8All, t.q8Packed, t.xscAll, start, end) {
+	if batchQ8_0MatrixRows(t.w, t.outs[:t.p], t.q8All, t.q8Packed, t.xscAll, start, end) {
 		return
 	}
 	if batchQ8_0Rows4(t.w, t.outs[:t.p], t.q8All, t.xscAll, start, end) {
@@ -263,6 +265,18 @@ func (t *batchQ8MatvecTask) runRows(start, end int) {
 }
 
 var batchQ8MatvecTaskPool = sync.Pool{New: func() any { return new(batchQ8MatvecTask) }}
+
+var heterogeneousQ8BatchCPU = cpuinfo.PerformanceCores() > 0
+
+func scheduleQ8Batch(rows int, task rowTask, packed bool) {
+	if packed && heterogeneousQ8BatchCPU {
+		// The existing scheduler can balance large projections through
+		// extra range claims while waking the same number of workers.
+		parallelRowsTask(rows, task)
+		return
+	}
+	parallelRowsBatchedTask(rows, task)
+}
 
 // matvecBatchQ8 is the batched-prefill analogue of the int8-activation matvec:
 // each prompt token's activations are quantized once, then every weight row is
@@ -308,11 +322,8 @@ func matvecBatchQ8(w Weight, xs, outs [][]float32) bool {
 		fillQ8KXSums(w.Type, xs[t], cols, &sub)
 	}
 
-	// Each row performs the complete prompt batch. Keep one coarse range per
-	// worker: ARM's decode-oriented over-dispatch creates many wakeups here
-	// without exposing additional independent work. The reusable task also
-	// avoids retaining this projection's large slice graph in an escaping
-	// worker closure.
+	// Each row performs the complete prompt batch. Reuse the task to keep
+	// the projection's slices out of an escaping worker closure.
 	task := batchQ8MatvecTaskPool.Get().(*batchQ8MatvecTask)
 	task.w, task.outs, task.layout = w, outs, layout
 	task.q8All, task.xscAll, task.xsumsAll = q8All, xscAll, xsumsAll
@@ -320,25 +331,17 @@ func matvecBatchQ8(w Weight, xs, outs [][]float32) bool {
 		task.q8Packed = scratch.q8Packed
 	}
 	task.p, task.cols, task.blocks = p, cols, blocks
-	parallelRowsBatchedTask(w.Rows, task)
+	scheduleQ8Batch(w.Rows, task, len(task.q8Packed) > 0)
 	*task = batchQ8MatvecTask{}
 	batchQ8MatvecTaskPool.Put(task)
 	batchQ8Pool.Put(scratch)
 	return true
 }
 
-// matvecBatchQ8Fused{2,3} execute independent Q8K batch projections that
-// share their activation rows. Standard transformer prefill invokes this for
-// Q/K/V and SwiGLU gate/up. Quantizing the same p inputs for every projection
-// was pure duplicated work, and each separate projection also introduced a
-// worker-pool barrier. Dot arithmetic and the per-weight row order below are
-// identical to matvecBatchQ8, so this is a scheduling/data-reuse optimization
-// rather than a numerics change.
-func matvecBatchQ8Fused2(a, b Weight, xs, aOut, bOut [][]float32) bool {
-	// Keep the small-prompt fallback allocation-free. matvecBatchQ8Fused makes
-	// the same decision, but constructing the two slice-backed argument arrays
-	// first makes them escape even when the fused path immediately declines.
-	if !useQ8Activations.Load() || len(xs) < 32 {
+// Pair and triple projections share activation quantization, packing and the
+// worker dispatch. The caller has already selected INT8 for these inputs.
+func matvecBatchQ8Pair(a, b Weight, xs, aOut, bOut [][]float32) bool {
+	if len(xs) < 4 {
 		return false
 	}
 	task := batchQ8FusedTaskPool.Get().(*batchQ8FusedTask)
@@ -351,8 +354,8 @@ func matvecBatchQ8Fused2(a, b Weight, xs, aOut, bOut [][]float32) bool {
 	return ok
 }
 
-func matvecBatchQ8Fused3(a, b, c Weight, xs, aOut, bOut, cOut [][]float32) bool {
-	if !useQ8Activations.Load() || len(xs) < 32 {
+func matvecBatchQ8Triple(a, b, c Weight, xs, aOut, bOut, cOut [][]float32) bool {
+	if len(xs) < 4 {
 		return false
 	}
 	task := batchQ8FusedTaskPool.Get().(*batchQ8FusedTask)
@@ -393,7 +396,7 @@ func (t *batchQ8FusedTask) runRows(start, end int) {
 		if localStart >= localEnd {
 			continue
 		}
-		if batchQ8_0MatrixRows4(w, t.outs[wi][:t.p], t.q8All, t.q8Packed, t.xscAll, localStart, localEnd) {
+		if batchQ8_0MatrixRows(w, t.outs[wi][:t.p], t.q8All, t.q8Packed, t.xscAll, localStart, localEnd) {
 			continue
 		}
 		if batchQ8_0Rows4(w, t.outs[wi][:t.p], t.q8All, t.xscAll, localStart, localEnd) {
@@ -427,17 +430,7 @@ func (t *batchQ8FusedTask) runRows(start, end int) {
 var batchQ8FusedTaskPool = sync.Pool{New: func() any { return new(batchQ8FusedTask) }}
 
 func matvecBatchQ8Fused(task *batchQ8FusedTask, xs [][]float32) bool {
-	if !useQ8Activations.Load() || task.count < 2 || task.count > 3 {
-		return false
-	}
 	p := len(xs)
-	// The saved activation preparation and worker barrier become measurable
-	// only once a prompt chunk has enough token rows. Small chat prompts keep
-	// the established per-projection dispatch, which avoids trading their low
-	// latency for a larger combined work queue.
-	if p < 32 {
-		return false
-	}
 	cols := len(xs[0])
 	if cols <= 0 || cols%256 != 0 {
 		return false
@@ -496,9 +489,8 @@ func matvecBatchQ8Fused(task *batchQ8FusedTask, xs [][]float32) bool {
 		}
 	}
 
-	// The fused projection has the same long, weight-stationary row work as
-	// matvecBatchQ8 above. One chunk per worker avoids dispatch overhead on
-	// heterogeneous ARM CPUs while retaining the shared activation preparation.
+	// The fused projection uses the same weight-stationary row scheduling
+	// as matvecBatchQ8 above.
 	task.p, task.cols, task.blocks = p, cols, blocks
 	task.q8All, task.xscAll = q8All, xscAll
 	for wi := 0; wi < task.count; wi++ {
@@ -507,7 +499,7 @@ func matvecBatchQ8Fused(task *batchQ8FusedTask, xs [][]float32) bool {
 			break
 		}
 	}
-	parallelRowsBatchedTask(task.offsets[task.count], task)
+	scheduleQ8Batch(task.offsets[task.count], task, len(task.q8Packed) > 0)
 	batchQ8Pool.Put(scratch)
 	return true
 }

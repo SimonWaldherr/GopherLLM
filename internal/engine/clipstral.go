@@ -380,7 +380,7 @@ func (m *ClipstralModel) embedPackedText(ctx context.Context, s *clipstralScratc
 			first = end
 		}
 		rope.starts = s.sequenceStarts
-		if err := m.text.forwardCPU(ctx, s, x, rope, true); err != nil {
+		if err := m.text.forwardCPU(ctx, s, x, rope, true, s.textEnds); err != nil {
 			return err
 		}
 	}

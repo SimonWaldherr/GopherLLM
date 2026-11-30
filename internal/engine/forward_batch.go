@@ -413,6 +413,17 @@ func matvecBatchWithQ8AndSlabs(w Weight, xs, outs [][]float32, useQ8 bool, input
 	batchDequantMatvecTaskPool.Put(task)
 }
 
+// Prompt prefill uses the combined worker queue only for larger chunks.
+const q8FusedPrefillMinRows = 32
+
+func matvecBatchQ8Fused2(a, b Weight, xs, aOut, bOut [][]float32) bool {
+	return useQ8Activations.Load() && len(xs) >= q8FusedPrefillMinRows && matvecBatchQ8Pair(a, b, xs, aOut, bOut)
+}
+
+func matvecBatchQ8Fused3(a, b, c Weight, xs, aOut, bOut, cOut [][]float32) bool {
+	return useQ8Activations.Load() && len(xs) >= q8FusedPrefillMinRows && matvecBatchQ8Triple(a, b, c, xs, aOut, bOut, cOut)
+}
+
 // matvecBatch2/3 keep projections with a shared activation batch together.
 // On targets with the Q8K batch path this avoids re-quantizing every token and
 // collapsing the worker pool between Q/K/V or gate/up projections. Unsupported

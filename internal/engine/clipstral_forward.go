@@ -30,6 +30,19 @@ type clipstralRoPE struct {
 	splitHalf bool
 }
 
+// Query positions can be contiguous, or limited to one EOS per packed input.
+type clipstralQueries struct {
+	first int
+	ends  []uint32
+}
+
+func (q clipstralQueries) position(row int) int {
+	if len(q.ends) != 0 {
+		return int(q.ends[row]) - 1
+	}
+	return q.first + row
+}
+
 func (s *clipstralScratch) prepareRoPE(n, headDim int, theta float64, gridWidth int) clipstralRoPE {
 	ensureLenNoClear(&s.rope, n*headDim)
 	for pair := range headDim / 2 {
@@ -57,9 +70,9 @@ func (s *clipstralScratch) prepareRoPE(n, headDim int, theta float64, gridWidth 
 	return clipstralRoPE{cosSin: s.rope}
 }
 
-func (p clipstralRoPE) rotate(rows [][]float32, start, headDim int) {
+func (p clipstralRoPE) rotate(rows [][]float32, positions clipstralQueries, headDim int) {
 	for i, row := range rows {
-		pos := start + i
+		pos := positions.position(i)
 		if len(p.starts) > 0 {
 			pos -= int(p.starts[pos])
 		}
@@ -80,12 +93,13 @@ func (p clipstralRoPE) rotate(rows [][]float32, start, headDim int) {
 }
 
 type clipstralAttentionTask struct {
-	q, k, out        [][]float32
-	starts           []uint32
-	values           []float32
-	dim, head, start int
-	causal           bool
-	scale            float32
+	q, k, out [][]float32
+	starts    []uint32
+	values    []float32
+	dim, head int
+	positions clipstralQueries
+	causal    bool
+	scale     float32
 }
 
 var clipstralScores = sync.Pool{New: func() any { return new([]float32) }}
@@ -98,12 +112,13 @@ func (a *clipstralAttentionTask) runRows(start, end int) {
 	for item := start; item < end; item++ {
 		row, off := item/heads, (item%heads)*a.head
 		q := a.q[row][off : off+a.head]
+		position := a.positions.position(row)
 		first, n := 0, len(a.k)
 		if len(a.starts) > 0 {
-			first = int(a.starts[a.start+row])
+			first = int(a.starts[position])
 		}
 		if a.causal {
-			n = a.start + row + 1
+			n = position + 1
 		}
 		scores := (*work)[:n-first]
 		for j := range scores {
@@ -120,12 +135,29 @@ func (s *clipstralScratch) linear(w Weight, x, y *clipstralBatch) {
 	matvecBatchWithQ8AndSlabs(w, x.rows, y.rows, s.int8Activations, x.flat, y.flat)
 }
 
-func (s *clipstralScratch) attention(c clipstralTowerConfig, rope clipstralRoPE, causal bool, first int) {
-	rope.rotate(s.q.rows, first, c.headDim)
-	rope.rotate(s.k.rows, 0, c.headDim)
+func (s *clipstralScratch) linear2(a, b Weight, x, y, z *clipstralBatch) {
+	if s.int8Activations && matvecBatchQ8Pair(a, b, x.rows, y.rows, z.rows) {
+		return
+	}
+	s.linear(a, x, y)
+	s.linear(b, x, z)
+}
+
+func (s *clipstralScratch) linear3(a, b, c Weight, x, y, z, w *clipstralBatch) {
+	if s.int8Activations && matvecBatchQ8Triple(a, b, c, x.rows, y.rows, z.rows, w.rows) {
+		return
+	}
+	s.linear(a, x, y)
+	s.linear(b, x, z)
+	s.linear(c, x, w)
+}
+
+func (s *clipstralScratch) attention(c clipstralTowerConfig, rope clipstralRoPE, causal bool, positions clipstralQueries) {
+	rope.rotate(s.q.rows, positions, c.headDim)
+	rope.rotate(s.k.rows, clipstralQueries{}, c.headDim)
 	out := s.attn.resize(len(s.q.rows), c.dim)
 	task := clipstralAttentionTask{q: s.q.rows, k: s.k.rows, values: s.v.flat, out: out.rows, starts: rope.starts,
-		dim: c.dim, head: c.headDim, start: first, causal: causal, scale: float32(1 / math.Sqrt(float64(c.headDim)))}
+		dim: c.dim, head: c.headDim, positions: positions, causal: causal, scale: float32(1 / math.Sqrt(float64(c.headDim)))}
 	parallelRowsBatchedTask(len(out.rows)*c.heads, &task)
 }
 
@@ -134,10 +166,10 @@ func (t *clipstralTower) forward(ctx context.Context, s *clipstralScratch, x *cl
 	if handled, err := t.metal.forward(ctx, c, x, rope, causal); handled || err != nil {
 		return err
 	}
-	return t.forwardCPU(ctx, s, x, rope, causal)
+	return t.forwardCPU(ctx, s, x, rope, causal, nil)
 }
 
-func (t *clipstralTower) forwardCPU(ctx context.Context, s *clipstralScratch, x *clipstralBatch, rope clipstralRoPE, causal bool) error {
+func (t *clipstralTower) forwardCPU(ctx context.Context, s *clipstralScratch, x *clipstralBatch, rope clipstralRoPE, causal bool, ends []uint32) error {
 	c := t.config
 	n := len(x.rows)
 	norm := s.norm.resize(n, c.dim)
@@ -148,17 +180,33 @@ func (t *clipstralTower) forwardCPU(ctx context.Context, s *clipstralScratch, x 
 		for row := range x.rows {
 			rmsNormInto(x.rows[row], b.norm, c.eps, &norm.rows[row])
 		}
-		first := 0
-		if causal && len(rope.starts) == 0 && i == len(t.blocks)-1 {
-			// Only the EOS state survives. Its query still sees the entire prefix.
-			first = n - 1
+		var positions clipstralQueries
+		m := n
+		if causal && i == len(t.blocks)-1 {
+			// Each EOS query still sees the full prefix of its own sequence.
+			if len(ends) == 0 {
+				m, positions.first = 1, n-1
+			} else {
+				m, positions.ends = len(ends), ends
+			}
 		}
-		m := n - first
-		query := clipstralBatch{flat: norm.flat[first*c.dim:], rows: norm.rows[first:]}
-		s.linear(b.q, &query, s.q.resize(m, c.dim))
-		s.linear(b.k, norm, s.k.resize(n, c.dim))
-		s.linear(b.v, norm, s.v.resize(n, c.dim))
-		s.attention(c, rope, causal, first)
+		q, k, v := s.q.resize(m, c.dim), s.k.resize(n, c.dim), s.v.resize(n, c.dim)
+		if m == n {
+			s.linear3(b.q, b.k, b.v, norm, q, k, v)
+		} else {
+			if len(positions.ends) == 0 {
+				query := clipstralRows(norm, positions.first, m, c.dim)
+				s.linear(b.q, &query, q)
+			} else {
+				query := s.ffInput.resize(m, c.dim)
+				for j, row := range query.rows {
+					copy(row, norm.rows[positions.position(j)])
+				}
+				s.linear(b.q, query, q)
+			}
+			s.linear2(b.k, b.v, norm, k, v)
+		}
+		s.attention(c, rope, causal, positions)
 		s.linear(b.o, &s.attn, s.output.resize(m, c.dim))
 		const ffnBatch = 128
 		for begin := 0; begin < m; begin += ffnBatch {
@@ -168,16 +216,15 @@ func (t *clipstralTower) forwardCPU(ctx context.Context, s *clipstralScratch, x 
 			count := min(ffnBatch, m-begin)
 			input := s.ffInput.resize(count, c.dim)
 			for j := range count {
-				xRow := x.rows[first+begin+j]
+				xRow := x.rows[positions.position(begin+j)]
 				AxpyF32(xRow, 1, s.output.rows[begin+j])
 				rmsNormInto(xRow, b.ffnNorm, c.eps, &input.rows[j])
 			}
-			s.linear(b.gate, input, s.gate.resize(count, c.hidden))
-			s.linear(b.up, input, s.up.resize(count, c.hidden))
+			s.linear2(b.gate, b.up, input, s.gate.resize(count, c.hidden), s.up.resize(count, c.hidden))
 			siluMulF32(s.gate.flat, s.up.flat, s.gate.flat)
 			s.linear(b.down, &s.gate, input)
 			for j := range count {
-				AxpyF32(x.rows[first+begin+j], 1, input.rows[j])
+				AxpyF32(x.rows[positions.position(begin+j)], 1, input.rows[j])
 			}
 		}
 	}

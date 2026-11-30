@@ -58,6 +58,35 @@ func TestQ8_0DotQ8KRowMatchesReference(t *testing.T) {
 	}
 }
 
+// Run with GOPHERLLM_DISABLE_SIMD=1 to cover the portable INT8 path even on
+// machines with AVX2. Clipstral enables this dispatch explicitly.
+func TestQ8_0ExplicitINT8BatchMatchesReference(t *testing.T) {
+	const tokens, rows, cols = 5, 37, 512
+	const rowBytes = cols / 32 * 34
+	rng := rand.New(rand.NewSource(24))
+	var raw []byte
+	for range rows {
+		raw = append(raw, randomQ8_0Row(rng, cols)...)
+	}
+	xs, outs := make([][]float32, tokens), make([][]float32, tokens)
+	for token := range xs {
+		xs[token], outs[token] = randomVec(rng, cols), make([]float32, rows)
+	}
+	weight := Weight{Raw: raw, Rows: rows, Cols: cols, Type: GGMLTypeQ8_0}
+	if !matvecBatchQ8(weight, xs, outs) {
+		t.Fatal("explicit Q8_0 batch declined")
+	}
+	for token, x := range xs {
+		q8, scales := quantizeQ8KRef(x, cols)
+		for row, got := range outs[token] {
+			want := dotQ8_0Q8KRowRef(raw[row*rowBytes:], q8, scales, cols/256)
+			if !finite32(got) || abs32(got-want) > 1e-3*(1+abs32(want)) {
+				t.Fatalf("token %d row %d: got %g, want %g", token, row, got, want)
+			}
+		}
+	}
+}
+
 // TestAuditQ8_0DotExtremes: every weight byte 127 (max positive, the largest
 // magnitude Q8_0 quantizers actually emit) or -127, activations all +1
 // (q8 = +127 everywhere) — exercises VPMADDUBSW/VPMADDWD saturation bounds.
@@ -138,4 +167,28 @@ func TestQ8_0Q8MatvecCloseToFloat(t *testing.T) {
 	qout := []float32{}
 	withQ8Activations(true, func() { MatvecQ8_0Into(data, x, rows, cols, &qout) })
 	requireCosine(t, "q8_0", fout, qout)
+}
+
+func TestQ8_0PairedAVX2MatchesSingleDots(t *testing.T) {
+	if !hasAVX2 || !hasF16C {
+		t.Skip("AVX2+F16C required")
+	}
+	rng := rand.New(rand.NewSource(25))
+	for _, cols := range []int{256, 1792, 4864} {
+		blocks := cols / 256
+		row := randomQ8_0Row(rng, cols)
+		row[2] = 128 // Signed weight -128 with a valid activation.
+		q8, scales := make([]int8, 2*cols), make([]float32, 2*blocks)
+		for i := range 2 {
+			q8kQuantizePortable(randomVec(rng, cols), q8[i*cols:], scales[i*blocks:], blocks)
+		}
+		var got [2]float32
+		q8_0DotQ8KPair(&row[0], &q8[0], &scales[0], blocks, q8_0BatchDotMode, &got[0])
+		for i, value := range got {
+			want := q8_0DotQ8KRow(&row[0], &q8[i*cols], &scales[i*blocks], blocks)
+			if math.Float32bits(value) != math.Float32bits(want) {
+				t.Fatalf("cols=%d input=%d: paired %g, single %g", cols, i, value, want)
+			}
+		}
+	}
 }

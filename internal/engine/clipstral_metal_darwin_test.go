@@ -57,7 +57,7 @@ func TestClipstralMetalSegmentedAttention(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(gpu.close)
-			const n = 20
+			const n = 72 // Two complete key tiles and an eight-row tail.
 			s := new(clipstralScratch)
 			var input clipstralBatch
 			input.resize(2*n, c.dim)
@@ -101,7 +101,7 @@ func TestClipstralMetalSegmentedAttention(t *testing.T) {
 				copy(want[(int(end)-1)*c.dim:int(end)*c.dim], local.rows[n-1])
 				first = int(end)
 			}
-			rope = s.prepareRoPE(22, c.headDim, c.theta, 0)
+			rope = s.prepareRoPE(2*n-int(ends[1]), c.headDim, c.theta, 0)
 			if ok, err := gpu.forwardPacked(t.Context(), c, &input, rope, ends); !ok || err != nil {
 				t.Fatalf("Metal packed forward used %v: %v", ok, err)
 			}

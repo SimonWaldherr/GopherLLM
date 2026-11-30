@@ -471,18 +471,6 @@ type batchQ8Scratch struct {
 	xsums []float32
 }
 
-// Apple Silicon currently has the fused batch implementation below in its
-// portable-Q8 path. Keep amd64 on its independently tuned AVX2 dispatch until
-// it has a matching fused kernel; the shared caller falls back without any
-// behavioural change.
-func matvecBatchQ8Fused2(_ Weight, _ Weight, _ [][]float32, _ [][]float32, _ [][]float32) bool {
-	return false
-}
-
-func matvecBatchQ8Fused3(_ Weight, _ Weight, _ Weight, _ [][]float32, _ [][]float32, _ [][]float32, _ [][]float32) bool {
-	return false
-}
-
 var batchQ8Pool = sync.Pool{New: func() any { return &batchQ8Scratch{} }}
 
 // matvecBatchQ8 is the batched-prefill analogue of the int8-activation
@@ -493,12 +481,18 @@ var batchQ8Pool = sync.Pool{New: func() any { return &batchQ8Scratch{} }}
 // path this cuts activation traffic 4x and weight-decode instructions ~3-6x.
 // Returns false (nothing written) for shapes or types it does not handle.
 func matvecBatchQ8(w Weight, xs, outs [][]float32) bool {
+	if w.Type == GGMLTypeQ8_0 {
+		return matvecBatchQ8_0([3]Weight{w}, xs, [3][][]float32{outs}, 1)
+	}
 	p := len(xs)
-	if p == 0 {
+	if p == 0 || p != len(outs) {
 		return false
 	}
 	cols := len(xs[0])
 	if cols <= 0 || cols%256 != 0 || w.Rows <= 0 || w.Cols != cols {
+		return false
+	}
+	if !hasAVX2 || !hasF16C {
 		return false
 	}
 	blocks := cols / 256
@@ -517,14 +511,6 @@ func matvecBatchQ8(w Weight, xs, outs [][]float32) bool {
 		rowBytes = blocks * 210
 		sumsPerTok = blocks * 16
 		kernel = q6kDotQ8KRow
-	case GGMLTypeQ8_0:
-		rowBytes = blocks * 272
-		// Q8_0 is symmetric (no dmin/offset term), so it needs no xsums;
-		// keep one slot per token so the shared indexing stays valid.
-		sumsPerTok = 1
-		kernel = func(row *byte, q8 *int8, xsc *float32, _ *float32, blocks int) float32 {
-			return q8_0DotQ8KRow(row, q8, xsc, blocks)
-		}
 	case GGMLTypeQ4_0:
 		rowBytes = blocks * 144 // 8 x 18-byte legacy blocks per superchunk
 		sumsPerTok = blocks * 8

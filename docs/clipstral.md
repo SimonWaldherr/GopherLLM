@@ -37,7 +37,9 @@ different checkpoints or activation precision. The text batch API packs
 causal sequences without padding. Each sequence starts its own RoPE
 positions, attends within its own prefix, and pools its first EOS token.
 Shared matrix projections run in chunks of up to 128 token rows. Longer
-inputs use a dedicated pass. Results preserve the caller's order.
+inputs use a dedicated pass. The final CPU block computes only the EOS
+queries and keeps the full prefix keys and values for each sequence.
+Results preserve the caller's order.
 
 To serve multimodal requests, set `server.HandlerOptions.ClipstralModel` on
 the existing HTTP handler. POST `/v1/multimodal/embeddings` takes exactly one
@@ -74,7 +76,16 @@ operates on 256-element groups. Scales are applied when accumulating into
 the FP32 output. Other operations keep their floating-point path. The
 implementation reuses the existing ARM64 and AMD64 weight and projection
 kernels, and the existing Apple Accelerate path for eligible FP32 activation
-batches.
+batches. When AVX2 or F16C is unavailable on AMD64, the Q8_0 batch uses
+portable Go INT8 quantization and INT32 dot products.
+
+The AMD64 AVX2 batch computes two inputs per weight load, retaining the
+single-input reduction order. Q/K/V and gate/up projections can share
+quantization and worker dispatch. Odd batches use the single-input kernel
+for their last row. `GOPHERLLM_Q8_VNNI=1` opts into AVX-VNNI or
+AVX-512 VNNI with VL when CPUID and the OS vector-state checks permit it.
+AVX2 and portable outputs were checked under Rosetta. Native AMD64
+performance and VNNI execution still need verification.
 
 ## Apple Metal
 
@@ -170,6 +181,38 @@ pixels. The full PyTorch parity and retrieval checks passed in every run.
 Rates in this table are median end-to-end video embedding latencies. The
 decoder produced the frame images before timing.
 
+## Tiled attention on Metal
+
+On Apple7 and newer GPU families, bidirectional attention uses SIMD matrix
+instructions for supported vision and temporal sequence lengths. Eight
+queries share up to 32 keys and values per tile. The kernel applies the
+softmax maximum and denominator online and keeps partial scores inside the
+threadgroup. Sequences shorter than 64 rows, lengths indivisible by eight,
+and causal text use the original attention kernel.
+[FlashAttention](https://arxiv.org/abs/2205.14135) ·
+[Metal GPU family features](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+
+A serial ABBA run on the M2 Max used the official checkpoint with each
+weight format and `GOMAXPROCS=8`. Each setting contributed four benchmark
+rounds of four timed calls on warm models. The still is 448 pixels on the
+longest side. The video uses 16 frames at 224 pixels. Latencies are medians,
+and peak RSS is the maximum host process value across its two runs.
+
+| Weights | Image, original → tiled | Video, original → tiled | Peak RSS, original → tiled |
+| --- | ---: | ---: | ---: |
+| BF16 | 133.0 → 108.1 ms | 537.6 → 491.0 ms | 208.8 → 181.9 MiB |
+| Q8_0 | 130.8 → 103.8 ms | 530.4 → 495.3 ms | 210.9 → 210.9 MiB |
+
+The smaller Q8_0 fixture used five timed calls per round. Its 224-pixel
+still went from 39.3 to 37.5 ms. Samples overlapped for the four-frame
+video at 112 pixels and the nine-text batch, with medians of 57.6 → 56.0 ms
+and 24.4 → 24.3 ms respectively.
+
+With Metal validation enabled, both formats matched all three upstream
+retrieval decisions. The minimum embedding cosine was 0.99999994 for
+BF16 and 0.99981779 for Q8_0. The synthetic CPU comparison exercises
+independent frame segments and an eight-row key tail.
+
 ## Warm throughput on the M2 Max
 
 The larger fixture uses 448-pixel stills and 16 video frames at 224 pixels.
@@ -232,6 +275,120 @@ a literal EOS, and a sequence exceeding the chunk size. The synthetic
 Metal test uses three different sequence lengths and verifies the EOS
 rows and the untouched host rows. The HTTP test checks batch ordering
 and compares its first vector to a single-input request.
+
+## Shared CPU INT8 projections and EOS pooling
+
+The ARM64 Q8_0 path shares activation quantization, packing and worker
+dispatch across Q/K/V and SwiGLU gate/up projections. The encoder selects
+this path from its own INT8 setting and handles batches of four rows or
+more. Decoder prefill keeps its existing 32-row threshold. The packed
+EOS optimization skips unused query, attention-output and FFN rows in
+the final CPU text block. Each EOS query retains its own RoPE position
+and complete causal prefix.
+
+Two serial ABBA runs on the M2 Max used the official Q8_0 checkpoint,
+dynamic INT8, `CGO_ENABLED=0` and `GOMAXPROCS=8`. Each setting contributed
+four benchmark rounds with five timed calls per round for shared
+projections, and six for EOS pruning. The rates below are median request
+latencies in milliseconds.
+
+| Input | Separate → shared projections | Shared projections → EOS pruning |
+| --- | ---: | ---: |
+| Single short text | 20.1 → 17.4 | — |
+| Nine short texts | 167.4 → 178.4 | 182.4 → 149.6 |
+| Three texts of 33, 41 and 49 tokens | 314.7 → 289.7 | 315.0 → 265.2 |
+| Image at 224 px | 352.7 → 359.1 | — |
+| Video, 4 frames at 112 px | 469.5 → 437.8 | — |
+
+The columns are independent runs. Shared-projection samples overlapped
+for both batches and both visual workloads. EOS pruning improved all
+short-batch samples, while the longer batch ranges overlapped. Host peak
+RSS for the EOS runs was about 686–687 MiB in both settings. A separate
+profile of the longer batch attributed 49% of sampled CPU time to the
+packed SDOT row kernel. The Go worker's condition wait and signal
+functions accounted for a further 44% of the samples.
+
+The ARM64 kernel regression compares shared and separate output bit for
+bit with the global INT8 setting disabled for the explicit encoder call.
+The standalone CPU EOS test compares mixed-length packed sequences with
+independent forward passes. The real Q8_0 checkpoint passed the upstream
+embedding and retrieval checks with both changes.
+
+## Eight-input SDOT kernel
+
+The ARM64 Q8_0 kernel reuses each 32-weight block and its FP16 scale
+across two four-input activation panels. INT32 dot products and the FP32
+scale accumulation order are identical to the four-input kernel. Batches
+use eight-input tiles followed by the existing four-input and scalar
+tails. I8MM continues to use its own activation layout.
+
+On the M2 Max, the one-row benchmark computed eight outputs per
+iteration. Values are medians of three 500 ms rounds. Both kernels
+reported zero allocations per operation.
+
+| Columns | Two four-input calls | Eight-input call |
+| --- | ---: | ---: |
+| 1,024 | 207.5 ns | 186.9 ns |
+| 1,792 | 357.2 ns | 325.1 ns |
+| 4,864 | 969.3 ns | 882.6 ns |
+
+With one work range per worker, the serial ABBA model runs used eight
+CPU threads and dynamic INT8. Each Clipstral setting contributed four
+rounds of four warm calls. The Qwen3 4B distilled Q8_0 prefill used 128
+input IDs and four rounds of three warm calls per kernel.
+
+| Workload | Four-input kernel | Eight-input kernel |
+| --- | ---: | ---: |
+| Clipstral, nine short texts | 161.5 ms | 150.8 ms |
+| Clipstral, three longer texts | 262.8 ms | 260.5 ms |
+| Clipstral, image at 224 px | 344.0 ms | 328.5 ms |
+| Clipstral, four video frames at 112 px | 443.0 ms | 415.8 ms |
+| Qwen3 4B, 128-token prefill | 70.9 tokens/s | 76.1 tokens/s |
+
+The Clipstral batch and visual samples overlapped. Peak host RSS
+remained about 1,151 MiB in the short fixture. The real Clipstral
+checkpoint matched all three reference retrieval decisions.
+
+A synthetic projection of 32 input rows through a 59.5 MiB matrix
+measured 8.93 → 9.11 GB/s in effective weight throughput. This counts
+the bytes of one logical matrix traversal divided by the full projection
+time, including activation quantization and output stores. The four
+samples per kernel overlapped and both paths reported zero allocations
+per operation. Physical DRAM traffic still needs hardware counters.
+
+```sh
+GOMAXPROCS=8 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkQ8_0Packed(8Row|WeightThroughput)$' -benchtime=500ms -count=3
+```
+
+## Scheduling packed Q8_0 across CPU cores
+
+On detected asymmetric Apple Silicon CPUs, packed Q8_0 projections use
+the existing dynamic worker scheduler when it is enabled. Large matrices
+provide up to eight row ranges per worker. The number of worker wakeups
+per projection stays the same. The scheduler uses one range per worker
+when the matrix has fewer than 128 output rows per worker.
+
+Before enabling eight-input SDOT, a serial palindromic run compared
+one, two, four and eight ranges per worker on the M2 Max. Each setting
+contributed four rounds of five warm calls, with eight CPU threads.
+Values are median request latencies in milliseconds.
+
+| Clipstral input | One | Two | Four | Eight |
+| --- | ---: | ---: | ---: | ---: |
+| Single short text | 19.0 | 17.5 | 15.3 | 15.6 |
+| Nine short texts | 171.6 | 164.2 | 159.9 | 153.3 |
+| Three longer texts | 285.1 | 255.4 | 249.4 | 263.2 |
+| Image at 224 px | 305.9 | 324.6 | 328.8 | 310.2 |
+| Video, 4 frames at 112 px | 458.7 | 433.3 | 398.9 | 411.2 |
+
+A separate serial ABBA run with eight-input SDOT enabled measured
+307.8 → 230.4 ms for the three longer Clipstral texts with one versus
+eight ranges per worker. Qwen3 4B Q8_0 measured 75.2 → 75.3 tokens/s
+for 32-token prefill. Both sample ranges overlapped. The existing
+eight-range scheduler is shared with the other CPU kernels. A comparison
+of the final build and the original kernel selected the same Qwen tokens
+after a fixed 128-token prefill and eight forced decode steps.
 
 ## ARM64 I8MM experiment
 

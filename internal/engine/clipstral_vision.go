@@ -36,6 +36,10 @@ type clipstralAffine struct {
 
 func (a clipstralAffine) forward(s *clipstralScratch, x, y *clipstralBatch) {
 	s.linear(a.w, x, y)
+	a.addBias(y)
+}
+
+func (a clipstralAffine) addBias(y *clipstralBatch) {
 	for _, row := range y.rows {
 		AxpyF32(row, 1, a.bias)
 	}
@@ -118,10 +122,12 @@ func (t *clipstralTemporal) forward(ctx context.Context, s *clipstralScratch, x 
 		for row := range x.rows {
 			layerNormInto(x.rows[row], b.norm1, b.bias1, c.eps, &norm.rows[row])
 		}
-		b.q.forward(s, norm, s.q.resize(n, c.dim))
-		b.k.forward(s, norm, s.k.resize(n, c.dim))
-		b.v.forward(s, norm, s.v.resize(n, c.dim))
-		s.attention(c, rope, false, 0)
+		q, k, v := s.q.resize(n, c.dim), s.k.resize(n, c.dim), s.v.resize(n, c.dim)
+		s.linear3(b.q.w, b.k.w, b.v.w, norm, q, k, v)
+		b.q.addBias(q)
+		b.k.addBias(k)
+		b.v.addBias(v)
+		s.attention(c, rope, false, clipstralQueries{})
 		b.o.forward(s, &s.attn, s.output.resize(n, c.dim))
 		const ffnBatch = 128
 		for begin := 0; begin < n; begin += ffnBatch {

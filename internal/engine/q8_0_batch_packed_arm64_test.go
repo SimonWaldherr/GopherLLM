@@ -112,7 +112,7 @@ func testQ8_0PackedBatchRowsTailAndRange(t *testing.T, i8mm bool) {
 	rng := rand.New(rand.NewSource(9302))
 	const rows, cols = 19, 512
 	const blocks = cols / 256
-	for _, tokens := range []int{4, 5, 9} {
+	for _, tokens := range []int{4, 5, 9, 12, 17} {
 		raw := make([]byte, 0, rows*blocks*272)
 		for range rows {
 			raw = append(raw, randomQ8_0Row(rng, cols)...)
@@ -177,7 +177,7 @@ func TestQ8_0PackedBatchBoundsAndFallback(t *testing.T) {
 	if prepareQ8_0PackedBatch(&packed, make([]int8, 1024), 256, 4) || packed != nil {
 		t.Fatal("disabled packed kernel prepared a batch")
 	}
-	if batchQ8_0PackedRows4(Weight{Type: GGMLTypeQ8_0, Cols: 256}, make([][]float32, 4), nil, nil, nil, 0, 0) {
+	if batchQ8_0SDOTRows(Weight{Type: GGMLTypeQ8_0, Cols: 256}, make([][]float32, 4), nil, nil, nil, 0, 0) {
 		t.Fatal("disabled packed kernel accepted a batch")
 	}
 }
@@ -206,7 +206,7 @@ func TestQ8_0PackedBatchDeclinesMalformedRanges(t *testing.T) {
 					outs[token][row] = -999
 				}
 			}
-			if batchQ8_0PackedRows4(w, outs, q8, packed, scales, tc.start, tc.end) {
+			if batchQ8_0SDOTRows(w, outs, q8, packed, scales, tc.start, tc.end) {
 				t.Fatal("malformed batch accepted")
 			}
 			for _, out := range outs {
@@ -245,7 +245,7 @@ func TestQ8_0PackedMatvecAndFused3Integration(t *testing.T) {
 	for token := range tokens {
 		xs[token] = randomVec(rng, cols)
 	}
-	run := func(t *testing.T, fused bool) [3][][]float32 {
+	run := func(t *testing.T, mode string) [3][][]float32 {
 		t.Helper()
 		var outs [3][][]float32
 		for wi, weight := range weights {
@@ -254,11 +254,16 @@ func TestQ8_0PackedMatvecAndFused3Integration(t *testing.T) {
 				outs[wi][token] = make([]float32, weight.Rows)
 			}
 		}
-		if fused {
+		switch mode {
+		case "prefill":
 			if !matvecBatchQ8Fused3(weights[0], weights[1], weights[2], xs, outs[0], outs[1], outs[2]) {
-				t.Fatal("fused Q8_0 batch declined")
+				t.Fatal("prefill Q8_0 batch declined")
 			}
-		} else {
+		case "encoder":
+			if !matvecBatchQ8Triple(weights[0], weights[1], weights[2], xs, outs[0], outs[1], outs[2]) {
+				t.Fatal("explicit Q8_0 batch declined")
+			}
+		default:
 			for wi, weight := range weights {
 				if !matvecBatchQ8(weight, xs, outs[wi]) {
 					t.Fatal("Q8_0 batch declined")
@@ -267,15 +272,16 @@ func TestQ8_0PackedMatvecAndFused3Integration(t *testing.T) {
 		}
 		return outs
 	}
-	for _, fused := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fused=%t", fused), func(t *testing.T) {
+	for _, mode := range []string{"separate", "prefill", "encoder"} {
+		t.Run(mode, func(t *testing.T) {
+			useQ8Activations.Store(mode != "encoder")
 			q8_0PackedAsmOK = false
-			want := run(t, fused)
+			want := run(t, "separate")
 			// Toggle repeatedly to exercise scratch and task reuse after a packed
 			// invocation: disabling it must never reuse stale packed activations.
 			for _, enabled := range []bool{true, false, true} {
 				q8_0PackedAsmOK = enabled
-				got := run(t, fused)
+				got := run(t, mode)
 				for wi := range weights {
 					for token := range tokens {
 						for row, value := range got[wi][token] {
@@ -291,6 +297,85 @@ func TestQ8_0PackedMatvecAndFused3Integration(t *testing.T) {
 }
 
 var q8_0PackedBenchmarkResult [4]float32
+var q8_0Packed8BenchmarkResult [8]float32
+
+func BenchmarkQ8_0Packed8Row(b *testing.B) {
+	if !q8_0PackedAsmOK || !q8_0DotAsmOK {
+		b.Skip("SDOT unavailable")
+	}
+	for _, cols := range []int{1024, 1792, 4864} {
+		rng := rand.New(rand.NewSource(9306))
+		blocks := cols / 256
+		row := randomQ8_0Row(rng, cols)
+		q8 := make([]int8, 8*cols)
+		scales := make([]float32, 8*blocks)
+		for token := range 8 {
+			q8kQuantize(randomVec(rng, cols), q8[token*cols:], scales[token*blocks:], blocks)
+		}
+		var packed []int8
+		if !prepareQ8_0PackedBatch(&packed, q8, cols, 8) {
+			b.Fatal("packed Q8_0 unavailable")
+		}
+		four := func(out *[8]float32) {
+			q8_0Rows4PackedAsm(&row[0], &packed[0], &scales[0], &f16LUT[0], blocks, &out[0])
+			q8_0Rows4PackedAsm(&row[0], &packed[4*cols], &scales[4*blocks], &f16LUT[0], blocks, &out[4])
+		}
+		eight := func(out *[8]float32) {
+			q8_0Rows8PackedAsm(&row[0], &packed[0], &scales[0], &f16LUT[0], blocks, &out[0])
+		}
+		var want, got [8]float32
+		four(&want)
+		eight(&got)
+		for i := range got {
+			if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+				b.Fatalf("cols=%d token=%d: got %g, want %g", cols, i, got[i], want[i])
+			}
+		}
+		b.Run(fmt.Sprintf("cols%d/two-fours", cols), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				four(&q8_0Packed8BenchmarkResult)
+			}
+		})
+		b.Run(fmt.Sprintf("cols%d/eight", cols), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				eight(&q8_0Packed8BenchmarkResult)
+			}
+		})
+	}
+}
+
+// SetBytes counts logical weights consumed per projection. The resulting
+// bandwidth includes packing, arithmetic, scheduling, and output stores.
+func BenchmarkQ8_0PackedWeightThroughput(b *testing.B) {
+	if !q8_0PackedAsmOK || !q8_0DotAsmOK {
+		b.Skip("SDOT unavailable")
+	}
+	const rows, cols, tokens = 32768, 1792, 32
+	rng := rand.New(rand.NewSource(9307))
+	row := randomQ8_0Row(rng, cols)
+	raw := make([]byte, rows*len(row))
+	for i := range rows {
+		dst := raw[i*len(row):][:len(row)]
+		copy(dst, row)
+		dst[2] ^= byte(i)
+	}
+	w := Weight{Raw: raw, Type: GGMLTypeQ8_0, Rows: rows, Cols: cols}
+	xs, outs := make([][]float32, tokens), make([][]float32, tokens)
+	for i := range xs {
+		xs[i] = randomVec(rng, cols)
+		outs[i] = make([]float32, rows)
+	}
+	if !matvecBatchQ8(w, xs, outs) {
+		b.Fatal("packed Q8_0 batch declined")
+	}
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		matvecBatchQ8(w, xs, outs)
+	}
+}
 
 func BenchmarkQ8_0PackedRow(b *testing.B) {
 	if !q8_0PackedAsmOK || !q8_0BatchAsmOK {
@@ -353,7 +438,7 @@ func BenchmarkQ8_0PackedMatrix(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				prepareQ8_0PackedBatch(&packed, q8, cols, tokens)
-				batchQ8_0PackedRows4(weight, outs, q8, packed, scales, 0, rows)
+				batchQ8_0SDOTRows(weight, outs, q8, packed, scales, 0, rows)
 			}
 		})
 	}
