@@ -28,7 +28,9 @@ func printUsage(name string) {
 	fmt.Fprintf(os.Stderr, "Usage: %s [model.gguf|model-name|model-dir|hf:owner/repo:quant@revision] [options]\n", name)
 	fmt.Fprintf(os.Stderr, "       %s quantize <input.gguf> <output.gguf> <type> [--threads N]\n", name)
 	fmt.Fprintf(os.Stderr, "       %s ocr [options] <image|pdf>\n", name)
-	fmt.Fprintf(os.Stderr, "       %s timestral --model <dir|hf:repo> [--input <file|->]\n\n", name)
+	fmt.Fprintf(os.Stderr, "       %s timestral --model <dir|hf:repo> [--input <file|->]\n", name)
+	fmt.Fprintf(os.Stderr, "       %s shieldstral --model <gguf|hf:repo> --instruction TEXT --query TEXT [options]\n", name)
+	fmt.Fprintf(os.Stderr, "       %s fim --model FILE --prefix TEXT --suffix TEXT [options]\n\n", name)
 	fmt.Fprintln(os.Stderr, "If the model is omitted, the last successfully loaded local model is reused.")
 	fmt.Fprintln(os.Stderr, "Hugging Face: hf:owner/repo:Q4_K_M[@revision] downloads and reuses GGUFs from the HF cache.")
 	fmt.Fprintln(os.Stderr)
@@ -236,19 +238,20 @@ func main() {
 
 func run() error {
 	args := os.Args
+	commandCtx, stopCommand := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stopCommand()
 	if len(args) > 1 {
 		switch args[1] {
-		case "quantize", "ocr", "timestral":
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-			defer stop()
-			switch args[1] {
-			case "quantize":
-				return runQuantize(ctx, args[2:], os.Stderr)
-			case "ocr":
-				return runOCR(ctx, args[2:], os.Stdout, os.Stderr)
-			case "timestral":
-				return runTimestral(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
-			}
+		case "quantize":
+			return runQuantize(commandCtx, args[2:], os.Stderr)
+		case "ocr":
+			return runOCR(commandCtx, args[2:], os.Stdout, os.Stderr)
+		case "timestral":
+			return runTimestral(commandCtx, args[2:], os.Stdin, os.Stdout, os.Stderr)
+		case "shieldstral":
+			return runShieldstral(commandCtx, args[2:], os.Stdout, os.Stderr)
+		case "fim":
+			return runFIM(commandCtx, args[2:], os.Stdout, os.Stderr)
 		}
 	}
 	for _, arg := range args[1:] {
@@ -271,8 +274,6 @@ func run() error {
 		}
 		return writeEffectiveConfig(os.Stdout, cfg)
 	}
-	commandCtx, stopCommand := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stopCommand()
 	if cfg.hfList != "" {
 		return huggingface.ListGGUFContextWithOptions(commandCtx, cfg.hfList, os.Stdout, huggingface.Options{Offline: cfg.hfOffline})
 	}

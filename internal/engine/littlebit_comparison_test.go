@@ -38,7 +38,7 @@ func TestQwen3LittleBitComparison(t *testing.T) {
 	opts.MaxTokens, opts.SystemPrompt, opts.Seed = 16, "", 1
 	opts.Sampler.Temperature, opts.Sampler.TopK, opts.Sampler.RepeatPenalty = 0, 1, 1
 	const prompt = "Explain why the sky is blue, then name the physical effect in one short sentence."
-	promptIDs, _, err := r.renderMessagesForGeneration([]ChatMessage{UserMessage(prompt)}, opts.SystemPrompt, nil, "")
+	promptIDs, _, err := r.renderMessagesForGeneration([]ChatMessage{UserMessage(prompt)}, opts.SystemPrompt, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

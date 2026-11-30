@@ -129,6 +129,16 @@ func (r *Runner) renderMistralInstMessages(messages []ChatMessage, systemPrompt 
 			tokens = append(tokens, r.tok.EncodeWithoutBOS(toolsJSON)...)
 			tokens = r.mistralMarker("[/AVAILABLE_TOOLS]").appendTo(tokens)
 		}
+		if r.gguf != nil {
+			template, _ := r.gguf.GetString("tokenizer.chat_template")
+			if strings.Contains(template, "[MODEL_SETTINGS]") && strings.Contains(template, "[/MODEL_SETTINGS]") {
+				// Small 4's template places its default reasoning settings
+				// after the system and tool blocks and before the first turn.
+				tokens = r.mistralMarker("[MODEL_SETTINGS]").appendTo(tokens)
+				tokens = append(tokens, r.tok.EncodeWithoutBOS(`{"reasoning_effort": "none"}`)...)
+				tokens = r.mistralMarker("[/MODEL_SETTINGS]").appendTo(tokens)
+			}
+		}
 		r.putMistralPromptPrefix(cacheKey, tokens[prefixStart:], cacheEpoch)
 	}
 
@@ -168,44 +178,11 @@ func (r *Runner) renderMistralInstMessages(messages []ChatMessage, systemPrompt 
 				content = system + "\n\n" + content
 			}
 			tokens = instTok.appendTo(tokens)
-			if len(m.Images) > 0 {
-				// We already hold visionMu; calling HasVision here would take a
-				// recursive RLock and can deadlock when Close is waiting for its
-				// exclusive lease.
-				if r.vision == nil {
-					return nil, nil, true, fmt.Errorf("rendering message %d: message includes an image but no vision projector is loaded for this model", idx)
-				}
-				imgTok, ok1 := r.tok.SpecialID("[IMG]")
-				breakTok, ok2 := r.tok.SpecialID("[IMG_BREAK]")
-				endTok, ok3 := r.tok.SpecialID("[IMG_END]")
-				if !(ok1 && ok2 && ok3) {
-					return nil, nil, true, fmt.Errorf("rendering message %d: this model's vocabulary is missing the [IMG]/[IMG_BREAK]/[IMG_END] special tokens image content requires", idx)
-				}
-				// Mistral splices multiple images in one turn as independently
-				// encoded [IMG]...[IMG_END] blocks placed back to back (each image
-				// has its own [IMG_BREAK]-separated rows, but nothing separates one
-				// image's block from the next beyond that). encodeChatImage already
-				// treats every image as a self-contained unit, so looping here needs
-				// no change to the vision encoder itself.
-				for imgIdx, image := range m.Images {
-					embeds, mergedRows, mergedCols, err := r.encodeChatImage(image)
-					if err != nil {
-						return nil, nil, true, fmt.Errorf("rendering message %d image %d: %w", idx, imgIdx, err)
-					}
-					if imageEmbeds == nil {
-						imageEmbeds = make(map[int][]float32, (len(embeds)+mergedRows)*len(m.Images))
-					}
-					for row := 0; row < mergedRows; row++ {
-						for col := 0; col < mergedCols; col++ {
-							imageEmbeds[len(tokens)] = embeds[row*mergedCols+col]
-							tokens = append(tokens, imgTok)
-						}
-						if row < mergedRows-1 {
-							imageEmbeds[len(tokens)] = r.vision.ImgBreak
-							tokens = append(tokens, breakTok)
-						}
-					}
-					tokens = append(tokens, endTok)
+			for imgIdx, image := range m.Images {
+				var err error
+				tokens, imageEmbeds, err = r.appendMistralImageTokens(tokens, imageEmbeds, image)
+				if err != nil {
+					return nil, nil, true, fmt.Errorf("rendering message %d image %d: %w", idx, imgIdx, err)
 				}
 			}
 			tokens = append(tokens, r.tok.EncodeWithoutBOS(content)...)

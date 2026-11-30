@@ -99,7 +99,7 @@ func (r *Runner) PrepareChatContext(messages []ChatMessage, options GenerationOp
 func (r *Runner) prepareChatContext(messages []ChatMessage, options GenerationOptions, renderedTokens *[]uint32) ([]ChatMessage, ContextWindowInfo, error) {
 	if renderedTokens != nil {
 		*renderedTokens = nil
-		if options.FIMSuffix != "" {
+		if options.fimSuffix() != nil {
 			renderedTokens = nil
 		}
 		for _, message := range messages {
@@ -132,7 +132,7 @@ func (r *Runner) prepareChatContext(messages []ChatMessage, options GenerationOp
 		}
 		return messages, info, nil
 	}
-	if options.FIMSuffix != "" {
+	if options.fimSuffix() != nil {
 		return nil, info, fmt.Errorf("bounded context modes do not support FIM; use full context mode")
 	}
 

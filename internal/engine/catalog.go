@@ -670,9 +670,10 @@ func pixtralTextCatalogInfo(gguf *GGUFFile, supported, embedding bool) (dimensio
 	if gguf == nil || !supported || embedding {
 		return 0, false
 	}
-	dimension = ConfigFromGGUF(gguf).Dim
-	if dimension <= 0 {
-		return 0, false
+	config := ConfigFromGGUF(gguf)
+	dimension = config.Dim
+	if dimension <= 0 || deepSeek2Family(config.Arch) {
+		return dimension, false
 	}
 	tokenizer, err := TokenizerFromMetadata(gguf.Metadata)
 	if err != nil {

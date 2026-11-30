@@ -87,12 +87,11 @@ type GenerationOptions struct {
 	// FIMSuffix switches generation from ordinary chat completion to
 	// Mistral/Codestral fill-in-the-middle: the single message passed to
 	// GenerateChat (its Content, plain text, no chat template applied) is
-	// rendered as the FIM prefix and FIMSuffix as the suffix, in Codestral's
-	// native "[PREFIX]{prefix}[SUFFIX]{suffix}[MIDDLE]" control-token protocol
-	// (see renderCodestralFIM). Empty (the default) leaves ordinary chat
-	// rendering in effect. GenerateFIM/GenerateFIMStream set this for callers
-	// rather than requiring it to be threaded by hand.
+	// rendered as the FIM prefix and FIMSuffix as the suffix. An empty value
+	// defaults to ordinary chat. Call GenerateFIM for explicit FIM with an
+	// empty suffix.
 	FIMSuffix string
+	fim       bool
 	// ContextWindowMode controls whether an oversized chat history fails as it
 	// historically did (full, the zero-value behavior), is reduced to the
 	// newest complete turns before rendering (recent), or lexically condensed
@@ -130,6 +129,13 @@ func (o GenerationOptions) generationContext() context.Context {
 		return o.ctx
 	}
 	return context.Background()
+}
+
+func (o *GenerationOptions) fimSuffix() *string {
+	if o.fim || o.FIMSuffix != "" {
+		return &o.FIMSuffix
+	}
+	return nil
 }
 
 // WithContext returns a copy of the options bound to ctx, so generation is

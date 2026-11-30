@@ -251,8 +251,8 @@ func loadSparseMoEWeights(data []byte, dataOffset int, prefix string, cfg Config
 		return nil, err
 	}
 	if deepSeek2Family(cfg.Arch) {
-		if cfg.ExpertGatingFunc != 0 && cfg.ExpertGatingFunc != deepSeekExpertGatingSigmoid {
-			return nil, fmt.Errorf("%s: unsupported expert_gating_func=%d (supported: softmax=0, sigmoid/noaux=%d)", cfg.Arch, cfg.ExpertGatingFunc, deepSeekExpertGatingSigmoid)
+		if cfg.ExpertGatingFunc != 0 && cfg.ExpertGatingFunc != 1 && cfg.ExpertGatingFunc != deepSeekExpertGatingSigmoid {
+			return nil, fmt.Errorf("%s: unsupported expert_gating_func=%d (supported: default=0, softmax=1, sigmoid/noaux=%d)", cfg.Arch, cfg.ExpertGatingFunc, deepSeekExpertGatingSigmoid)
 		}
 		// DeepSeek/Kimi's correction bias is not a normal router bias: it is
 		// added after sigmoid only to rank candidates for top-k selection.

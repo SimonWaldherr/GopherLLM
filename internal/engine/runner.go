@@ -255,7 +255,7 @@ func (r *Runner) HasVision() bool {
 // Order is declaration order, grouped roughly by family; callers must not
 // depend on it.
 var supportedArchitectureList = []string{
-	"llama", "llama2", "llama3", "mistral", "mistral3", "ministral", "mixtral",
+	"llama", "llama2", "llama3", "mistral", "mistral3", "mistral4", "ministral", "mixtral",
 	"qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "deepseek2",
 	"kimi_k2", "phi3", "granite", "granitemoe", "exaone", "internlm2", "stablelm",
 	"gpt-oss", "gemma", "gemma2", "gemma3", "gemma4", "nemotron_h", "nemotron_h_moe",
@@ -403,6 +403,9 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 			return nil, fmt.Errorf("unsupported architecture: %s (hyperparameters found under %s.*); see gopherllm.SupportedArchitectures() or the README's Supported Architectures section for the full list", arch, hparamNS)
 		}
 		return nil, fmt.Errorf("unsupported architecture: %s; see gopherllm.SupportedArchitectures() or the README's Supported Architectures section for the full list", arch)
+	}
+	if deepSeek2Family(arch) && (len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "") {
+		return nil, fmt.Errorf("%s supports text inference only; remove the vision projector", arch)
 	}
 	tok, err := TokenizerFromMetadata(gguf.Metadata)
 	if err != nil {

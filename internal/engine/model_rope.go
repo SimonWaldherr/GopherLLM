@@ -194,7 +194,7 @@ func applyPreparedRope(vec []float32, headDim, nHeads, half, nCache int, sin, co
 
 func ropeInterleaved(arch string) bool {
 	switch arch {
-	case "llama", "llama2", "llama3", "mistral", "mistral3", "mixtral", "ministral", "smollm3", "internlm2",
+	case "llama", "llama2", "llama3", "mistral", "mistral3", "mistral4", "mixtral", "ministral", "smollm3", "internlm2",
 		"chatglm", "glm4", "gptj", "command-r", "minicpm", "granite", "granitemoe":
 		return true
 	default:

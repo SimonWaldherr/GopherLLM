@@ -261,6 +261,15 @@ func (t *Tokenizer) EncodeWithoutBOS(text string) []uint32 {
 	return t.encodeSentencePiece(text)
 }
 
+// EncodeContinuation encodes text without boundary tokens or the implicit
+// leading space used for standalone SentencePiece input.
+func (t *Tokenizer) EncodeContinuation(text string) []uint32 {
+	if t.Mode != TokenizerSentencePiece || text == "" {
+		return t.EncodeWithoutBOS(text)
+	}
+	return t.encodeSentencePieceText(text)
+}
+
 func (t *Tokenizer) decodeRaw(id uint32) string {
 	if int(id) < len(t.Vocab) {
 		return t.Vocab[id]
@@ -306,7 +315,11 @@ func (t *Tokenizer) SpecialID(token string) (uint32, bool) {
 }
 
 func (t *Tokenizer) encodeSentencePiece(text string) []uint32 {
-	processed := strings.ReplaceAll(" "+text, " ", "\u2581")
+	return t.encodeSentencePieceText(" " + text)
+}
+
+func (t *Tokenizer) encodeSentencePieceText(text string) []uint32 {
+	processed := strings.ReplaceAll(text, " ", "\u2581")
 	current := t.seedSentencePiece(processed)
 	if len(current) < 2 {
 		return current

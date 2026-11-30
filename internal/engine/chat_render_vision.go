@@ -6,7 +6,7 @@ import (
 )
 
 // renderMessagesForGeneration is renderMessages plus image-embedding and FIM
-// support. When no message carries images and fimSuffix is empty it is
+// support. When no message carries images and fimSuffix is nil it is
 // exactly renderMessages (nil map, nil error) — every existing caller
 // (context_window.go's token-budget calculations, tests) keeps calling the
 // plain renderMessages unchanged. Only the real generation entry point
@@ -18,12 +18,12 @@ import (
 // risking a silent fallback to a renderer that would just drop the image;
 // fimSuffix bypasses it just as completely, since fill-in-the-middle is not a
 // chat turn at all and no chat template (Mistral's included) applies to it.
-func (r *Runner) renderMessagesForGeneration(messages []ChatMessage, systemPrompt string, tools []ToolDefinition, fimSuffix string) ([]uint32, map[int][]float32, error) {
-	if fimSuffix != "" {
+func (r *Runner) renderMessagesForGeneration(messages []ChatMessage, systemPrompt string, tools []ToolDefinition, fimSuffix *string) ([]uint32, map[int][]float32, error) {
+	if fimSuffix != nil {
 		if len(messages) != 1 || messages[0].Role != ChatRoleUser || len(messages[0].Images) > 0 || len(messages[0].ToolCalls) > 0 {
 			return nil, nil, fmt.Errorf("FIM completion takes exactly one plain user message (the prefix), got %d messages", len(messages))
 		}
-		tokens, err := r.renderCodestralFIM(messages[0].Content, fimSuffix)
+		tokens, err := r.renderCodestralFIM(messages[0].Content, *fimSuffix)
 		return tokens, nil, err
 	}
 	hasImages := false
@@ -47,6 +47,38 @@ func (r *Runner) renderMessagesForGeneration(messages []ChatMessage, systemPromp
 		return nil, nil, fmt.Errorf("rendering message with image failed: this model's vocabulary is missing [INST]/[/INST]")
 	}
 	return tokens, embeds, nil
+}
+
+// appendMistralImageTokens appends an image block at the current prompt offset.
+// The caller holds visionMu for the lifetime of the vision encoder use.
+func (r *Runner) appendMistralImageTokens(tokens []uint32, imageEmbeds map[int][]float32, image ImageContent) ([]uint32, map[int][]float32, error) {
+	if r.vision == nil {
+		return nil, nil, fmt.Errorf("message includes an image but no vision projector is loaded for this model")
+	}
+	imgTok, hasImage := r.tok.SpecialID("[IMG]")
+	breakTok, hasBreak := r.tok.SpecialID("[IMG_BREAK]")
+	endTok, hasEnd := r.tok.SpecialID("[IMG_END]")
+	if !hasImage || !hasBreak || !hasEnd {
+		return nil, nil, fmt.Errorf("this model's vocabulary is missing the [IMG]/[IMG_BREAK]/[IMG_END] special tokens image content requires")
+	}
+	embeds, rows, cols, err := r.encodeChatImage(image)
+	if err != nil {
+		return nil, nil, err
+	}
+	if imageEmbeds == nil {
+		imageEmbeds = make(map[int][]float32, len(embeds)+rows-1)
+	}
+	for row := 0; row < rows; row++ {
+		for col := 0; col < cols; col++ {
+			imageEmbeds[len(tokens)] = embeds[row*cols+col]
+			tokens = append(tokens, imgTok)
+		}
+		if row < rows-1 {
+			imageEmbeds[len(tokens)] = r.vision.ImgBreak
+			tokens = append(tokens, breakTok)
+		}
+	}
+	return append(tokens, endTok), imageEmbeds, nil
 }
 
 // encodeChatImage decodes, preprocesses, and runs one image through the

@@ -810,14 +810,14 @@ func ClassifyCSV(ctx context.Context, model DecisionPredictor, in io.Reader, out
 	return engineimpl.ClassifyCSV(ctx, model, in, out, opts)
 }
 
-// MLAAttentionWeights is the DeepSeek-V2/V3/Kimi-K2 Multi-head Latent
+// MLAAttentionWeights is the DeepSeek2-style Multi-head Latent
 // Attention layout.  Q/K/V cache widths in Config are compressed widths; KB
 // absorbs the no-position Q projection into the cached KV latent and VB
 // expands the attended latent back into normal per-head values.
 type MLAAttentionWeights = engineimpl.MLAAttentionWeights
 
-// LoadDeepSeek2Model loads DeepSeek-V2/V3 MLA models, including all current
-// Kimi-K2 GGUFs. It deliberately rejects Metal: the existing Metal kernels
+// LoadDeepSeek2Model loads DeepSeek-V2/V3, Kimi K2 and Mistral Small 4 MLA
+// GGUFs. It deliberately rejects Metal: the existing Metal kernels
 // assume ordinary Q/K/V matrices and would otherwise silently bypass MLA's
 // latent compression/expansion math.
 func LoadDeepSeek2Model(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, useMetal bool, logw io.Writer, outOfCore ...bool) (Config, ModelWeights, error) {
@@ -2323,6 +2323,15 @@ func Sample(logits []float32, config SamplerConfig, rng *Rng, recent []uint32) u
 func SampleWithScratch(logits []float32, config SamplerConfig, rng *Rng, recent []uint32, candidates *[]TokenProb) uint32 {
 	return engineimpl.SampleWithScratch(logits, config, rng, recent, candidates)
 }
+
+// ShieldstralRequest asks a yes/no question about a document. Instruction
+// describes the moderation policy and Query specifies the condition to flag.
+// Document is the text to evaluate, or a caption following Image when present.
+type ShieldstralRequest = engineimpl.ShieldstralRequest
+
+// ShieldstralResult contains the model's normalized yes score. Flagged is
+// true when Score exceeds the request threshold.
+type ShieldstralResult = engineimpl.ShieldstralResult
 
 // SetNumThreads overrides the worker count used by the parallel matvec
 // dispatch (default GOMAXPROCS). The CLI's --threads flag calls this and sets

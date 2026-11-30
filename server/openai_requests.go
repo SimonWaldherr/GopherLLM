@@ -295,7 +295,7 @@ type OpenAICompletionRequest struct {
 	// as the suffix, matching OpenAI's own legacy /v1/completions "suffix"
 	// field so existing FIM-aware editor plugins work unmodified. Only
 	// Codestral-family checkpoints (those whose vocabulary carries dedicated
-	// [PREFIX]/[SUFFIX]/[MIDDLE] control tokens) can honor it — see
+	// [PREFIX] and [SUFFIX] control tokens) can honor it — see
 	// gopherllm.GenerationOptions.FIMSuffix.
 	Suffix *string `json:"suffix"`
 }

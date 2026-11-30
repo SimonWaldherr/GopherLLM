@@ -157,11 +157,16 @@ func defaultExpertWeightsNorm(arch string) bool {
 	}
 }
 
-// deepSeek2Family covers the GGUF architecture emitted for DeepSeek-V2/V3
-// and Kimi K2.  Official Kimi GGUF conversions declare `deepseek2`; the
-// kimi_k2 alias is accepted for converters which retain the HF model type.
+// deepSeek2Family identifies architectures with the DeepSeek2 MLA and
+// routed/shared expert tensor layout. Mistral Small 4 also uses this layout
+// with its own GGUF namespace and adjacent-pair RoPE.
 func deepSeek2Family(arch string) bool {
-	return arch == "deepseek2" || arch == "kimi_k2"
+	switch arch {
+	case "deepseek2", "kimi_k2", "mistral4":
+		return true
+	default:
+		return false
+	}
 }
 
 // usesUngatedSharedExpert reports architectures whose sparse-MoE layers have
@@ -452,9 +457,9 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 		FinalLogitSoftcap:         gguf.GetF32(p+".final_logit_softcapping", 0),
 		SWAPattern:                swaPattern(gguf, arch, p, int(gguf.GetU32(p+".block_count", 0))),
 	}
-	// Mistral 3's temperature schedule uses the original YaRN context length
-	// as its floor (llama.cpp's n_attn_temp_floor_scale).
-	cfg.AttentionTemperatureFloor = cfg.RopeOriginalContextLength
+	// Mistral 3 derives its temperature interval from YaRN. MLA exports
+	// may carry their own interval in attention.temperature_length.
+	cfg.AttentionTemperatureFloor = int(gguf.GetU32(p+".attention.temperature_length", uint32(cfg.RopeOriginalContextLength)))
 	if deepSeek2Family(arch) {
 		// The compact K/V cache is only valid when all MLA dimensions are
 		// present.  The tensor loader performs the stricter per-layer shape

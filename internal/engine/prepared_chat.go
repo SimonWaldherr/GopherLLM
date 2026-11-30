@@ -71,7 +71,7 @@ func (r *Runner) PrepareChatGeneration(messages []ChatMessage, options Generatio
 	if err := options.generationContext().Err(); err != nil {
 		return nil, err
 	}
-	if options.FIMSuffix != "" {
+	if options.fimSuffix() != nil {
 		return nil, nil
 	}
 	for _, message := range messages {

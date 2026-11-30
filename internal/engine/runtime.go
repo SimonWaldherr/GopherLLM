@@ -42,6 +42,7 @@ func (r *Runner) GenerateFIM(prefix, suffix string, options GenerationOptions) (
 // GenerateChatStream.
 func (r *Runner) GenerateFIMStream(prefix, suffix string, options GenerationOptions, onToken func(string)) (GenerationResult, error) {
 	options.FIMSuffix = suffix
+	options.fim = true
 	return r.GenerateChatStream([]ChatMessage{UserMessage(prefix)}, options, onToken)
 }
 
@@ -49,6 +50,7 @@ func (r *Runner) GenerateFIMStream(prefix, suffix string, options GenerationOpti
 // GenerateChatStreamUntil.
 func (r *Runner) GenerateFIMStreamUntil(prefix, suffix string, options GenerationOptions, onToken func(string) bool) (GenerationResult, error) {
 	options.FIMSuffix = suffix
+	options.fim = true
 	return r.GenerateChatStreamUntil([]ChatMessage{UserMessage(prefix)}, options, onToken)
 }
 
@@ -142,7 +144,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	}
 	var imageEmbeds map[int][]float32
 	if tokens == nil {
-		tokens, imageEmbeds, err = r.renderMessagesForGeneration(messages, options.SystemPrompt, options.ActiveTools(), options.FIMSuffix)
+		tokens, imageEmbeds, err = r.renderMessagesForGeneration(messages, options.SystemPrompt, options.ActiveTools(), options.fimSuffix())
 		if err != nil {
 			return GenerationResult{}, err
 		}
@@ -484,11 +486,16 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	defer func() { r.abortSpeculativeBlock(cache, buf) }()
 	buildResult := func() GenerationResult {
 		stats := GenerationStats{QueueTime: queueTime, PromptTokens: len(tokens), GeneratedTokens: len(generated), TTFT: ttft, PrefillTime: prefillTime, DecodeTime: time.Since(decodeStart), TotalTime: time.Since(totalStart), Speculation: speculation}
-		content, reasoning, calls := r.classifyOutput(output.String(), options.ActiveTools(), rng)
-		if options.JSONObject {
+		var content, reasoning string
+		var calls []ToolCall
+		switch {
+		case options.fimSuffix() != nil:
+			// Indentation and literal chat markers can be part of source code.
+			content = strings.ToValidUTF8(output.String(), "")
+		case options.JSONObject:
 			content = output.String()
-			reasoning = ""
-			calls = nil
+		default:
+			content, reasoning, calls = r.classifyOutput(output.String(), options.ActiveTools(), rng)
 		}
 		if len(calls) > 0 {
 			used := map[string]bool{}

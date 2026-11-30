@@ -6,7 +6,7 @@ import (
 	"math"
 )
 
-// MLAAttentionWeights is the DeepSeek-V2/V3/Kimi-K2 Multi-head Latent
+// MLAAttentionWeights is the DeepSeek2-style Multi-head Latent
 // Attention layout.  Q/K/V cache widths in Config are compressed widths; KB
 // absorbs the no-position Q projection into the cached KV latent and VB
 // expands the attended latent back into normal per-head values.
@@ -28,8 +28,8 @@ type MLAAttentionWeights struct {
 // sigmoid/noaux gate; unknown and older DeepSeek2 files use softmax.
 const deepSeekExpertGatingSigmoid = 2
 
-// LoadDeepSeek2Model loads DeepSeek-V2/V3 MLA models, including all current
-// Kimi-K2 GGUFs. It deliberately rejects Metal: the existing Metal kernels
+// LoadDeepSeek2Model loads DeepSeek-V2/V3, Kimi K2 and Mistral Small 4 MLA
+// GGUFs. It deliberately rejects Metal: the existing Metal kernels
 // assume ordinary Q/K/V matrices and would otherwise silently bypass MLA's
 // latent compression/expansion math.
 func LoadDeepSeek2Model(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, useMetal bool, logw io.Writer, outOfCore ...bool) (Config, ModelWeights, error) {
@@ -38,7 +38,7 @@ func LoadDeepSeek2Model(data []byte, gguf *GGUFFile, borrowQuantized, prepareQua
 	}
 	config := ConfigFromGGUF(gguf)
 	if !deepSeek2Family(config.Arch) {
-		return config, ModelWeights{}, fmt.Errorf("%s is not a DeepSeek2/Kimi architecture", config.Arch)
+		return config, ModelWeights{}, fmt.Errorf("%s does not use DeepSeek2-style MLA", config.Arch)
 	}
 	if useMetal {
 		return config, ModelWeights{}, fmt.Errorf("%s MLA attention does not support Metal yet; retry without --metal", config.Arch)
@@ -345,11 +345,12 @@ func forwardMLAAttentionInto(config Config, layer LayerWeights, layerIndex int, 
 
 	// RoPE applies only to the positional suffix of Q and K, never to the
 	// compressed KV latent/no-position Q subspaces.
+	interleaved := ropeInterleaved(config.Arch)
 	for h := range config.NHeads {
 		qOffset := h*config.MLAKeyDim + keyNope
-		applyPreparedRope(buf.Q[qOffset:qOffset+config.RopeDimensionCount], config.RopeDimensionCount, 1, ropeHalf, ropePairs, buf.RopeSin, buf.RopeCos, false)
+		applyPreparedRope(buf.Q[qOffset:qOffset+config.RopeDimensionCount], config.RopeDimensionCount, 1, ropeHalf, ropePairs, buf.RopeSin, buf.RopeCos, interleaved)
 	}
-	applyPreparedRope(buf.K[config.MLAKVLoRARank:cacheKeyDim], config.RopeDimensionCount, 1, ropeHalf, ropePairs, buf.RopeSin, buf.RopeCos, false)
+	applyPreparedRope(buf.K[config.MLAKVLoRARank:cacheKeyDim], config.RopeDimensionCount, 1, ropeHalf, ropePairs, buf.RopeSin, buf.RopeCos, interleaved)
 
 	// Absorb Wk_b into every no-position query. Expand from the end so writing
 	// the larger [kv_rank + rope] head layout cannot overwrite a not-yet-read
@@ -388,6 +389,7 @@ func forwardMLAAttentionInto(config Config, layer LayerWeights, layerIndex int, 
 		mscale := attnFactor * (1 + 0.1*logMultiplier*float32(math.Log(float64(config.RopeScalingFactor))))
 		scale *= mscale * mscale
 	}
+	scale *= attentionTemperatureAt(config, pos)
 	attendHeads := func(start, end int) {
 		for h := start; h < end; h++ {
 			qOffset := h * cacheKeyDim

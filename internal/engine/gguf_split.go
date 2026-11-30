@@ -21,7 +21,7 @@ package engine
 // what a single-file GGUF with these tensors would look like, at the cost of
 // one full copy of the model's weights into anonymous memory.
 //
-// OutOfCore and mmap-backed LittleBit and Inkling files keep the shards separate. A copy
+// OutOfCore and mmap-backed LittleBit, Inkling and Mistral Small 4 files keep the shards separate. A copy
 // makes the merging path unusable for very large models — a 400 GB checkpoint would
 // need 400 GB of RAM before the first token. Instead each shard keeps its own
 // mmap and every TensorInfo carries a view of the shard it lives in
@@ -235,16 +235,17 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 	// demand-paged residency rather than 400 GB of anonymous memory. This is
 	// the only way out-of-core is useful in practice — every model large
 	// enough to want it ships sharded.
-	arch, _ := byNo[0].gguf.GetString("general.architecture")
+	arch, _ := ResolveArchitecture(byNo[0].gguf)
 	inkling := arch == inklingArch
-	if options.OutOfCore || ((littleBit || inkling) && allMapped) {
+	borrowShards := littleBit || inkling || arch == "mistral4"
+	if options.OutOfCore || (borrowShards && allMapped) {
 		var shardedTensors []TensorInfo
 		var metadata map[string]MetaValue
 		var mappedBytes int64
 		for _, s := range byNo {
 			region := s.mmap.Bytes()[s.gguf.DataOffset:]
 			mappedBytes += int64(len(region))
-			if littleBit || inkling {
+			if borrowShards {
 				mappedBytes += int64(s.gguf.DataOffset)
 			}
 			for _, t := range s.gguf.Tensors {

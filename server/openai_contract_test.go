@@ -14,9 +14,8 @@ import (
 
 // /v1/completions' "suffix" field (OpenAI's legacy fill-in-the-middle shape)
 // must reach GenerationOptions.FIMSuffix and fail with a clear, client-facing
-// error on a checkpoint whose vocabulary has no Codestral [PREFIX]/[SUFFIX]/
-// [MIDDLE] control tokens, rather than silently completing as if "suffix" had
-// been ignored.
+// error on a checkpoint whose vocabulary has no Codestral [PREFIX] and
+// [SUFFIX] control tokens.
 func TestCompletionsSuffixRequestsFIMAndFailsClearlyWithoutInfillTokens(t *testing.T) {
 	r, err := gopherllm.RunnerFromGGUFBytes(buildTinyLlamaGGUF())
 	if err != nil {

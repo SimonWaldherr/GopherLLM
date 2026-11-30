@@ -13,14 +13,23 @@ import (
 // router plus its always-on shared expert. The dimensions are tiny, but retain
 // the distinct MLA query/key/value/cache dimensions of a real Kimi K2 GGUF.
 func buildTinyDeepSeek2GGUF(expertGroups uint32) []byte {
+	return buildTinyMLAGGUF("deepseek2", expertGroups)
+}
+
+func buildTinyMLAGGUF(arch string, expertGroups uint32) []byte {
 	const (
 		dim, heads, vocab = 8, 2, 16
 		qRank, kvRank     = 4, 3
-		rope, keyMLA      = 2, 4 // 2 no-position + 2 RoPE dimensions
 		valueMLA          = 2
 		hidden, expertFF  = 8, 4
 		experts, used     = 4, 2
 	)
+	rope, leadingDense, gating := 2, 1, deepSeekExpertGatingSigmoid
+	weightsScale := float32(2.827)
+	if arch == "mistral4" {
+		rope, leadingDense, gating, weightsScale = 4, 0, 0, 1
+	}
+	keyMLA := 2 + rope
 	if expertGroups == 0 {
 		expertGroups = 1
 	}
@@ -40,41 +49,51 @@ func buildTinyDeepSeek2GGUF(expertGroups uint32) []byte {
 		scores[i] = float32(0)
 	}
 	kvs := []ggufKV{
-		{"general.architecture", ggufStr, "deepseek2"},
-		{"general.name", ggufStr, "tiny-deepseek2"},
-		{"deepseek2.embedding_length", ggufU32, uint32(dim)},
-		{"deepseek2.block_count", ggufU32, uint32(2)},
-		{"deepseek2.attention.head_count", ggufU32, uint32(heads)},
-		{"deepseek2.attention.head_count_kv", ggufU32, uint32(1)},
+		{"general.architecture", ggufStr, arch},
+		{"general.name", ggufStr, "tiny-" + arch},
+		{arch + ".embedding_length", ggufU32, uint32(dim)},
+		{arch + ".block_count", ggufU32, uint32(2)},
+		{arch + ".attention.head_count", ggufU32, uint32(heads)},
+		{arch + ".attention.head_count_kv", ggufU32, uint32(1)},
 		// key/value_length are the compact cache widths, not MLA's expanded
 		// per-head Q/value widths.
-		{"deepseek2.attention.key_length", ggufU32, uint32(kvRank + rope)},
-		{"deepseek2.attention.value_length", ggufU32, uint32(kvRank)},
-		{"deepseek2.attention.q_lora_rank", ggufU32, uint32(qRank)},
-		{"deepseek2.attention.kv_lora_rank", ggufU32, uint32(kvRank)},
-		{"deepseek2.attention.key_length_mla", ggufU32, uint32(keyMLA)},
-		{"deepseek2.attention.value_length_mla", ggufU32, uint32(valueMLA)},
-		{"deepseek2.feed_forward_length", ggufU32, uint32(hidden)},
-		{"deepseek2.expert_feed_forward_length", ggufU32, uint32(expertFF)},
-		{"deepseek2.expert_count", ggufU32, uint32(experts)},
-		{"deepseek2.expert_used_count", ggufU32, uint32(used)},
-		{"deepseek2.expert_shared_count", ggufU32, uint32(1)},
-		{"deepseek2.expert_group_count", ggufU32, expertGroups},
-		{"deepseek2.expert_group_used_count", ggufU32, uint32(1)},
-		{"deepseek2.expert_gating_func", ggufU32, uint32(deepSeekExpertGatingSigmoid)},
-		{"deepseek2.expert_weights_norm", ggufBool, true},
-		{"deepseek2.expert_weights_scale", ggufF32, float32(2.827)},
-		{"deepseek2.leading_dense_block_count", ggufU32, uint32(1)},
-		{"deepseek2.context_length", ggufU32, uint32(32)},
-		{"deepseek2.attention.layer_norm_rms_epsilon", ggufF32, float32(1e-5)},
-		{"deepseek2.rope.freq_base", ggufF32, float32(10000)},
-		{"deepseek2.rope.dimension_count", ggufU32, uint32(rope)},
+		{arch + ".attention.key_length", ggufU32, uint32(kvRank + rope)},
+		{arch + ".attention.value_length", ggufU32, uint32(kvRank)},
+		{arch + ".attention.q_lora_rank", ggufU32, uint32(qRank)},
+		{arch + ".attention.kv_lora_rank", ggufU32, uint32(kvRank)},
+		{arch + ".attention.key_length_mla", ggufU32, uint32(keyMLA)},
+		{arch + ".attention.value_length_mla", ggufU32, uint32(valueMLA)},
+		{arch + ".feed_forward_length", ggufU32, uint32(hidden)},
+		{arch + ".expert_feed_forward_length", ggufU32, uint32(expertFF)},
+		{arch + ".expert_count", ggufU32, uint32(experts)},
+		{arch + ".expert_used_count", ggufU32, uint32(used)},
+		{arch + ".expert_shared_count", ggufU32, uint32(1)},
+		{arch + ".expert_group_count", ggufU32, expertGroups},
+		{arch + ".expert_group_used_count", ggufU32, uint32(1)},
+		{arch + ".expert_gating_func", ggufU32, uint32(gating)},
+		{arch + ".expert_weights_norm", ggufBool, true},
+		{arch + ".expert_weights_scale", ggufF32, weightsScale},
+		{arch + ".leading_dense_block_count", ggufU32, uint32(leadingDense)},
+		{arch + ".context_length", ggufU32, uint32(32)},
+		{arch + ".attention.layer_norm_rms_epsilon", ggufF32, float32(1e-5)},
+		{arch + ".rope.freq_base", ggufF32, float32(10000)},
+		{arch + ".rope.dimension_count", ggufU32, uint32(rope)},
 		{"tokenizer.ggml.model", ggufStr, "llama"},
 		{"tokenizer.ggml.tokens", ggufArr, ggufArray{ggufStr, tokens}},
 		{"tokenizer.ggml.scores", ggufArr, ggufArray{ggufF32, scores}},
 		{"tokenizer.ggml.bos_token_id", ggufU32, uint32(1)},
 		{"tokenizer.ggml.eos_token_id", ggufU32, uint32(2)},
 		{"tokenizer.ggml.add_bos_token", ggufBool, true},
+	}
+	if arch == "mistral4" {
+		kvs = append(kvs,
+			ggufKV{arch + ".attention.temperature_length", ggufU32, uint32(2)},
+			ggufKV{arch + ".attention.temperature_scale", ggufF32, float32(0.1)},
+			ggufKV{arch + ".rope.scaling.type", ggufStr, "yarn"},
+			ggufKV{arch + ".rope.scaling.factor", ggufF32, float32(4)},
+			ggufKV{arch + ".rope.scaling.original_context_length", ggufU32, uint32(8)},
+			ggufKV{arch + ".rope.scaling.yarn_log_multiplier", ggufF32, float32(0.1)},
+		)
 	}
 	f32t := func(name string, rows, cols, seed int) ggufTensor {
 		return ggufTensor{name: name, dims: []uint64{uint64(cols), uint64(rows)}, dtype: GGMLTypeF32, data: f32Bytes(smallWeights(rows*cols, seed))}
@@ -104,7 +123,7 @@ func buildTinyDeepSeek2GGUF(expertGroups uint32) []byte {
 			f32t(prefix+"attn_output.weight", dim, heads*valueMLA, 60+layer),
 			vec(prefix+"ffn_norm.weight", dim),
 		)
-		if layer == 0 {
+		if layer < leadingDense {
 			tensors = append(tensors,
 				f32t(prefix+"ffn_gate.weight", hidden, dim, 70),
 				f32t(prefix+"ffn_up.weight", hidden, dim, 71),
@@ -112,11 +131,17 @@ func buildTinyDeepSeek2GGUF(expertGroups uint32) []byte {
 			)
 			continue
 		}
+		if arch == "mistral4" {
+			tensors = append(tensors, expert(prefix+"ffn_gate_up_exps.weight", dim, 2*expertFF, experts, 81+layer))
+		} else {
+			tensors = append(tensors,
+				vec(prefix+"exp_probs_b.bias", experts),
+				expert(prefix+"ffn_gate_exps.weight", dim, expertFF, experts, 81),
+				expert(prefix+"ffn_up_exps.weight", dim, expertFF, experts, 82),
+			)
+		}
 		tensors = append(tensors,
 			f32t(prefix+"ffn_gate_inp.weight", experts, dim, 80),
-			vec(prefix+"exp_probs_b.bias", experts),
-			expert(prefix+"ffn_gate_exps.weight", dim, expertFF, experts, 81),
-			expert(prefix+"ffn_up_exps.weight", dim, expertFF, experts, 82),
 			expert(prefix+"ffn_down_exps.weight", expertFF, dim, experts, 83),
 			f32t(prefix+"ffn_gate_shexp.weight", expertFF, dim, 84),
 			f32t(prefix+"ffn_up_shexp.weight", expertFF, dim, 85),

@@ -33,7 +33,7 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 	}
 	config := ConfigFromGGUF(gguf)
 	if deepSeek2Family(config.Arch) {
-		// DeepSeek-V2/V3 and Kimi-K2 use MLA rather than the ordinary
+		// DeepSeek-V2/V3, Kimi K2 and Mistral Small 4 use MLA rather than the ordinary
 		// Q/K/V matrices below.  Keep their loader isolated so an incomplete
 		// MLA checkpoint cannot accidentally fall through to a plausible but
 		// mathematically wrong GQA graph.
