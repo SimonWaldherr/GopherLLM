@@ -16,7 +16,7 @@ func TestClipstralMetalSegmentedAttention(t *testing.T) {
 	if !MetalAvailable() {
 		t.Skip("Metal unavailable")
 	}
-	c := clipstralTowerConfig{dim: 128, heads: 1, headDim: 128, hidden: 128, layers: 1, eps: 1e-5, theta: 10000}
+	c := clipstralTowerConfig{dim: 128, heads: 1, headDim: 128, hidden: 128, layers: 2, eps: 1e-5, theta: 10000}
 	for _, kind := range []GGMLType{GGMLTypeBF16, GGMLTypeQ8_0} {
 		t.Run(kind.String(), func(t *testing.T) {
 			var raw []byte
@@ -49,7 +49,7 @@ func TestClipstralMetalSegmentedAttention(t *testing.T) {
 				norm[i] = 0.8 + 0.002*float32(i)
 			}
 			b := clipstralBlock{norm: norm, ffnNorm: norm, q: matrix, k: matrix, v: matrix, o: matrix, gate: matrix, up: matrix, down: matrix}
-			cpu := clipstralTower{config: c, blocks: []clipstralBlock{b}}
+			cpu := clipstralTower{config: c, blocks: []clipstralBlock{b, b}}
 			gpu, err := newClipstralMetal(c, false, func(int) ([7]Weight, []float32) {
 				return [7]Weight{b.q, b.k, b.v, b.o, b.gate, b.up, b.down}, flattenClipstralVectors(b.norm, b.ffnNorm)
 			})
@@ -57,7 +57,7 @@ func TestClipstralMetalSegmentedAttention(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(gpu.close)
-			const n = 72 // Two complete key tiles and an eight-row tail.
+			const n = 136 // Complete query tiles plus a partial key tile.
 			s := new(clipstralScratch)
 			var input clipstralBatch
 			input.resize(2*n, c.dim)
@@ -88,7 +88,7 @@ func TestClipstralMetalSegmentedAttention(t *testing.T) {
 			}
 			copy(input.flat, original)
 			copy(want, original)
-			ends := []uint32{7, 29, 2 * n}
+			ends := []uint32{1, 29, 2 * n}
 			first := 0
 			for _, end := range ends {
 				n := int(end) - first
@@ -111,6 +111,21 @@ func TestClipstralMetalSegmentedAttention(t *testing.T) {
 				}
 			}
 
+			// Reuse the same graph with a long single sequence and a
+			// partial query tile after writing the packed position map.
+			lastStart := int(ends[1])
+			var single clipstralBatch
+			single.resize(2*n-lastStart, c.dim)
+			copy(single.flat, original[lastStart*c.dim:])
+			if ok, err := gpu.forward(t.Context(), c, &single, rope, true); !ok || err != nil {
+				t.Fatalf("Metal single forward used %v: %v", ok, err)
+			}
+			for i, v := range single.flat {
+				expected := want[lastStart*c.dim+i]
+				if !finite32(v) || abs32(v-expected) > 5e-5 {
+					t.Fatalf("single position %d channel %d: Metal %.8f CPU %.8f", i/c.dim, i%c.dim, v, expected)
+				}
+			}
 		})
 	}
 }

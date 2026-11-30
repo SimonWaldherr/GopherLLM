@@ -7,6 +7,7 @@ using namespace metal;
 struct EncoderNorm {
     uint dim, flags;
     float eps;
+    uint eosOffset;
 };
 
 // The optional update and its bias are added before normalization. x and
@@ -14,10 +15,12 @@ struct EncoderNorm {
 kernel void encoder_norm(device float* x [[buffer(0)]], const device float* update [[buffer(1)]],
     const device float* update_bias [[buffer(2)]], const device float* weight [[buffer(3)]],
     const device float* bias [[buffer(4)]], device float* normalized [[buffer(5)]],
-    constant EncoderNorm& p [[buffer(6)]], uint row [[threadgroup_position_in_grid]],
+    constant EncoderNorm& p [[buffer(6)]], const device uint* positions [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
     uint simd [[simdgroup_index_in_threadgroup]]) {
-    x += ulong(row) * p.dim;
+    uint original = p.eosOffset == 0 ? row : positions[p.eosOffset + row];
+    x += ulong(original) * p.dim;
     update += ulong(row) * p.dim;
     bool add = (p.flags & 1) != 0, affine = (p.flags & 2) != 0;
     float sum = 0, squares = 0;
@@ -44,45 +47,68 @@ kernel void encoder_norm(device float* x [[buffer(0)]], const device float* upda
 }
 
 struct EncoderShape { uint dim, flags; };
-struct EncoderRotary { uint dim, flags, sequence; };
+struct EncoderRotary { uint dim, affine, sequence, queries, eosOffset; };
+
+struct EncoderGather { uint dim, eosOffset; };
+
+kernel void encoder_gather_eos(const device float* input [[buffer(0)]], device float* output [[buffer(1)]],
+    const device uint* positions [[buffer(2)]], constant EncoderGather& p [[buffer(3)]],
+    uint2 pos [[thread_position_in_grid]]) {
+    uint row = positions[p.eosOffset + pos.y];
+    output[ulong(pos.y)*p.dim + pos.x] = input[ulong(row)*p.dim + pos.x];
+}
 
 kernel void encoder_rotary(device float* q [[buffer(0)]], device float* k [[buffer(1)]],
     device float* v [[buffer(2)]], const device float2* phase [[buffer(3)]],
     const device float* qb [[buffer(4)]], const device float* kb [[buffer(5)]],
     const device float* vb [[buffer(6)]], constant EncoderRotary& p [[buffer(7)]], const device uint* starts [[buffer(8)]],
     uint2 pos [[thread_position_in_grid]]) {
-    bool temporal = p.flags != 0;
+    bool temporal = p.affine != 0;
     uint head = pos.x / 64, j = pos.x % 64;
     ulong base = ulong(pos.y) * p.dim + head * 128;
     uint a = temporal ? j : 2*j, b = temporal ? j+64 : 2*j+1;
     uint local = p.sequence == 0 ? pos.y - starts[pos.y] : pos.y % p.sequence;
     float2 cs = phase[ulong(local) * 64 + j];
-    float2 qr(q[base+a], q[base+b]), kr(k[base+a], k[base+b]);
+    float2 kr(k[base+a], k[base+b]);
     if (temporal) {
         uint off = head * 128;
-        qr += float2(qb[off+a], qb[off+b]);
         kr += float2(kb[off+a], kb[off+b]);
         v[base+a] += vb[off+a];
         v[base+b] += vb[off+b];
     }
-    q[base+a] = qr.x*cs.x - qr.y*cs.y;
-    q[base+b] = qr.x*cs.y + qr.y*cs.x;
     k[base+a] = kr.x*cs.x - kr.y*cs.y;
     k[base+b] = kr.x*cs.y + kr.y*cs.x;
+    if (pos.y < p.queries) {
+        float2 qr(q[base+a], q[base+b]);
+        if (temporal) {
+            uint off = head * 128;
+            qr += float2(qb[off+a], qb[off+b]);
+        }
+        float2 queryPhase = cs;
+        if (p.eosOffset != 0) {
+            uint row = starts[p.eosOffset + pos.y];
+            uint queryLocal = p.sequence == 0 ? row - starts[row] : row % p.sequence;
+            queryPhase = phase[ulong(queryLocal)*64 + j];
+        }
+        q[base+a] = qr.x*queryPhase.x - qr.y*queryPhase.y;
+        q[base+b] = qr.x*queryPhase.y + qr.y*queryPhase.x;
+    }
 }
 
-struct EncoderAttention { uint dim, sequence, causal; };
+struct EncoderAttention { uint dim, sequence, causal, eosOffset, queryOffset; };
 
 kernel void encoder_attention(const device float* q [[buffer(0)]], const device float* k [[buffer(1)]],
     const device float* v [[buffer(2)]], device float* out [[buffer(3)]],
     constant EncoderAttention& p [[buffer(4)]], const device uint* starts [[buffer(5)]], uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]]) {
-    uint first = p.sequence == 0 ? starts[group.x] : (group.x / p.sequence) * p.sequence;
-    uint keys = p.causal != 0 ? (group.x - first) + 1 : p.sequence;
+    uint queryRow = p.queryOffset + group.x;
+    uint row = p.eosOffset == 0 ? queryRow : starts[p.eosOffset + queryRow];
+    uint first = p.sequence == 0 ? starts[row] : (row / p.sequence) * p.sequence;
+    uint keys = p.causal != 0 ? (row - first) + 1 : p.sequence;
     uint parts = keys < 32 ? 1 : 4;
     uint begin = first + keys * simd / parts, end = first + keys * (simd + 1) / parts;
     ulong offset = group.y * 128 + lane * 4;
-    float4 query = *reinterpret_cast<const device float4*>(q + ulong(group.x)*p.dim + offset);
+    float4 query = *reinterpret_cast<const device float4*>(q + ulong(queryRow)*p.dim + offset);
     float m = -INFINITY, sum = 0;
     float4 total = 0;
     if (simd < parts) {
@@ -110,11 +136,13 @@ kernel void encoder_attention(const device float* q [[buffer(0)]], const device 
             sum += stats[j].y * factor;
             total += values[j][lane] * factor;
         }
-        *reinterpret_cast<device float4*>(out + ulong(group.x)*p.dim + offset) = total/sum;
+        *reinterpret_cast<device float4*>(out + ulong(queryRow)*p.dim + offset) = total/sum;
     }
 }
 
 #ifdef ENCODER_MATRIX_ATTENTION
+constant bool causal_tile [[function_constant(0)]];
+
 // Eight queries share a streaming tile of up to 32 keys and values. The
 // unnormalized output and the softmax denominator use the same running max.
 // The dispatcher guarantees complete eight-row groups within each sequence.
@@ -125,6 +153,8 @@ kernel void encoder_attention_tiled(const device float* q [[buffer(0)]], const d
     uint simd [[simdgroup_index_in_threadgroup]]) {
     uint queryRow = group.x * 8, head = group.y * 128;
     uint first = (queryRow / p.sequence) * p.sequence;
+    uint queryLocal = queryRow - first;
+    uint keysInPrefix = causal_tile ? queryLocal + 8 : p.sequence;
     q += ulong(queryRow)*p.dim + head;
     k += ulong(first)*p.dim + head;
     v += ulong(first)*p.dim + head;
@@ -135,8 +165,8 @@ kernel void encoder_attention_tiled(const device float* q [[buffer(0)]], const d
     float rowMax[2] = {-INFINITY, -INFINITY};
     float rowSum[2] = {0, 0};
     float acc[8] = {};
-    for (uint tile = 0; tile < p.sequence; tile += 32) {
-        uint count = min(p.sequence - tile, 32u);
+    for (uint tile = 0; tile < keysInPrefix; tile += 32) {
+        uint count = min(keysInPrefix - tile, 32u);
         if (simd * 8 < count) {
             simdgroup_float8x8 scores(0.0f);
             const device float* key = k + ulong(tile + simd*8)*p.dim;
@@ -152,7 +182,8 @@ kernel void encoder_attention_tiled(const device float* q [[buffer(0)]], const d
 
         for (uint i = 0; i < 2; ++i) {
             uint row = simd + 4*i;
-            float score = lane < count ? weights[row][lane] * 0.08838834765f : -INFINITY;
+            bool visible = lane < count && (!causal_tile || tile + lane <= queryLocal + row);
+            float score = visible ? weights[row][lane] * 0.08838834765f : -INFINITY;
             float next = max(rowMax[i], simd_max(score));
             float scale = fast::exp(rowMax[i] - next);
             float prob = fast::exp(score - next);
@@ -214,11 +245,15 @@ kernel void encoder_activate(device float* hidden [[buffer(0)]], const device fl
     hidden[i] = p.flags != 0 ? encoder_gelu(x + bias[pos.x]) : (x / (1.0f + fast::exp(-x))) * up[i];
 }
 
+struct EncoderResidual { uint dim, affine, eosOffset; };
+
 kernel void encoder_residual(device float* x [[buffer(0)]], const device float* delta [[buffer(1)]],
-    const device float* bias [[buffer(2)]], constant EncoderShape& p [[buffer(3)]],
+    const device float* bias [[buffer(2)]], constant EncoderResidual& p [[buffer(3)]],
+    const device uint* positions [[buffer(4)]],
     uint2 pos [[thread_position_in_grid]]) {
+    uint row = p.eosOffset == 0 ? pos.y : positions[p.eosOffset + pos.y];
     ulong i = ulong(pos.y) * p.dim + pos.x;
-    x[i] += delta[i] + (p.flags != 0 ? bias[pos.x] : 0.0f);
+    x[ulong(row)*p.dim + pos.x] += delta[i] + (p.affine != 0 ? bias[pos.x] : 0.0f);
 }
 
 kernel void encoder_bf16_vector(const device ushort* weights [[buffer(0)]], const device float* x [[buffer(1)]],

@@ -37,8 +37,9 @@ different checkpoints or activation precision. The text batch API packs
 causal sequences without padding. Each sequence starts its own RoPE
 positions, attends within its own prefix, and pools its first EOS token.
 Shared matrix projections run in chunks of up to 128 token rows. Longer
-inputs use a dedicated pass. The final CPU block computes only the EOS
-queries and keeps the full prefix keys and values for each sequence.
+inputs use a dedicated pass. The final text block on CPU and Metal
+computes only the EOS queries and keeps the full prefix keys and values
+for each sequence.
 Results preserve the caller's order.
 
 To serve multimodal requests, set `server.HandlerOptions.ClipstralModel` on
@@ -187,8 +188,8 @@ On Apple7 and newer GPU families, bidirectional attention uses SIMD matrix
 instructions for supported vision and temporal sequence lengths. Eight
 queries share up to 32 keys and values per tile. The kernel applies the
 softmax maximum and denominator online and keeps partial scores inside the
-threadgroup. Sequences shorter than 64 rows, lengths indivisible by eight,
-and causal text use the original attention kernel.
+threadgroup. Vision and temporal sequences use these tiles from 64 rows
+when the sequence length is divisible by eight.
 [FlashAttention](https://arxiv.org/abs/2205.14135) ·
 [Metal GPU family features](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
 
@@ -212,6 +213,84 @@ With Metal validation enabled, both formats matched all three upstream
 retrieval decisions. The minimum embedding cosine was 0.99999994 for
 BF16 and 0.99981779 for Q8_0. The synthetic CPU comparison exercises
 independent frame segments and an eight-row key tail.
+
+## Text attention on Metal
+
+The final text block gathers just the EOS inputs for the query projection.
+Attention, the output projection, and the FFN then run on those compact
+rows. Keys and values still cover the whole input, and each EOS query uses
+its original RoPE position and causal prefix. The graph writes the
+results back at the original EOS positions.
+
+Single sequences of at least 128 tokens can also use SIMD matrix
+attention in the earlier text blocks on Apple7 and newer GPU families.
+The kernel skips key tiles past the query tile and masks future keys
+within that tile. A per-query kernel handles the final incomplete group
+of eight. Packed sequences keep their existing attention dispatch.
+
+Serial ABBA comparisons on the M2 Max used the official model with BF16
+or Q8_0 weights and FP32 activations. Each setting was measured in four
+rounds after a warm-up. For EOS compaction each round timed eight calls.
+The longer text batch used three captions of 33, 41 and 49 tokens.
+
+| Input | BF16, full → compact | Q8_0, full → compact |
+| --- | ---: | ---: |
+| One short text | 11.40 → 11.00 ms | 17.55 → 15.76 ms |
+| Nine short texts | 23.43 → 23.18 ms | 25.32 → 24.28 ms |
+| Three longer texts | 29.47 → 27.95 ms | 30.03 → 29.08 ms |
+
+The separate causal tiling comparison used EOS compaction in both
+builds and timed four calls per round. Inputs repeated the sentence
+`The market opens before sunrise.` 43 or 151 times, with spaces between
+sentences. The table reports median latency per embedding.
+
+| Input tokens | BF16, per-query → tiled | Q8_0, per-query → tiled |
+| --- | ---: | ---: |
+| 303 | 61.22 → 58.85 ms | 62.61 → 59.10 ms |
+| 1,059 | 230.88 → 190.84 ms | 233.14 → 194.31 ms |
+
+A separate run near the cutoff gave 31.37 → 30.88 ms for BF16 and
+32.49 → 32.04 ms for Q8_0. The sample ranges overlapped on the
+224-pixel image and four-frame video controls.
+
+On the 1,059-token input, cosine similarity to the upstream PyTorch
+embedding was 1.00000000 for BF16 at the reported precision and
+0.99994612 for Q8_0. Both formats agreed on the three retrieval
+decisions. The synthetic Metal test covers the mixed-length packed
+position map and the partial causal tile, and checks that only EOS
+rows are copied back.
+
+## Local comparison with Nomic and Granite
+
+These are median warm request latencies on the M2 Max with eight CPU
+threads. Two serial runs in reverse model order contributed five calls
+per model, backend, and workload. The short input was the English backup
+query from the [multilingual retrieval fixture](../coreml/retrieval_darwin_test.go).
+The longer input repeated `The market opens before sunrise.` 32 times.
+The batch used the fixture's eight queries. Nomic used its
+`search_query:` and `search_document:` prefixes.
+
+| Model and backend | Short query | Longer text | Eight queries |
+| --- | ---: | ---: | ---: |
+| Clipstral BF16, Metal | 20.1 ms | 48.1 ms | 28.5 ms |
+| Clipstral Q8_0, Metal | 23.1 ms | 48.2 ms | 28.9 ms |
+| Clipstral Q8_0, CPU dynamic INT8 | 29.8 ms | 468.7 ms | 216.9 ms |
+| Nomic Embed Text v1.5 Q4_K_M, CPU | 20.4 ms | 117.8 ms | 216.3 ms |
+| Nomic Embed Text v1.5 Q4_K_M, Metal enabled | 22.0 ms | 136.4 ms | 238.3 ms |
+| Granite Embedding 278M Multilingual Q4_K_M, CPU | 26.4 ms | 150.1 ms | 255.4 ms |
+| Granite Embedding 278M Multilingual Q4_K_M, Metal enabled | 23.2 ms | 160.6 ms | 234.1 ms |
+
+The longer input occupied 226 tokens in Clipstral, 198 in Nomic, and
+257 in Granite. Clipstral packs multiple texts into shared GPU
+projections. The BERT runner executes each item in sequence under a
+shared model lease. Granite's separate Core ML export uses a different
+execution path and was measured in a [separate comparison](../benchmarks/coreml/README.md#m2-max-results-2026-10-24).
+
+Against manually assigned relevance labels for the fixture's 12
+documents, Granite placed the expected document first for eight of
+eight queries, Clipstral for seven, and Nomic for six. The missed
+documents also fell outside the top three. The scores describe this
+small fixture and the tested checkpoints.
 
 ## Warm throughput on the M2 Max
 

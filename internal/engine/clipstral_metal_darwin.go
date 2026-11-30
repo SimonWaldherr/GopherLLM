@@ -81,7 +81,7 @@ func (g clipstralMetalGraph) maxRows(c clipstralTowerConfig, affine bool) int {
 		gate = 1
 	}
 	const budget = 256 << 20
-	return min(clipstralMaxTokens, budget/4/(6*c.dim+gate*c.hidden+c.headDim+1))
+	return min(clipstralMaxTokens, budget/4/(6*c.dim+gate*c.hidden+c.headDim+2))
 }
 
 func (g clipstralMetalGraph) forward(ctx context.Context, c clipstralTowerConfig, x *clipstralBatch, rope clipstralRoPE, causal bool) (bool, error) {
