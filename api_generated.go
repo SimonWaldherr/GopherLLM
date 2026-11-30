@@ -2536,6 +2536,23 @@ func WithJSONObject() GenOption {
 	return engineimpl.WithJSONObject()
 }
 
+// TimestralRequest forecasts the rows of one series jointly. Context and
+// past covariates have T values per row. Known covariates extend through the
+// forecast horizon. NaN marks a missing value in any numeric input row.
+type TimestralRequest = engineimpl.TimestralRequest
+
+// TimestralForecast contains target rows, time steps, and quantiles in that order.
+type TimestralForecast = engineimpl.TimestralForecast
+
+// TimestralModel owns the weights of a native CPU time-series forecaster.
+// A loaded model can be reused by independent forecast calls.
+type TimestralModel = engineimpl.TimestralModel
+
+// OpenTimestral loads Mistral's config.json and model.safetensors from dir.
+func OpenTimestral(dir string) (*TimestralModel, error) {
+	return engineimpl.OpenTimestral(dir)
+}
+
 type TokenizerMode = engineimpl.TokenizerMode
 
 type Pair = engineimpl.Pair

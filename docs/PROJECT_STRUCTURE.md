@@ -21,6 +21,7 @@ Independent implementation details have their own packages below `internal/`.
 | `coreml/`, `internal/coreml/` | Optional embedding adapter and native Core ML runtime; `internal/engine/coreml_ffn*.go` attaches experimental prefill FFNs (`coreml` build tag) |
 | `agentos/` | Sandboxed command execution for agent tools |
 | `huggingface/` | Hub search, download and `hf:` model resolution (kept out of the root package so it does not pull in `net/http`) |
+| `ocr/applevision/`, `ocr/mistral/` | On-device macOS OCR and opt-in Mistral OCR API client |
 | `voiceweb/` | Browser audio-capture worklet shared by web UIs |
 | `cmd/` | Executables: the `gopherllm` CLI, wasm build, evaluation, speech and YOLO tools, the synthetic test model writer, Hestia |
 | `examples/` | Small runnable programs, including the SwiftUI demo in `examples/ios/` |

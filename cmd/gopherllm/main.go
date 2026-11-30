@@ -26,7 +26,9 @@ import (
 func printUsage(name string) {
 	fmt.Fprintf(os.Stderr, "gopherllm %s\n\n", gopherllm.Version)
 	fmt.Fprintf(os.Stderr, "Usage: %s [model.gguf|model-name|model-dir|hf:owner/repo:quant@revision] [options]\n", name)
-	fmt.Fprintf(os.Stderr, "       %s quantize <input.gguf> <output.gguf> <type> [--threads N]\n\n", name)
+	fmt.Fprintf(os.Stderr, "       %s quantize <input.gguf> <output.gguf> <type> [--threads N]\n", name)
+	fmt.Fprintf(os.Stderr, "       %s ocr [options] <image|pdf>\n", name)
+	fmt.Fprintf(os.Stderr, "       %s timestral --model <dir|hf:repo> [--input <file|->]\n\n", name)
 	fmt.Fprintln(os.Stderr, "If the model is omitted, the last successfully loaded local model is reused.")
 	fmt.Fprintln(os.Stderr, "Hugging Face: hf:owner/repo:Q4_K_M[@revision] downloads and reuses GGUFs from the HF cache.")
 	fmt.Fprintln(os.Stderr)
@@ -234,10 +236,20 @@ func main() {
 
 func run() error {
 	args := os.Args
-	if len(args) > 1 && args[1] == "quantize" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		return runQuantize(ctx, args[2:], os.Stderr)
+	if len(args) > 1 {
+		switch args[1] {
+		case "quantize", "ocr", "timestral":
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+			defer stop()
+			switch args[1] {
+			case "quantize":
+				return runQuantize(ctx, args[2:], os.Stderr)
+			case "ocr":
+				return runOCR(ctx, args[2:], os.Stdout, os.Stderr)
+			case "timestral":
+				return runTimestral(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
+			}
+		}
 	}
 	for _, arg := range args[1:] {
 		if arg == "--help" || arg == "-h" {

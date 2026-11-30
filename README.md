@@ -128,6 +128,11 @@ and optionally runs Ministral for task suggestions and row explanations.
   [Model setup and commands](docs/phonon.md).
 - Native Whisper transcription of 16 kHz clips with GGML F16/F32 weights.
   [CLI and Go usage](docs/generation.md#whisper-transcription).
+- OCR for images and PDFs through on-device Apple Vision on macOS, with an
+  opt-in Mistral OCR 4.1 API client for document layout and tables.
+  [CLI and Go usage](docs/ocr.md).
+- Native Timestral probabilistic time-series forecasting from local
+  safetensors checkpoints. [CLI and Go usage](docs/timestral.md).
 - [Gopher Voice demo](examples/voice-assistant/README.md) for local spoken
   conversations with Ministral and Phonon, Voxtral or Whisper.
 - Native German MMS/VITS speech synthesis to WAV, Qwen-Image-2.1/Turbo and
