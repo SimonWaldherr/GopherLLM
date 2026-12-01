@@ -159,6 +159,7 @@ type AutoTuneResult struct {
 	Threads               int  `json:"threads"`
 	Q8Activations         bool `json:"q8_activations"`
 	KVCacheF16            bool `json:"kv_cache_f16"`
+	KVCacheF16Auto        bool `json:"kv_cache_f16_auto,omitempty"` // Runner selects the cache format for each request
 	OversubscribeDispatch bool `json:"oversubscribe_dispatch"`
 	PrefillChunk          int  `json:"prefill_chunk"`
 	// MetalDenseRows is the calibrated number of independent SIMD groups per
@@ -213,7 +214,9 @@ func (r AutoTuneResult) Apply() {
 		runtime.GOMAXPROCS(r.Threads)
 	}
 	setQ8Activations(r.Q8Activations)
-	setKVF16(r.KVCacheF16)
+	if !r.KVCacheF16Auto && kvF16Setting() == "" {
+		setKVF16(r.KVCacheF16)
+	}
 	oversubscribeDispatch.Store(r.OversubscribeDispatch)
 	SetPrefillChunk(r.PrefillChunk)
 	setMetalDenseRows(r.MetalDenseRows)
@@ -221,8 +224,12 @@ func (r AutoTuneResult) Apply() {
 
 // SettingsLine renders the chosen settings as one line.
 func (r AutoTuneResult) SettingsLine() string {
+	kv := fmt.Sprint(r.KVCacheF16)
+	if r.KVCacheF16Auto {
+		kv = "auto"
+	}
 	line := fmt.Sprintf("threads=%d q8-activations=%v kv-f16=%v oversubscribe=%v prefill-chunk=%d",
-		r.Threads, r.Q8Activations, r.KVCacheF16, r.OversubscribeDispatch, r.PrefillChunk)
+		r.Threads, r.Q8Activations, kv, r.OversubscribeDispatch, r.PrefillChunk)
 	if r.MetalDenseRows > 0 {
 		line += fmt.Sprintf(" metal-dense-rows=%d", r.MetalDenseRows)
 	}
@@ -364,7 +371,11 @@ func (t *autoTuner) measureDecode() float64 {
 // the same length so that toggling knobs does not also churn the KV cache
 // allocation between samples.
 func (t *autoTuner) workspace() (*KVCache, *DecodeBuffer) {
-	return t.r.generationWorkspace(t.opts.Context + t.opts.DecodeSteps + maxProbePrefillChunk + 4)
+	return t.r.generationWorkspace(t.workspaceLen())
+}
+
+func (t *autoTuner) workspaceLen() int {
+	return t.opts.Context + t.opts.DecodeSteps + maxProbePrefillChunk + 4
 }
 
 // maxProbePrefillChunk is the largest prefill chunk the tuner tries.
@@ -388,6 +399,7 @@ func (r *Runner) AutoTune(opts AutoTuneOptions) (AutoTuneResult, error) {
 	// change its f16 representation. A chat prefix must be rebuilt afterward.
 	r.clearPrefixCache()
 	r.conversations = conversationCache{limit: r.conversations.limit}
+	r.enableAutoMetalKV()
 
 	start := time.Now()
 	t := &autoTuner{r: r, opts: opts}
@@ -412,9 +424,8 @@ func (r *Runner) AutoTune(opts AutoTuneOptions) (AutoTuneResult, error) {
 	t.tuneDispatch()
 	t.tuneMetalDenseRows()
 	t.tuneKVF16()
-	// F16 KV disables the dense GPU decoder. Compare KV formats against the
-	// calibrated F32 path; if calibration started in F16 and selected F32,
-	// calibrate its newly available dense decoder now instead.
+	// An ineligible F16 configuration can use the dense decoder after tuning
+	// selects F32. Give its dense rows schedule a calibration in that case.
 	if origin.kvF16 && !kvF16Enabled() {
 		t.tuneMetalDenseRows()
 	}
@@ -445,6 +456,12 @@ func (r *Runner) AutoTune(opts AutoTuneOptions) (AutoTuneResult, error) {
 		tuned = captureTunerConfig(r.config)
 	}
 
+	calibratedF16 := tuned.kvF16
+	if r.autoMetalKV || kvF16Setting() != "" {
+		k, v, head, _, value := r.cacheDims()
+		format, _ := r.generationKVFormat(t.workspaceLen(), kvI8Eligible(k, v, head, value))
+		calibratedF16 = format == kvF16
+	}
 	res := AutoTuneResult{
 		Version:               1,
 		Key:                   r.autoTuneKey(),
@@ -452,7 +469,8 @@ func (r *Runner) AutoTune(opts AutoTuneOptions) (AutoTuneResult, error) {
 		Host:                  hostFingerprint(),
 		Threads:               tuned.threads,
 		Q8Activations:         tuned.q8,
-		KVCacheF16:            tuned.kvF16,
+		KVCacheF16:            calibratedF16,
+		KVCacheF16Auto:        r.autoMetalKV,
 		OversubscribeDispatch: tuned.oversubscribe,
 		PrefillChunk:          tuned.resolvedPrefillChunk(r.config),
 		MetalDenseRows:        tuned.metalDenseRows,
@@ -839,14 +857,14 @@ func (t *autoTuner) tuneDispatch() {
 }
 
 func (t *autoTuner) tuneKVF16() {
-	if !kvF16Available() {
+	if !kvF16Available() || t.r.autoMetalKV || kvF16Setting() != "" {
 		return
 	}
 	t.chooseToggle("kv-cache-f16", kvF16Enabled(), setKVF16)
 }
 
 func (t *autoTuner) tuneMetalDenseRows() {
-	if metalDenseRowsEnvPinned() || t.r == nil || t.r.kind != loadedStandard || kvF16Enabled() {
+	if metalDenseRowsEnvPinned() || t.r == nil || t.r.kind != loadedStandard {
 		return
 	}
 	cache, buf := t.workspace()
@@ -995,6 +1013,10 @@ func (r *Runner) autoTuneKey() string {
 		r.standard.Output.Type, r.standard.TokenEmbd.Type,
 		r.standard.Output.Metal != nil, r.standard.Output.Prepared != nil,
 		quantMixFingerprint(r), metalDenseScheduleEnvironment())
+	setting, eligible := kvF16Setting(), r.metalKVAutoEligible()
+	if setting != "" || eligible {
+		fmt.Fprintf(h, "|kv-f16=%s|metal-kv-auto=%t", setting, eligible)
+	}
 	return hex.EncodeToString(h.Sum(nil))[:24]
 }
 
@@ -1116,6 +1138,8 @@ func (r *Runner) AutoTuneOrCached(opts AutoTuneOptions, refresh bool) (AutoTuneR
 			r.genLock.Lock()
 			r.clearPrefixCache()
 			r.conversations = conversationCache{limit: r.conversations.limit}
+			r.enableAutoMetalKV()
+			res.KVCacheF16Auto = r.autoMetalKV
 			res.Apply()
 			r.genLock.Unlock()
 			r.releaseModelLease()

@@ -86,8 +86,8 @@ func NewKVCacheF16(layers, kDim, vDim, maxLen int) *KVCache {
 	k := make([][]uint16, layers)
 	v := make([][]uint16, layers)
 	for i := range layers {
-		k[i] = make([]uint16, maxLen*kDim)
-		v[i] = make([]uint16, maxLen*vDim)
+		k[i] = makeKVF16(maxLen * kDim)
+		v[i] = makeKVF16(maxLen * vDim)
 	}
 	return &KVCache{K16: k, V16: v, F16: true, PerPosKDim: kDim, PerPosVDim: vDim, MaxLen: maxLen}
 }
@@ -123,11 +123,8 @@ func desiredKVFormat(allowI8 bool) kvFormat {
 	}
 }
 
-// newKVCacheAuto picks the fastest storage format the platform/model shape
-// supports: int8 if explicitly enabled and allowI8 (dimension-eligible), else
-// f16 where the platform supports it (see useF16KVCache), else exact f32.
-func newKVCacheAuto(layers, kDim, vDim, maxLen int, allowI8 bool) *KVCache {
-	switch desiredKVFormat(allowI8) {
+func newKVCacheWithFormat(layers, kDim, vDim, maxLen int, format kvFormat) *KVCache {
+	switch format {
 	case kvI8:
 		return NewKVCacheI8(layers, kDim, vDim, maxLen)
 	case kvF16:

@@ -270,13 +270,8 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 	kDim, vDim, maxHead, maxKV, maxVal := r.cacheDims()
 	layers := r.kvCacheLayerCount()
 	old := r.workspaceCache
-	// allowI8/desiredFormat are computed once here and reused for both the
-	// reuse-compatibility check below and the allocation call further down —
-	// two independently-written derivations of "what format should this be"
-	// could silently disagree on a stale-cache-reuse decision without either
-	// one erroring, which is exactly the failure mode worth avoiding.
 	allowI8 := kvI8Eligible(kDim, vDim, maxHead, maxVal)
-	desiredFormat := desiredKVFormat(allowI8)
+	desiredFormat, autoF16 := r.generationKVFormat(cacheLen, allowI8)
 	mtpKVBytes := func(length int, format kvFormat) int64 {
 		if !useMTP {
 			return 0
@@ -292,13 +287,16 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 		if shapeCompatible {
 			targetLen = grownKVCacheLen(old.MaxLen, cacheLen, r.config.MaxSeqLen, r.config)
 		}
+		if autoF16 {
+			targetLen = min(targetLen, metalDenseMaxKVLen)
+		}
 		// Geometric headroom is useful only while it stays within the same
 		// retention budget. Never make a one-off request allocate a larger
 		// temporary cache merely because the next growth step crossed 512 MiB.
 		if targetLen > cacheLen && kvCacheBytes(layers, kDim, vDim, targetLen, desiredFormat)+mtpKVBytes(targetLen, desiredFormat) > maxReusableKVCacheBytes {
 			targetLen = cacheLen
 		}
-		cache = newKVCacheAuto(layers, kDim, vDim, targetLen, allowI8)
+		cache = newKVCacheWithFormat(layers, kDim, vDim, targetLen, desiredFormat)
 		bytes := kvCacheBytes(layers, kDim, vDim, targetLen, cache.kvFormat()) + mtpKVBytes(targetLen, cache.kvFormat())
 		if bytes <= maxReusableKVCacheBytes {
 			r.workspaceCache = cache

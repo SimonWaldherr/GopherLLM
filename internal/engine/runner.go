@@ -104,6 +104,7 @@ type Runner struct {
 	closed         bool
 	workspaceCache *KVCache
 	workspaceBuf   *DecodeBuffer
+	autoMetalKV    bool // enabled by AutoTune for the lifetime of this Runner, guarded by genLock
 	coreMLFFN      coreMLFFNSet
 	bertScratch    bertEmbeddingScratch
 	prefixCache    prefixCacheState

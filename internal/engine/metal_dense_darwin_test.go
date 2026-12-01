@@ -248,8 +248,9 @@ func testMetalDenseDecodeParity(t *testing.T) {
 				check(40)
 			}
 			c.SWAPattern = nil
-			if metalDenseEligible(c, gpu, NewKVCacheF16(2, 128, 128, maxlen)) {
-				t.Fatal("F16 cache must fall back")
+			t.Setenv("GOPHERLLM_METAL_DENSE_F16_KV", "1")
+			if got, want := metalDenseEligible(c, gpu, NewKVCacheF16(2, 128, 128, maxlen)), os.Getenv("GOPHERLLM_METAL_DENSE_SHARED_KV") != "0"; got != want {
+				t.Fatalf("F16 eligibility=%v, want %v", got, want)
 			}
 			if metalDenseEligible(c, gpu, NewKVCache(2, 128, 128, 16385)) {
 				t.Fatal("context beyond the Metal decoder's own buffer-sizing ceiling must fall back")

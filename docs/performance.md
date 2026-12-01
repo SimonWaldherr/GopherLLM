@@ -122,16 +122,23 @@ For complete recent experiments with raw data and reproduction commands, see
   a manually built binary). Supported dense Ministral/Mistral 3 and Qwen 3
   models now use a complete Metal decoder by default: normalization, attention,
   Q4_K/Q6_K/Q8_0 projections, FFN and vocabulary output share one command buffer.
-  Independent projections run concurrently, and aligned F32 KV caches share
-  pinned memory with Go instead of copying the prefix each token. This path
-  requires 128-dimensional heads and at most 16384 allocated KV slots, and
-  covers Ministral 8B's interleaved sliding-window/full-attention layer
-  pattern (each layer's window is bound individually, so a uniform window on
-  every layer and this interleaved pattern are equally supported). Unsupported
-  configurations retain the selective path. Set `GOPHERLLM_METAL_DENSE_DECODE=0`
-  to compare with that fallback.
-  The selective
-  path fuses sufficiently large mixed Q4_K/Q4_K/Q6_K Q/K/V projections into
+  Independent projections run concurrently, and aligned KV caches share
+  pinned memory with Go instead of copying the prefix each token. With
+  `GOPHERLLM_KV_F16=1`, eligible quantized models use shared FP16 rows
+  for prefill, decode and speculative verification. Attention arithmetic
+  uses FP32. On Apple Silicon, `--auto` also selects shared FP16 for
+  supported, mmap-backed Ministral 3B models with 8,192–16,384 reserved
+  KV positions. The same choice is available without calibration through
+  `GOPHERLLM_KV_F16=auto` and `--metal`. Explicit `0` and `1` settings
+  override this choice. An eligible, explicitly enabled Q8_0 KV cache
+  takes precedence. [Ministral measurements](../benchmarks/metal/ministral-decode.md#shared-fp16-kv-cache)
+
+  The complete decoder requires 128-dimensional heads and at
+  most 16,384 allocated KV slots. It supports both a uniform window and
+  Ministral 8B's interleaved sliding-window and full-attention layers.
+  Unsupported configurations retain the selective path. Set
+  `GOPHERLLM_METAL_DENSE_DECODE=0` to compare with that fallback.
+  The selective path fuses large mixed Q4_K/Q4_K/Q6_K Q/K/V projections into
   one command buffer and offloads large Q4_K projections, Q4_K gate/up + SiLU
   + Q6_K FFN-down in one command buffer, and Q6_K vocabulary-output
   projections. Narrow GQA K/V and 3K-5K-row attention-output projections stay
@@ -574,10 +581,13 @@ Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
   accumulation), which measured ~1.15x over the previous online-softmax loop
   at 4k-16k context and uses the true score maximum for stability.
   On non-amd64 systems the exact f32 cache remains the default; set
-  `GOPHERLLM_KV_F16=1` to opt into the compact cache when memory capacity
-  matters more than decode speed (for example, large Kimi contexts on a
-  unified-memory Mac). ARM64 converts its rows with dedicated NEON
-  FP16 kernels; other non-amd64 targets use the portable scalar fallback.
+  `GOPHERLLM_KV_F16=1` to opt into the compact cache. The Apple Silicon
+  auto policy above also selects FP16 for the measured long-context shape.
+  Eligible dense Metal
+  decoders on macOS read these rows directly. Set
+  `GOPHERLLM_METAL_DENSE_F16_KV=0` to compare with the selective offload
+  path while keeping the FP16 cache. The CPU path uses NEON FP16 kernels on
+  ARM64 and the portable scalar implementation on other non-amd64 targets.
 - A third, more aggressive KV cache tier stores K/V rows as Q8_0 blocks
   (`GOPHERLLM_KV_I8=1`, off by default everywhere): one f16 scale plus 32
   signed int8 values per 32 elements, the same row format this project's

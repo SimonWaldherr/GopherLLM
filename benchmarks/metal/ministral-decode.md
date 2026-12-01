@@ -7,7 +7,7 @@ positions are visible for the dense Ministral 3B geometry (3,072 hidden
 channels, 32 query heads, eight KV heads). The paired query heads still
 share each K/V read. With an 8,192-token prefix, the first decode step
 sees 8,193 positions and writes 33 partial records per head, down from
-257. The shared KV cache and softmax accumulators use FP32.
+257. The default shared KV cache and all softmax accumulators use FP32.
 [Flash-Decoding](https://pytorch.org/blog/flash-decoding/) ·
 [MLX Metal GQA](https://github.com/ml-explore/mlx/pull/4077)
 
@@ -37,6 +37,76 @@ GOPHERLLM_ATTENTION_WIDE_AB=1 GOPHERLLM_NO_METAL_WARMUP=1 \
 
 Set `GOPHERLLM_METAL_DENSE_WIDE_ATTENTION=0` to select 32-position
 blocks in a normal run.
+
+### Command-buffer timing at 8,192 positions
+
+The M2 Max ran 192 consecutive greedy Metal steps with an 8,192-token
+prefix, FP32 KV and eight CPU threads. The median time from CPU encoding
+through command completion was 17.19 ms. Encoding took 0.72 ms and the
+GPU command window took 15.71 ms at the median. GPU command windows
+covered 92.6% of the interval from the first GPU start to the last GPU
+end. The median gap between GPU commands was 1.63 ms.
+
+Instruments' Metal System Trace stalled while saving. The figures come
+from `GPUStartTime` and `GPUEndTime` read after each command buffer
+completed, with host timestamps around encoding and completion. GPU
+command windows include the dispatches and barriers inside each submission.
+This run provides the host/GPU timing split. It did not capture
+per-kernel utilisation or memory-controller bandwidth.
+
+### Shared FP16 KV cache
+
+`GOPHERLLM_KV_F16=1` selects FP16 cache rows. Eligible dense Metal models
+borrow the pinned Go cache directly for prefill, decode and speculative
+verification. Queries, projected activations and softmax accumulation stay
+in FP32. Cache publication after a prefill chunk retains its cancellation
+boundary. On Apple Silicon, `--auto` selects FP16 for the measured
+Ministral 3B geometry when the request reserves 8,192–16,384 KV positions.
+`GOPHERLLM_KV_F16=auto` makes the same choice without a calibration run.
+
+Two serial runs used the mapped Ministral 3B Instruct Q4_K_M checkpoint
+on the M2 Max with eight CPU threads. Each run prefilled 8,192 tokens in
+independent caches, warmed both routes and timed 64 matched decode steps
+with alternating order. Decode rates are the reciprocals of median
+step times and include the greedy head with a repeat penalty of 1.1.
+macOS reported no recorded thermal warnings before or after the runs.
+
+| Run | FP32 → FP16 decode tokens/s | FP32 → FP16 p95 decode step | FP32 → FP16 prefill wall time |
+| ---: | ---: | ---: | ---: |
+| 1 | 60.57 → 67.10 | 16.67 → 15.04 ms | 25.90 → 22.88 s |
+| 2 | 60.30 → 66.79 | 16.74 → 15.10 ms | 25.92 → 22.87 s |
+
+Using the normal runner allocation path with `GOPHERLLM_KV_F16=0`
+versus `auto` gave 60.30 → 66.89 tokens/s and 16.72 → 15.11 ms at p95
+with the same 8,192-token prefix and 64 decode steps. The test confirmed
+that the two requests actually used FP32 and FP16 respectively and
+produced the same 64-token continuation.
+
+The KV payload for 8,256 allocated positions fell from 1,677 to 838.5 MiB.
+This measures cache storage and excludes weights, padding and scratch
+buffers. Prefill timings reflect the fixed initialisation order in the
+test. Decode is the interleaved comparison.
+
+Both formats chose the same top token at all 64 fixed-prefix positions
+and in a separate 64-token autoregressive continuation in each run.
+The maximum relative L2 distance of the decode logits was `1.34e-3`.
+The synthetic test also compares FP16 Metal with FP16 CPU and covers
+sliding windows, prefix replacement, cancellation and CPU fallback.
+
+Two control runs with a 1,024-token prefix measured 84.50 → 86.28 and
+84.85 → 87.09 tokens/s with forced FP16. Both 64-token continuations
+matched. The relative logit L2 distance of `3.03e-3` exceeded the
+`2e-3` test threshold. The automatic policy keeps FP32 at this length.
+
+Set `GOPHERLLM_METAL_DENSE_F16_KV=0` to compare with the fallback while
+retaining FP16 cache storage.
+
+```sh
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_F16_KV_STEPS=64 \
+  GOPHERLLM_MINISTRAL_F16_KV_POLICY_AB=1 \
+  GOPHERLLM_MINISTRAL_F16_KV_MODEL=/path/to/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf \
+  go test -tags metal ./internal/engine -run '^TestMetalMinistralF16KV$' -count=2 -v
+```
 
 ## Q4_K header loads and attention merge
 

@@ -1463,7 +1463,7 @@ and measurements are in the [performance reference](docs/performance.md).
 | `GOPHERLLM_NO_GROUPED_GQA` | Disable the grouped-GQA/MQA decode path (any ratio, any KV cache format) (A/B benchmarking and debugging) |
 | `GOPHERLLM_Q8_ACTIVATIONS` | `0` disables the default int8-activation Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q4_1/MXFP4/Q2_K/Q3_K matvecs (x86-64, and arm64 with `FEAT_DotProd`) |
 | `GOPHERLLM_NO_PREFAULT` | Skip the post-mmap page warm-up; restores pure lazy paging |
-| `GOPHERLLM_KV_F16` | `0` stores the KV cache as exact f32 instead of the default f16 cache on fast x86-64; `1` opts into f16 on other targets (NEON-accelerated on all of arm64) to halve KV memory |
+| `GOPHERLLM_KV_F16` | `0` requests FP32 and `1` requests FP16. `auto` selects by context size for supported Ministral 3B models on Apple Silicon with Metal, as `--auto` does |
 | `GOPHERLLM_KV_I8` | `1` opts into the Q8_0-block KV cache tier (off by default everywhere) — a memory-capacity option, not a speed one; see [KV cache and paging](docs/performance.md#kv-cache-and-paging) |
 | `GOPHERLLM_METAL_ROWS_PER_GROUP` | Override legacy Metal rows per threadgroup (`2`, `4`, `6`, or `8`; default `4`, adaptively `6` for Ministral-3B FFNs); new Q8_0 and coalesced prefill kernels use four rows |
 | `GOPHERLLM_METAL_COALESCED` | `0` disables the four-token Q4_K/Q6_K prefill fallback; also set `GOPHERLLM_METAL_MATRIX=0` to restore the legacy prefill kernels |
@@ -1480,7 +1480,8 @@ and measurements are in the [performance reference](docs/performance.md).
 | `GOPHERLLM_METAL_DENSE_FUSED_GATE` | `0` uses separate gate/up projections and SiLU in dense Metal decode; default fuses matching Q4_K or Q6_K projections |
 | `GOPHERLLM_METAL_DENSE_CONCURRENT` | `0` serializes all dispatches within complete Metal decode |
 | `GOPHERLLM_METAL_DENSE_PARALLEL_ARGMAX` | `0` restores single-threadgroup vocabulary selection in dense Metal greedy decode for A/B measurements |
-| `GOPHERLLM_METAL_DENSE_SHARED_KV` | `0` uses staging copies instead of pinned shared F32 KV buffers |
+| `GOPHERLLM_METAL_DENSE_SHARED_KV` | `0` uses staged F32 KV and disables the resident FP16 path |
+| `GOPHERLLM_METAL_DENSE_F16_KV` | `0` disables the resident dense Metal path with FP16 KV while retaining the selected cache format |
 | `GOPHERLLM_METAL_FUSED_FFN` | `0` disables hybrid-path Metal Gate/Up + SiLU + Down fusion; disable dense decode above to select that path |
 | `GOPHERLLM_DISABLE_YARN` | Ignore declared YaRN RoPE scaling |
 

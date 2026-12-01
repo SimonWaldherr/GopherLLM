@@ -3120,18 +3120,29 @@ type Decoder struct {
 	outputRows                          int
 	littleBit                           bool
 	bf16Output                          bool
+	halfKV                              bool
+	boundHalfLayers                     int
 	sharedK, sharedV                    []unsafe.Pointer
 }
 
 func NewDecoder(dim, hidden, heads, kvheads, layers, maxlen int, eps, scale float32, norm []float32) *Decoder {
+	return newDecoder(dim, hidden, heads, kvheads, layers, maxlen, eps, scale, norm, false)
+}
+
+// NewDecoderF16KV requires a shared FP16 K/V cache for every layer.
+func NewDecoderF16KV(dim, hidden, heads, kvheads, layers, maxlen int, eps, scale float32, norm []float32) *Decoder {
+	return newDecoder(dim, hidden, heads, kvheads, layers, maxlen, eps, scale, norm, true)
+}
+
+func newDecoder(dim, hidden, heads, kvheads, layers, maxlen int, eps, scale float32, norm []float32, halfKV bool) *Decoder {
 	if dim <= 0 || dim > 65536 || hidden <= 0 || hidden > 262144 || heads <= 0 || heads > 256 || kvheads <= 0 || heads%kvheads != 0 || layers <= 0 || layers > 256 || maxlen <= 0 || maxlen > 16384 || len(norm) != dim {
 		return nil
 	}
-	p := C.gllm_decode_new(C.int(dim), C.int(hidden), C.int(heads), C.int(kvheads), C.int(layers), C.int(maxlen), C.float(eps), C.float(scale), (*C.float)(unsafe.Pointer(&norm[0])))
+	p := C.gllm_decode_new(C.int(dim), C.int(hidden), C.int(heads), C.int(kvheads), C.int(layers), C.int(maxlen), C.float(eps), C.float(scale), (*C.float)(unsafe.Pointer(&norm[0])), C.bool(halfKV))
 	if p == nil {
 		return nil
 	}
-	return &Decoder{ptr: p, hidden: hidden, dim: dim, heads: heads, kvheads: kvheads, layers: layers, maxlen: maxlen, sharedK: make([]unsafe.Pointer, layers), sharedV: make([]unsafe.Pointer, layers)}
+	return &Decoder{ptr: p, hidden: hidden, dim: dim, heads: heads, kvheads: kvheads, layers: layers, maxlen: maxlen, halfKV: halfKV, sharedK: make([]unsafe.Pointer, layers), sharedV: make([]unsafe.Pointer, layers)}
 }
 func (d *Decoder) Close() {
 	if d != nil && d.ptr != nil {
@@ -3167,7 +3178,7 @@ func (d *Decoder) BindLayer(index int, w [7]*Weight, quant [7]uint32, norm, ffn,
 // BindLittleBitLayer binds the packed device handles for a scalar decoder
 // layer. The caller owns the weights for the lifetime of the decoder.
 func (d *Decoder) BindLittleBitLayer(index int, w [7]*LittleBitWeight, norm, ffn, qnorm, knorm []float32, window int) bool {
-	if d == nil || d.ptr == nil || index < 0 || index >= d.layers || len(norm) != d.dim || len(ffn) != d.dim || (len(qnorm) != 0 && len(qnorm) != 128) || (len(knorm) != 0 && len(knorm) != 128) {
+	if d == nil || d.ptr == nil || d.halfKV || index < 0 || index >= d.layers || len(norm) != d.dim || len(ffn) != d.dim || (len(qnorm) != 0 && len(qnorm) != 128) || (len(knorm) != 0 && len(knorm) != 128) {
 		return false
 	}
 	rows := [7]int{d.heads * 128, d.kvheads * 128, d.kvheads * 128, d.dim, d.hidden, d.hidden, d.dim}
@@ -3216,7 +3227,7 @@ func (d *Decoder) GrowCache(length, capacity int) bool {
 }
 
 func (d *Decoder) Cache(layer, pos int, k, v []float32, upload bool) bool {
-	if d == nil || d.ptr == nil || layer < 0 || layer >= d.layers || pos < 0 || pos >= d.maxlen {
+	if d == nil || d.ptr == nil || d.halfKV || layer < 0 || layer >= d.layers || pos < 0 || pos >= d.maxlen {
 		return false
 	}
 	n := d.kvheads * 128
@@ -3229,7 +3240,7 @@ func (d *Decoder) Cache(layer, pos int, k, v []float32, upload bool) bool {
 	if n == 0 {
 		return true
 	}
-	C.gllm_decode_cache(d.ptr, C.int(layer), C.int(pos), (*C.float)(unsafe.Pointer(&k[0])), (*C.float)(unsafe.Pointer(&v[0])), C.bool(upload))
+	C.gllm_decode_cache(d.ptr, C.int(layer), C.int(pos), unsafe.Pointer(&k[0]), unsafe.Pointer(&v[0]), C.bool(upload))
 	runtime.KeepAlive(d)
 	return true
 }
@@ -3238,7 +3249,7 @@ func (d *Decoder) Cache(layer, pos int, k, v []float32, upload bool) bool {
 // letting repeated chunked-prefill syncs avoid re-copying an already-resident
 // prefix. from is clamped to pos by the caller; from==pos is a no-op success.
 func (d *Decoder) CacheAppend(layer, from, pos int, k, v []float32) bool {
-	if d == nil || d.ptr == nil || layer < 0 || layer >= d.layers || from < 0 || pos < from || pos > d.maxlen {
+	if d == nil || d.ptr == nil || d.halfKV || layer < 0 || layer >= d.layers || from < 0 || pos < from || pos > d.maxlen {
 		return false
 	}
 	n := d.kvheads * 128 * pos
@@ -3256,7 +3267,8 @@ func (d *Decoder) CacheAppend(layer, from, pos int, k, v []float32) bool {
 // Step writes the current KV row and returns only the requested outputs.
 // A step with no outputs can stop after the final layer's K/V projections.
 func (d *Decoder) Step(input, sn, cs []float32, pairs, pos int, interleaved bool, temperature float32, residual, output []float32, logits []float32, recent []uint32, penalty float32, next *uint32) bool {
-	if d == nil || d.ptr == nil || pos < 0 || pos >= d.maxlen || pairs != 64 || len(input) < d.dim || len(sn) < pairs || len(cs) < pairs {
+	if d == nil || d.ptr == nil || d.halfKV && d.boundHalfLayers != d.layers ||
+		pos < 0 || pos >= d.maxlen || pairs != 64 || len(input) < d.dim || len(sn) < pairs || len(cs) < pairs {
 		return false
 	}
 	if (residual != nil && len(residual) < d.dim) || (output != nil && len(output) < d.dim) {
@@ -3304,17 +3316,33 @@ func (d *Decoder) BindOutput(w *Weight, quant uint32) bool {
 // BindCache borrows already pinned Go allocations. The owner must release
 // the decoder before unpinning or replacing either allocation.
 func (d *Decoder) BindCache(index int, k, v []float32) bool {
-	if d == nil || d.ptr == nil || index < 0 || index >= d.layers {
+	return bindDecoderCache(d, index, k, v)
+}
+
+// BindCacheF16 borrows pinned IEEE binary16 storage for the lifetime of the
+// decoder. This mode has no owned duplicate cache.
+func (d *Decoder) BindCacheF16(index int, k, v []uint16) bool {
+	return bindDecoderCache(d, index, k, v)
+}
+
+func bindDecoderCache[T float32 | uint16](d *Decoder, index int, k, v []T) bool {
+	var zero T
+	elementBytes := int(unsafe.Sizeof(zero))
+	if d == nil || d.ptr == nil || d.halfKV != (elementBytes == 2) || index < 0 || index >= d.layers {
 		return false
 	}
 	n := d.maxlen * d.kvheads * 128
 	page := os.Getpagesize()
-	bytes := (n*4 + page - 1) / page * page
-	if len(k) < n || len(v) < n || cap(k) < bytes/4 || cap(v) < bytes/4 || uintptr(unsafe.Pointer(&k[0]))%uintptr(page) != 0 || uintptr(unsafe.Pointer(&v[0]))%uintptr(page) != 0 {
+	bytes := (n*elementBytes + page - 1) / page * page
+	if len(k) < n || len(v) < n || cap(k) < bytes/elementBytes || cap(v) < bytes/elementBytes ||
+		uintptr(unsafe.Pointer(&k[0]))%uintptr(page) != 0 || uintptr(unsafe.Pointer(&v[0]))%uintptr(page) != 0 {
 		return false
 	}
 	ok := bool(C.gllm_decode_bind_cache(d.ptr, C.int(index), unsafe.Pointer(&k[0]), unsafe.Pointer(&v[0]), C.NSUInteger(bytes)))
 	if ok {
+		if d.halfKV && d.sharedK[index] == nil {
+			d.boundHalfLayers++
+		}
 		d.sharedK[index], d.sharedV[index] = unsafe.Pointer(&k[0]), unsafe.Pointer(&v[0])
 	}
 	runtime.KeepAlive(k)
@@ -3328,23 +3356,46 @@ func (d *Decoder) BindCache(index int, k, v []float32) bool {
 // Only the new suffix and outputs are published, after successful completion
 // and a final cancellation check. A false result leaves all Go data unchanged.
 func (d *Decoder) PrefillBatch(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32) (bool, error) {
-	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil, C.GLLM_PREFILL_ALL_ROWS)
+	return decoderPrefillBatch(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil, C.GLLM_PREFILL_ALL_ROWS)
+}
+
+// PrefillBatchF16 publishes only the new rows of the shared FP16 cache.
+func (d *Decoder) PrefillBatchF16(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]uint16, residual, output []float32) (bool, error) {
+	return decoderPrefillBatch(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil, C.GLLM_PREFILL_ALL_ROWS)
 }
 
 // PrefillGeneration publishes the full KV suffix and, when requested, just the
 // last residual and output rows in the corresponding slots of the output slabs.
 func (d *Decoder) PrefillGeneration(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32, last bool) (bool, error) {
+	return decoderPrefillGeneration(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, last)
+}
+
+// PrefillGenerationF16 is PrefillGeneration with a shared FP16 cache.
+func (d *Decoder) PrefillGenerationF16(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]uint16, residual, output []float32, last bool) (bool, error) {
+	return decoderPrefillGeneration(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, last)
+}
+
+func decoderPrefillGeneration[T float32 | uint16](d *Decoder, ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]T, residual, output []float32, last bool) (bool, error) {
 	mode := C.GLLMPrefillOutput(C.GLLM_PREFILL_KV_ONLY)
 	if last {
 		mode = C.GLLM_PREFILL_LAST_ROW
 	}
-	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil, mode)
+	return decoderPrefillBatch(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, nil, 1, nil, mode)
 }
 
 // VerifyBatch submits body, vocabulary projection and position-specific greedy
 // reduction together. Hidden states never round-trip through the CPU between
 // these operations. All public outputs retain the prefill transaction boundary.
 func (d *Decoder) VerifyBatch(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32, recent [][]uint32, penalty float32, tokens []uint32) (bool, error) {
+	return decoderVerifyBatch(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, recent, penalty, tokens)
+}
+
+// VerifyBatchF16 is VerifyBatch with a shared FP16 cache.
+func (d *Decoder) VerifyBatchF16(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]uint16, residual, output []float32, recent [][]uint32, penalty float32, tokens []uint32) (bool, error) {
+	return decoderVerifyBatch(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, recent, penalty, tokens)
+}
+
+func decoderVerifyBatch[T float32 | uint16](d *Decoder, ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]T, residual, output []float32, recent [][]uint32, penalty float32, tokens []uint32) (bool, error) {
 	if batch < 2 || batch > 8 || len(recent) != batch || len(tokens) < batch || penalty <= 0 || math.IsNaN(float64(penalty)) || math.IsInf(float64(penalty), 0) {
 		return false, nil
 	}
@@ -3353,10 +3404,10 @@ func (d *Decoder) VerifyBatch(ctx context.Context, input, sn, cs, temperature []
 			return false, nil
 		}
 	}
-	return d.prefillBatch(ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, recent, penalty, tokens, C.GLLM_PREFILL_ALL_ROWS)
+	return decoderPrefillBatch(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, recent, penalty, tokens, C.GLLM_PREFILL_ALL_ROWS)
 }
 
-func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]float32, residual, output []float32, recent [][]uint32, penalty float32, tokens []uint32, mode C.GLLMPrefillOutput) (bool, error) {
+func decoderPrefillBatch[T float32 | uint16](d *Decoder, ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]T, residual, output []float32, recent [][]uint32, penalty float32, tokens []uint32, mode C.GLLMPrefillOutput) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -3364,7 +3415,10 @@ func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature [
 	if mode == C.GLLM_PREFILL_ALL_ROWS {
 		minBatch = 2
 	}
-	if d == nil || d.ptr == nil || batch < minBatch || batch > 256 || start < 0 || start > d.maxlen-batch || len(keys) != d.layers || len(values) != d.layers || len(input) < batch*d.dim || len(residual) < batch*d.dim || len(output) < batch*d.dim || len(sn) < batch*64 || len(cs) < batch*64 || len(temperature) < batch {
+	var zero T
+	if d == nil || d.ptr == nil || d.halfKV != (unsafe.Sizeof(zero) == 2) || d.halfKV && d.boundHalfLayers != d.layers ||
+		batch < minBatch || batch > 256 || start < 0 || start > d.maxlen-batch || len(keys) != d.layers || len(values) != d.layers ||
+		len(input) < batch*d.dim || len(residual) < batch*d.dim || len(output) < batch*d.dim || len(sn) < batch*64 || len(cs) < batch*64 || len(temperature) < batch {
 		return false, nil
 	}
 	if recent != nil && (d.outputRows <= 0 || d.bf16Output || d.littleBit) {
@@ -3383,8 +3437,8 @@ func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature [
 	// position. Shared caches are read directly; private caches resync every
 	// prefix, regardless of the previous prefill/decode synchronization count.
 	for layer := range keys {
-		if !d.Cache(layer, start, keys[layer], values[layer], true) {
-			return false, nil
+		if d.sharedK[layer] == nil && start != 0 {
+			C.gllm_decode_cache(d.ptr, C.int(layer), C.int(start), unsafe.Pointer(&keys[layer][0]), unsafe.Pointer(&values[layer][0]), true)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -3410,7 +3464,7 @@ func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature [
 	// Everything below is validated and cannot fail. A request's generation
 	// lock prevents observers from seeing an intermediate publication.
 	for layer := range keys {
-		C.gllm_prefill_publish_cache(d.ptr, C.int(layer), C.int(start), C.int(batch), (*C.float)(unsafe.Pointer(&keys[layer][0])), (*C.float)(unsafe.Pointer(&values[layer][0])))
+		C.gllm_prefill_publish_cache(d.ptr, C.int(layer), C.int(start), C.int(batch), unsafe.Pointer(&keys[layer][0]), unsafe.Pointer(&values[layer][0]))
 	}
 	if mode != C.GLLM_PREFILL_KV_ONLY {
 		C.gllm_prefill_publish_output(d.ptr, C.int(batch), (*C.float)(unsafe.Pointer(&residual[0])), (*C.float)(unsafe.Pointer(&output[0])), mode)
@@ -3514,7 +3568,7 @@ func (d *Decoder) ProjectQKV(layer int, x, qOut, kOut, vOut []float32, batch int
 // gllm_decode_batch_attention's doc comment for the full contract. q and
 // out are [batch][heads][128] slabs.
 func (d *Decoder) BatchAttention(layer int, q []float32, startPos, batch int, out []float32) bool {
-	if d == nil || d.ptr == nil || layer < 0 || layer >= d.layers || batch <= 0 || batch > 256 || startPos < 0 {
+	if d == nil || d.ptr == nil || d.halfKV || layer < 0 || layer >= d.layers || batch <= 0 || batch > 256 || startPos < 0 {
 		return false
 	}
 	width := d.heads * 128
@@ -3531,7 +3585,7 @@ func (d *Decoder) BatchAttention(layer int, q []float32, startPos, batch int, ou
 // token's whole causal range -- see gllm_decode_batch_attention_tiled's doc
 // comment. Same contract and shapes as BatchAttention.
 func (d *Decoder) BatchAttentionTiled(layer int, q []float32, startPos, batch int, out []float32) bool {
-	if d == nil || d.ptr == nil || layer < 0 || layer >= d.layers || batch <= 0 || batch > 256 || startPos < 0 {
+	if d == nil || d.ptr == nil || d.halfKV || layer < 0 || layer >= d.layers || batch <= 0 || batch > 256 || startPos < 0 {
 		return false
 	}
 	width := d.heads * 128

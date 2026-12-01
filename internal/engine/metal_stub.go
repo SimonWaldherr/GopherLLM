@@ -18,6 +18,8 @@ func matvecMetalQwen35HadamardFFN(Qwen35FFNWeights, []float32, int, *[]float32) 
 
 func MetalAvailable() bool { return false }
 
+func (*Runner) metalKVAutoEligible() bool { return false }
+
 func applyMetalDenseRows(int) {}
 
 func metalDenseTuningReady(Config, ModelWeights, *KVCache, *DecodeBuffer) bool { return false }
@@ -139,6 +141,7 @@ func tryMetalDenseGreedy(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, 
 }
 
 func makeKVF32(n int) []float32 { return make([]float32, n) }
+func makeKVF16(n int) []uint16  { return make([]uint16, n) }
 
 func metalGemmaEnabled() bool                                                          { return false }
 func prepareMetalGeluWeight(*Weight, bool)                                             {}

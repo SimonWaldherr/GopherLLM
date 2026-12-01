@@ -1,7 +1,23 @@
+// Only cached/pending K/V storage changes. Projections, queries, attention
+// accumulators and the softmax remain FP32.
+#define GLLM_METAL_KV_SOURCE \
+"constant bool gllm_kv_half [[function_constant(4)]];\n" \
+"inline void gllm_kv_store(device uchar* data,ulong i,float value) {\n" \
+" if(is_function_constant_defined(gllm_kv_half) && gllm_kv_half)((device half*)data)[i]=half(value);\n" \
+" else ((device float*)data)[i]=value;\n" \
+"}\n" \
+"inline float4 gllm_kv_vector(const device uchar* data,ulong i) {\n" \
+" if(is_function_constant_defined(gllm_kv_half) && gllm_kv_half){\n" \
+"  const device half* p=(const device half*)data+i;return float4(float(p[0]),float(p[32]),float(p[64]),float(p[96]));\n" \
+" }\n" \
+" const device float* p=(const device float*)data+i;return float4(p[0],p[32],p[64],p[96]);\n" \
+"}\n"
+
 // Complete dense decode submission. All activations stay on device until final normalization.
 static const char* gllm_decode_source =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
+GLLM_METAL_KV_SOURCE
 "struct NP { uint n; float eps; };\n"
 "kernel void dec_norm(const device float* x [[buffer(0)]], const device float* w [[buffer(1)]], device float* y [[buffer(2)]], constant NP& p [[buffer(3)]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]]) {\n"
 " threadgroup float sums[8];\n"
@@ -14,7 +30,7 @@ static const char* gllm_decode_source =
 " for(uint i=tid;i<p.n;i+=256) y[base+i]=x[base+i]*scale*w[i];\n"
 "}\n"
 "struct RP { uint heads; uint hd; uint pairs; uint pos; uint stride; uint interleaved; float temperature; };\n"
-"kernel void dec_rope(const device float* x [[buffer(0)]],device float* y [[buffer(1)]],const device float* sn [[buffer(2)]],const device float* cs [[buffer(3)]],constant RP& p [[buffer(4)]],uint i [[thread_position_in_grid]]) {\n"
+"kernel void dec_rope(const device float* x [[buffer(0)]],device uchar* y [[buffer(1)]],const device float* sn [[buffer(2)]],const device float* cs [[buffer(3)]],constant RP& p [[buffer(4)]],uint i [[thread_position_in_grid]]) {\n"
 " if(i>=p.heads*p.hd)return;\n"
 " uint d=i%p.hd,base=i-d;\n"
 " float v=x[i];\n"
@@ -23,10 +39,10 @@ static const char* gllm_decode_source =
 "  uint a=p.interleaved?2*j:j,b=p.interleaved?2*j+1:j+p.pairs;\n"
 "  v=d==a?x[base+a]*cs[j]-x[base+b]*sn[j]:x[base+a]*sn[j]+x[base+b]*cs[j];\n"
 " }\n"
-" y[ulong(p.pos)*p.stride+i]=v*p.temperature;\n"
+" gllm_kv_store(y,ulong(p.pos)*p.stride+i,v*p.temperature);\n"
 "}\n"
-"kernel void dec_copy_kv(const device float* x [[buffer(0)]],device float* y [[buffer(1)]],constant uint& n [[buffer(2)]],constant uint& pos [[buffer(3)]],uint i [[thread_position_in_grid]]) {\n"
-" if(i<n)y[ulong(pos)*n+i]=x[i];\n"
+"kernel void dec_copy_kv(const device float* x [[buffer(0)]],device uchar* y [[buffer(1)]],constant uint& n [[buffer(2)]],constant uint& pos [[buffer(3)]],uint i [[thread_position_in_grid]]) {\n"
+" if(i<n)gllm_kv_store(y,ulong(pos)*n+i,x[i]);\n"
 "}\n"
 "kernel void dec_add(device float* x [[buffer(0)]],const device float* y [[buffer(1)]],constant uint& n [[buffer(2)]],uint i [[thread_position_in_grid]]) { if(i<n)x[i]+=y[i]; }\n"
 "kernel void dec_add_norm(device float* x [[buffer(0)]],const device float* update [[buffer(1)]],const device float* w [[buffer(2)]],device float* y [[buffer(3)]],constant NP& p [[buffer(4)]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]]) {\n"
@@ -40,7 +56,7 @@ static const char* gllm_decode_source =
 " for(uint i=tid;i<p.n;i+=256) y[base+i]=x[base+i]*scale*w[i];\n"
 "}\n"
 "struct RKP { uint q_elems; uint kv_elems; uint pairs; uint pos; uint interleaved; float temperature; };\n"
-"kernel void dec_rope_kv(const device float* q_in [[buffer(0)]],device float* q_out [[buffer(1)]],const device float* k_in [[buffer(2)]],device float* k_cache [[buffer(3)]],const device float* v_in [[buffer(4)]],device float* v_cache [[buffer(5)]],const device float* sn [[buffer(6)]],const device float* cs [[buffer(7)]],constant RKP& p [[buffer(8)]],uint i [[thread_position_in_grid]]) {\n"
+"kernel void dec_rope_kv(const device float* q_in [[buffer(0)]],device float* q_out [[buffer(1)]],const device float* k_in [[buffer(2)]],device uchar* k_cache [[buffer(3)]],const device float* v_in [[buffer(4)]],device uchar* v_cache [[buffer(5)]],const device float* sn [[buffer(6)]],const device float* cs [[buffer(7)]],constant RKP& p [[buffer(8)]],uint i [[thread_position_in_grid]]) {\n"
 " if(i<p.q_elems) {\n"
 "  uint d=i%128,base=i-d; float v=q_in[i];\n"
 "  if(d<2*p.pairs){uint j=p.interleaved?d/2:d%p.pairs,a=p.interleaved?2*j:j,b=p.interleaved?2*j+1:j+p.pairs;v=d==a?q_in[base+a]*cs[j]-q_in[base+b]*sn[j]:q_in[base+a]*sn[j]+q_in[base+b]*cs[j];}\n"
@@ -50,17 +66,17 @@ static const char* gllm_decode_source =
 " if(ki<p.kv_elems) {\n"
 "  uint d=ki%128,base=ki-d; float v=k_in[ki];\n"
 "  if(d<2*p.pairs){uint j=p.interleaved?d/2:d%p.pairs,a=p.interleaved?2*j:j,b=p.interleaved?2*j+1:j+p.pairs;v=d==a?k_in[base+a]*cs[j]-k_in[base+b]*sn[j]:k_in[base+a]*sn[j]+k_in[base+b]*cs[j];}\n"
-"  k_cache[ulong(p.pos)*p.kv_elems+ki]=v; return;\n"
+"  gllm_kv_store(k_cache,ulong(p.pos)*p.kv_elems+ki,v); return;\n"
 " }\n"
 " uint vi=ki-p.kv_elems;\n"
-" if(vi<p.kv_elems) v_cache[ulong(p.pos)*p.kv_elems+vi]=v_in[vi];\n"
+" if(vi<p.kv_elems) gllm_kv_store(v_cache,ulong(p.pos)*p.kv_elems+vi,v_in[vi]);\n"
 "}\n"
 "struct NRKP { uint heads,kvheads,pairs,pos,interleaved,normMask; float temperature,eps; };\n"
-"kernel void dec_norm_rope_kv(const device float* q [[buffer(0)]],device float* rotatedQ [[buffer(1)]],const device float* k [[buffer(2)]],device float* cacheK [[buffer(3)]],const device float* v [[buffer(4)]],device float* cacheV [[buffer(5)]],const device float* sn [[buffer(6)]],const device float* cs [[buffer(7)]],constant NRKP& p [[buffer(8)]],const device float* qnorm [[buffer(9)]],const device float* knorm [[buffer(10)]],uint head [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+"kernel void dec_norm_rope_kv(const device float* q [[buffer(0)]],device float* rotatedQ [[buffer(1)]],const device float* k [[buffer(2)]],device uchar* cacheK [[buffer(3)]],const device float* v [[buffer(4)]],device uchar* cacheV [[buffer(5)]],const device float* sn [[buffer(6)]],const device float* cs [[buffer(7)]],constant NRKP& p [[buffer(8)]],const device float* qnorm [[buffer(9)]],const device float* knorm [[buffer(10)]],uint head [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " uint qkHeads=p.heads+p.kvheads,stride=p.kvheads*128;\n"
 " ulong kvBase=ulong(p.pos)*stride;\n"
 " if(head>=qkHeads) {\n"
-"  uint i=(head-qkHeads)*128+tid;cacheV[kvBase+i]=v[i];return;\n"
+"  uint i=(head-qkHeads)*128+tid;gllm_kv_store(cacheV,kvBase+i,v[i]);return;\n"
 " }\n"
 " bool isKey=head>=p.heads;\n"
 " uint base=(isKey?head-p.heads:head)*128;\n"
@@ -83,7 +99,7 @@ static const char* gllm_decode_source =
 "  float lo=normalize?values[a]:input[a],hi=normalize?values[b]:input[b];\n"
 "  value=tid==a?lo*cs[j]-hi*sn[j]:lo*sn[j]+hi*cs[j];\n"
 " }\n"
-" if(isKey)cacheK[kvBase+base+tid]=value;\n"
+" if(isKey)gllm_kv_store(cacheK,kvBase+base+tid,value);\n"
 " else rotatedQ[base+tid]=value*p.temperature;\n"
 "}\n"
 "struct AP { uint heads; uint kvheads; uint hd; uint stride; uint pos; uint start; uint chunks; float scale; };\n"
@@ -96,13 +112,13 @@ static const char* gllm_decode_source =
 " float next=max(tile.maximum,score),a=exp(tile.maximum-next),b=exp(score-next);\n"
 " tile.acc=tile.acc*a+value*b;tile.total=tile.total*a+b;tile.maximum=next;\n"
 "}\n"
-"inline DecAttentionTile dec_attention_tile(const device float* q,const device float* k,const device float* v,constant AP& p,uint head,uint part,uint lane) {\n"
+"inline DecAttentionTile dec_attention_tile(const device float* q,const device uchar* k,const device uchar* v,constant AP& p,uint head,uint part,uint lane) {\n"
 " uint kv=head/(p.heads/p.kvheads),start=p.start+part*32,end=min(start+32,p.pos+1);\n"
 " float4 query=dec_attention_vector(q,head*128+lane);\n"
 " DecAttentionTile tile={float4(0),-INFINITY,0};\n"
 " for(uint t=start;t<end;t++) {\n"
 "  ulong i=ulong(t)*p.stride+kv*128+lane;\n"
-"  dec_attention_update(tile,query,dec_attention_vector(k,i),dec_attention_vector(v,i),p.scale);\n"
+"  dec_attention_update(tile,query,gllm_kv_vector(k,i),gllm_kv_vector(v,i),p.scale);\n"
 " }\n"
 " return tile;\n"
 "}\n"
@@ -110,7 +126,7 @@ static const char* gllm_decode_source =
 " partial[lane]=tile.acc.x;partial[lane+32]=tile.acc.y;partial[lane+64]=tile.acc.z;partial[lane+96]=tile.acc.w;\n"
 " if(lane==0){partial[128]=tile.maximum;partial[129]=tile.total;}\n"
 "}\n"
-"kernel void dec_attention_part(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],device float* partial [[buffer(3)]],constant AP& p [[buffer(4)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+"kernel void dec_attention_part(const device float* q [[buffer(0)]],const device uchar* k [[buffer(1)]],const device uchar* v [[buffer(2)]],device float* partial [[buffer(3)]],constant AP& p [[buffer(4)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " uint job=group*4+sg,head=job/p.chunks,part=job%p.chunks;\n"
 " if(head>=p.heads)return;\n"
 " dec_attention_store(partial+ulong(job)*130,dec_attention_tile(q,k,v,p,head,part,lane),lane);\n"
@@ -118,7 +134,7 @@ static const char* gllm_decode_source =
 "// Adjacent query heads share one K/V head when the group size is even. Each\n"
 "// head retains its own online softmax state and the original tile layout.\n"
 "constant uint dec_attention_chunk_width [[function_constant(3)]];\n"
-"kernel void dec_attention_paired_part(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],device float* partial [[buffer(3)]],constant AP& p [[buffer(4)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+"kernel void dec_attention_paired_part(const device float* q [[buffer(0)]],const device uchar* k [[buffer(1)]],const device uchar* v [[buffer(2)]],device float* partial [[buffer(3)]],constant AP& p [[buffer(4)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " uint job=group*4+sg,head=2*(job/p.chunks),part=job%p.chunks;\n"
 " if(head>=p.heads)return;\n"
 " uint width=is_function_constant_defined(dec_attention_chunk_width)?dec_attention_chunk_width:32;\n"
@@ -127,14 +143,14 @@ static const char* gllm_decode_source =
 " DecAttentionTile a={float4(0),-INFINITY,0},b=a;\n"
 " for(uint t=start;t<end;t++) {\n"
 "  ulong i=ulong(t)*p.stride+kv*128+lane;\n"
-"  float4 key=dec_attention_vector(k,i),value=dec_attention_vector(v,i);\n"
+"  float4 key=gllm_kv_vector(k,i),value=gllm_kv_vector(v,i);\n"
 "  dec_attention_update(a,qa,key,value,p.scale);\n"
 "  dec_attention_update(b,qb,key,value,p.scale);\n"
 " }\n"
 " dec_attention_store(partial+(ulong(head)*p.chunks+part)*130,a,lane);\n"
 " dec_attention_store(partial+(ulong(head+1)*p.chunks+part)*130,b,lane);\n"
 "}\n"
-"inline void dec_attention_fused(const device float* q,const device float* k,const device float* v,device float* out,constant AP& p,uint head,uint sg,uint lane,threadgroup float* partial) {\n"
+"inline void dec_attention_fused(const device float* q,const device uchar* k,const device uchar* v,device float* out,constant AP& p,uint head,uint sg,uint lane,threadgroup float* partial) {\n"
 " if(sg<p.chunks) {\n"
 "  DecAttentionTile tile=dec_attention_tile(q,k,v,p,head,sg,lane);uint o=sg*130;\n"
 "  partial[o+lane]=tile.acc.x;partial[o+lane+32]=tile.acc.y;partial[o+lane+64]=tile.acc.z;partial[o+lane+96]=tile.acc.w;\n"
@@ -151,13 +167,13 @@ static const char* gllm_decode_source =
 " }\n"
 " out[head*128+lane]=acc.x/s;out[head*128+lane+32]=acc.y/s;out[head*128+lane+64]=acc.z/s;out[head*128+lane+96]=acc.w/s;\n"
 "}\n"
-"kernel void dec_attention_short(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],device float* out [[buffer(3)]],constant AP& p [[buffer(4)]],uint head [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+"kernel void dec_attention_short(const device float* q [[buffer(0)]],const device uchar* k [[buffer(1)]],const device uchar* v [[buffer(2)]],device float* out [[buffer(3)]],constant AP& p [[buffer(4)]],uint head [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " threadgroup float partial[4*130];dec_attention_fused(q,k,v,out,p,head,sg,lane,partial);\n"
 "}\n"
-"kernel void dec_attention_medium(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],device float* out [[buffer(3)]],constant AP& p [[buffer(4)]],uint head [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+"kernel void dec_attention_medium(const device float* q [[buffer(0)]],const device uchar* k [[buffer(1)]],const device uchar* v [[buffer(2)]],device float* out [[buffer(3)]],constant AP& p [[buffer(4)]],uint head [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " threadgroup float partial[8*130];dec_attention_fused(q,k,v,out,p,head,sg,lane,partial);\n"
 "}\n"
-"kernel void dec_attention_long(const device float* q [[buffer(0)]],const device float* k [[buffer(1)]],const device float* v [[buffer(2)]],device float* out [[buffer(3)]],constant AP& p [[buffer(4)]],uint head [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+"kernel void dec_attention_long(const device float* q [[buffer(0)]],const device uchar* k [[buffer(1)]],const device uchar* v [[buffer(2)]],device float* out [[buffer(3)]],constant AP& p [[buffer(4)]],uint head [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " threadgroup float partial[16*130];dec_attention_fused(q,k,v,out,p,head,sg,lane,partial);\n"
 "}\n"
 "constant bool dec_attention_parallel_max [[function_constant(2)]];\n"
@@ -448,6 +464,7 @@ typedef struct {
 } GLLMDecodeLayer;
 typedef struct {
  int dim,hidden,heads,kvheads,layers,maxlen;
+ bool halfKV;
  void* prefill;
  float eps,scale;
  GLLMMetalWeight* outputWeight; uint32_t outputQuant; id<MTLBuffer> logits,recent,argmax,argmaxPartials;
@@ -463,6 +480,8 @@ static id<MTLComputePipelineState> gllm_dec_q4_reference[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_q4_words[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_parallel_max=nil;
 static id<MTLComputePipelineState> gllm_dec_wide_attention=nil;
+static id<MTLComputePipelineState> gllm_dec_half_pipes[GLLMDecodePipelineCount]={nil};
+static id<MTLComputePipelineState> gllm_dec_half_wide_attention=nil;
 enum { GLLMDecodeWideAttentionSpan=256 };
 static void gllm_prefill_release(void* ptr);
 static bool gllm_decode_init(void) {
@@ -532,6 +551,56 @@ static bool gllm_decode_init(void) {
  }
  return false;
 }
+static id<MTLComputePipelineState> gllm_decode_kv_specialization(id<MTLLibrary> lib,int index,MTLFunctionConstantValues* options,int threads) {
+ id<MTLFunction> fn=[lib newFunctionWithName:gllm_dec_names[index] constantValues:options error:NULL];
+ id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:NULL]:nil;
+ [fn release];
+ if([pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=threads)return pipe;
+ [pipe release];
+ return nil;
+}
+static bool gllm_decode_init_half(void) {
+ @synchronized(gllm_queue) {
+  static bool attempted=false;
+  if(attempted)return gllm_dec_half_pipes[4]!=nil;
+  attempted=true;
+  NSError* error=nil;
+  id<MTLLibrary> lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_decode_source] options:nil error:&error];
+  if(lib==nil){gllm_set_error(@"FP16 KV decode shader compilation failed",error);return false;}
+  bool half=true,ok=true;
+  MTLFunctionConstantValues* options=[MTLFunctionConstantValues new];
+  [options setConstantValue:&half type:MTLDataTypeBool atIndex:4];
+  // Match the ordinary schedule and let short/paired attention use the
+  // generic split kernel if an optional geometry is unavailable.
+  const int required[]={1,2,4,20,22};
+  for(int i=0;i<sizeof(required)/sizeof(required[0]);i++){
+   int index=required[i],threads=(index==4 || index==22)?128:256;
+   gllm_dec_half_pipes[index]=gllm_decode_kv_specialization(lib,index,options,threads);
+   if(gllm_dec_half_pipes[index]==nil)ok=false;
+  }
+  if(ok){
+   for(int index=15;index<=17;index++){
+    gllm_dec_half_pipes[index]=gllm_decode_kv_specialization(lib,index,options,128<<(index-15));
+   }
+   if(gllm_dec_pipes[GLLMDecodePairedAttention]!=nil){
+    gllm_dec_half_pipes[GLLMDecodePairedAttention]=gllm_decode_kv_specialization(lib,GLLMDecodePairedAttention,options,128);
+   }
+   if(gllm_dec_wide_attention!=nil){
+    uint32_t width=GLLMDecodeWideAttentionSpan;
+    [options setConstantValue:&width type:MTLDataTypeUInt atIndex:3];
+    gllm_dec_half_wide_attention=gllm_decode_kv_specialization(lib,GLLMDecodePairedAttention,options,128);
+   }
+  }else{
+   for(int i=0;i<GLLMDecodePipelineCount;i++){[gllm_dec_half_pipes[i] release];gllm_dec_half_pipes[i]=nil;}
+   gllm_set_error(@"FP16 KV decode pipelines unavailable",nil);
+  }
+  [options release];[lib release];return ok;
+ }
+ return false;
+}
+static id<MTLComputePipelineState> gllm_decode_kv_pipeline(GLLMDecoder* d,int index) {
+ return d->halfKV?gllm_dec_half_pipes[index]:gllm_dec_pipes[index];
+}
 static id<MTLBuffer> gllm_dec_buffer(NSUInteger n) {
  return [gllm_device newBufferWithLength:n*sizeof(float) options:MTLResourceStorageModeShared];
 }
@@ -549,11 +618,12 @@ static void gllm_decode_release(void* ptr) {
  [d->littleBitZ release];
  [d->sn release];[d->cs release];[d->partial release];[d->outputNorm release];[d->logits release];[d->recent release];[d->argmax release];[d->argmaxPartials release];free(d);
 }
-static void* gllm_decode_new(int dim,int hidden,int heads,int kvheads,int layers,int maxlen,float eps,float scale,const float* norm) {
+static void* gllm_decode_new(int dim,int hidden,int heads,int kvheads,int layers,int maxlen,float eps,float scale,const float* norm,bool halfKV) {
  @autoreleasepool {
- if(!gllm_decode_init())return NULL;
+ if(!gllm_decode_init() || (halfKV && !gllm_decode_init_half()))return NULL;
  GLLMDecoder* d=calloc(1,sizeof(GLLMDecoder));if(d==NULL)return NULL;
  d->dim=dim;d->hidden=hidden;d->heads=heads;d->kvheads=kvheads;d->layers=layers;d->maxlen=maxlen;d->eps=eps;d->scale=scale;
+ d->halfKV=halfKV;
  d->layer=calloc(layers,sizeof(GLLMDecodeLayer));
  d->x=gllm_dec_buffer(dim);d->xn=gllm_dec_buffer(dim);d->q=gllm_dec_buffer(heads*128);d->qr=gllm_dec_buffer(heads*128);
  d->k=gllm_dec_buffer(kvheads*128);d->kr=gllm_dec_buffer(kvheads*128);d->v=gllm_dec_buffer(kvheads*128);
@@ -573,8 +643,11 @@ static bool gllm_decode_layer(void* ptr,int index,void* q,void* k,void* v,void* 
  l->w[0]=q;l->w[1]=k;l->w[2]=v;l->w[3]=o;l->w[4]=gate;l->w[5]=up;l->w[6]=down;
  for(int i=0;i<7;i++)l->quant[i]=quant[i];
  l->window=window;l->norm=gllm_dec_buffer(d->dim);l->ffnNorm=gllm_dec_buffer(d->dim);
- l->k=gllm_dec_buffer((NSUInteger)d->maxlen*d->kvheads*128);l->v=gllm_dec_buffer((NSUInteger)d->maxlen*d->kvheads*128);
- if(l->norm==nil || l->ffnNorm==nil || l->k==nil || l->v==nil)return false;
+ if(!d->halfKV){
+  l->k=gllm_dec_buffer((NSUInteger)d->maxlen*d->kvheads*128);l->v=gllm_dec_buffer((NSUInteger)d->maxlen*d->kvheads*128);
+  if(l->k==nil || l->v==nil)return false;
+ }
+ if(l->norm==nil || l->ffnNorm==nil)return false;
  memcpy([l->norm contents],norm,d->dim*sizeof(float));memcpy([l->ffnNorm contents],ffn,d->dim*sizeof(float));
  if(qnorm!=NULL){l->qNorm=gllm_dec_buffer(128);if(l->qNorm==nil)return false;memcpy([l->qNorm contents],qnorm,128*sizeof(float));}
  if(knorm!=NULL){l->kNorm=gllm_dec_buffer(128);if(l->kNorm==nil)return false;memcpy([l->kNorm contents],knorm,128*sizeof(float));}
@@ -585,7 +658,7 @@ static bool gllm_decode_littlebit_layer(void* ptr,int index,void* q,void* k,void
  const float* norm,const float* ffn,const float* qnorm,const float* knorm,int window) {
  @autoreleasepool {
  GLLMDecoder* d=ptr;
- if(!gllm_metal_init_littlebit() || gllm_littlebit_swiglu_pipeline==nil)return false;
+ if(d->halfKV || !gllm_metal_init_littlebit() || gllm_littlebit_swiglu_pipeline==nil)return false;
  GLLMLittleBitWeight* weights[7]={q,k,v,o,gate,up,down};
  NSUInteger stride=d->littleBitStride;
  for(int i=0;i<7;i++) {
@@ -630,7 +703,7 @@ static bool gllm_decode_bind_cache(void* ptr,int index,void* k,void* v,NSUIntege
  [l->k release];[l->v release];l->k=kb;l->v=vb;l->sharedKV=true;return true;
  }
 }
-static void gllm_decode_cache(void* ptr,int layer,int pos,float* k,float* v,bool upload) {
+static void gllm_decode_cache(void* ptr,int layer,int pos,void* k,void* v,bool upload) {
  GLLMDecoder* d=ptr;GLLMDecodeLayer* l=&d->layer[layer];NSUInteger stride=d->kvheads*128*sizeof(float);
  if(l->sharedKV)return;
  if(upload){if(pos>0){memcpy([l->k contents],k,pos*stride);memcpy([l->v contents],v,pos*stride);}}
@@ -651,6 +724,7 @@ static bool gllm_decode_cache_append(void* ptr,int layer,int from,int pos,const 
 }
 static bool gllm_decode_shift_cache(void* ptr,int length,int drop) {
  GLLMDecoder* d=ptr;NSUInteger stride=d->kvheads*128*sizeof(float);
+ if(d->halfKV)return false;
  for(int i=0;i<d->layers;i++){if(d->layer[i].sharedKV)return false;}
  for(int i=0;i<d->layers;i++){
   GLLMDecodeLayer* l=&d->layer[i];
@@ -756,8 +830,8 @@ static void gllm_decode_add_norm(id<MTLComputeCommandEncoder> e,id<MTLBuffer> x,
  GLLMNormParams p={(uint32_t)n,eps};[e setBytes:&p length:sizeof(p) atIndex:4];
  [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
 }
-static void gllm_decode_rope_kv(id<MTLComputeCommandEncoder> e,id<MTLBuffer> q_in,id<MTLBuffer> q_out,id<MTLBuffer> k_in,id<MTLBuffer> k_cache,id<MTLBuffer> v_in,id<MTLBuffer> v_cache,id<MTLBuffer> sn,id<MTLBuffer> cs,int heads,int kvheads,int pairs,int pos,bool interleaved,float temperature) {
- [e setComputePipelineState:gllm_dec_pipes[20]];
+static void gllm_decode_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,id<MTLBuffer> q_in,id<MTLBuffer> q_out,id<MTLBuffer> k_in,id<MTLBuffer> k_cache,id<MTLBuffer> v_in,id<MTLBuffer> v_cache,id<MTLBuffer> sn,id<MTLBuffer> cs,int heads,int kvheads,int pairs,int pos,bool interleaved,float temperature) {
+ [e setComputePipelineState:gllm_decode_kv_pipeline(d,20)];
  [e setBuffer:q_in offset:0 atIndex:0];[e setBuffer:q_out offset:0 atIndex:1];
  [e setBuffer:k_in offset:0 atIndex:2];[e setBuffer:k_cache offset:0 atIndex:3];
  [e setBuffer:v_in offset:0 atIndex:4];[e setBuffer:v_cache offset:0 atIndex:5];
@@ -825,7 +899,7 @@ static void gllm_decode_argmax(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,uin
 // One group per Q/K head preserves the four SIMD reductions of the 128-wide
 // RMS norm. The rotated K and V are written into the current cache row.
 static void gllm_decode_norm_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,int pairs,int pos,bool interleaved,float temperature) {
- [e setComputePipelineState:gllm_dec_pipes[22]];
+ [e setComputePipelineState:gllm_decode_kv_pipeline(d,22)];
  [e setBuffer:d->q offset:0 atIndex:0];[e setBuffer:d->qr offset:0 atIndex:1];
  [e setBuffer:d->k offset:0 atIndex:2];[e setBuffer:l->k offset:0 atIndex:3];
  [e setBuffer:d->v offset:0 atIndex:4];[e setBuffer:l->v offset:0 atIndex:5];
@@ -858,12 +932,13 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
  bool fused_attention=setting==NULL || strcmp(setting,"0")!=0;
  const char* paired_setting=getenv("GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION");
  bool force_paired=paired_setting!=NULL && strcmp(paired_setting,"1")==0;
- bool paired_attention=gllm_dec_pipes[GLLMDecodePairedAttention]!=nil && (d->heads/d->kvheads)%2==0 &&
+ bool paired_attention=gllm_decode_kv_pipeline(d,GLLMDecodePairedAttention)!=nil && (d->heads/d->kvheads)%2==0 &&
   (force_paired || (d->heads==32 && d->kvheads==8 && (paired_setting==NULL || strcmp(paired_setting,"0")!=0)));
  setting=getenv("GOPHERLLM_METAL_DENSE_WIDE_ATTENTION");
  bool force_wide=setting!=NULL && strcmp(setting,"1")==0;
  // The larger split is tuned for the measured 3B shape at long spans.
- bool wide_attention=gllm_dec_wide_attention!=nil &&
+ id<MTLComputePipelineState> wide_pipe=d->halfKV?gllm_dec_half_wide_attention:gllm_dec_wide_attention;
+ bool wide_attention=wide_pipe!=nil &&
   (force_wide || (d->dim==3072 && d->heads==32 && d->kvheads==8 && (setting==NULL || strcmp(setting,"0")!=0)));
  setting=getenv("GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM");
  bool separate=setting==NULL || strcmp(setting,"0")!=0;
@@ -903,7 +978,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   }
   gllm_decode_barrier(e,concurrent);
   if(cache_tail) {
-   gllm_decode_rope_kv(e,d->q,d->qr,d->k,l->k,d->v,l->v,d->sn,d->cs,0,d->kvheads,pairs,pos,interleaved,1);
+   gllm_decode_rope_kv(e,d,d->q,d->qr,d->k,l->k,d->v,l->v,d->sn,d->cs,0,d->kvheads,pairs,pos,interleaved,1);
    break;
   }
   uint32_t stride=d->kvheads*128;
@@ -918,18 +993,18 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
    // RoPE reads both members of a pair; rotate into the unused Q buffer.
    id<MTLBuffer> rotatedQ=q==d->q?d->qr:d->q;
    if(fused_rope_kv) {
-    gllm_decode_rope_kv(e,q,rotatedQ,k,l->k,d->v,l->v,d->sn,d->cs,d->heads,d->kvheads,pairs,pos,interleaved,temperature);
+    gllm_decode_rope_kv(e,d,q,rotatedQ,k,l->k,d->v,l->v,d->sn,d->cs,d->heads,d->kvheads,pairs,pos,interleaved,temperature);
    } else {
     for(int isK=0;isK<2;isK++) {
      uint32_t heads=isK?d->kvheads:d->heads;
      GLLMRopeParams p={heads,128,(uint32_t)pairs,isK?(uint32_t)pos:0,isK?heads*128:0,(uint32_t)interleaved,isK?1.0f:temperature};
-     [e setComputePipelineState:gllm_dec_pipes[1]];[e setBuffer:isK?k:q offset:0 atIndex:0];
+     [e setComputePipelineState:isK?gllm_decode_kv_pipeline(d,1):gllm_dec_pipes[1]];[e setBuffer:isK?k:q offset:0 atIndex:0];
      [e setBuffer:isK?l->k:rotatedQ offset:0 atIndex:1];
      [e setBuffer:d->sn offset:0 atIndex:2];[e setBuffer:d->cs offset:0 atIndex:3];[e setBytes:&p length:sizeof(p) atIndex:4];
      [e dispatchThreadgroups:MTLSizeMake((heads*128+255)/256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
     }
     uint32_t position=pos;
-    [e setComputePipelineState:gllm_dec_pipes[2]];[e setBuffer:d->v offset:0 atIndex:0];[e setBuffer:l->v offset:0 atIndex:1];
+    [e setComputePipelineState:gllm_decode_kv_pipeline(d,2)];[e setBuffer:d->v offset:0 atIndex:0];[e setBuffer:l->v offset:0 atIndex:1];
     [e setBytes:&stride length:sizeof(stride) atIndex:2];[e setBytes:&position length:sizeof(position) atIndex:3];
     [e dispatchThreadgroups:MTLSizeMake((stride+255)/256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
    }
@@ -939,8 +1014,9 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   uint32_t start=l->window>0 && pos>l->window?pos-l->window:0;
   uint32_t chunks=(pos-start+32)/32;
   GLLMAttentionParams ap={(uint32_t)d->heads,(uint32_t)d->kvheads,128,stride,(uint32_t)pos,start,chunks,d->scale};
-  if(fused_attention && chunks<=16 && (chunks<=8 || [gllm_dec_pipes[17] maxTotalThreadsPerThreadgroup]>=512)) {
-   [e setComputePipelineState:gllm_dec_pipes[chunks<=4?15:(chunks<=8?16:17)]];
+  id<MTLComputePipelineState> short_pipe=gllm_decode_kv_pipeline(d,chunks<=4?15:(chunks<=8?16:17));
+  if(fused_attention && chunks<=16 && short_pipe!=nil && (chunks<=8 || [short_pipe maxTotalThreadsPerThreadgroup]>=512)) {
+   [e setComputePipelineState:short_pipe];
    [e setBuffer:q offset:0 atIndex:0];[e setBuffer:l->k offset:0 atIndex:1];[e setBuffer:l->v offset:0 atIndex:2];
    [e setBuffer:d->attn offset:0 atIndex:3];[e setBytes:&ap length:sizeof(ap) atIndex:4];
    [e dispatchThreadgroups:MTLSizeMake(d->heads,1,1) threadsPerThreadgroup:MTLSizeMake(chunks<=4?128:(chunks<=8?256:512),1,1)];
@@ -955,7 +1031,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
     ap.chunks=chunks;
    }
    uint32_t jobs=(paired?d->heads/2:d->heads)*chunks;
-   [e setComputePipelineState:wide ? gllm_dec_wide_attention : gllm_dec_pipes[paired?GLLMDecodePairedAttention:4]];
+   [e setComputePipelineState:wide ? wide_pipe : gllm_decode_kv_pipeline(d,paired?GLLMDecodePairedAttention:4)];
    [e setBuffer:q offset:0 atIndex:0];[e setBuffer:l->k offset:0 atIndex:1];[e setBuffer:l->v offset:0 atIndex:2];[e setBuffer:d->partial offset:0 atIndex:3];[e setBytes:&ap length:sizeof(ap) atIndex:4];
    [e dispatchThreadgroups:MTLSizeMake((jobs+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
    gllm_decode_barrier(e,concurrent);

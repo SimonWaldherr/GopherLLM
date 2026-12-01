@@ -462,11 +462,38 @@ existing merge. Its size bounds both the sequential work in each SIMD
 group and the number of global partials. The 512-position variant
 launched fewer threadgroups and ran slower on this workload.
 
+### Contiguous FP16 paired attention loads at 8K
+
+A prototype assigned four contiguous Q/K/V components to each SIMD lane.
+It loaded K and V as `half4`, kept the online softmax in FP32, and used
+the same 256-position tiles and merge. Two serial runs on the M2 Max
+timed 64 alternating fixed-prefix tokens per run with Ministral 3B
+Instruct Q4_K_M and an 8,192-token prefix.
+
+| Run | Strided → contiguous, decode tokens/s |
+| ---: | ---: |
+| 1 | 67.27 → 67.30 |
+| 2 | 67.29 → 67.14 |
+
+Both kernels chose the same greedy tokens at each position and in
+separate 64-token continuations. Relative logit L2 reached `2.10e-4`,
+above the `1e-5` acceptance threshold for this experiment. The change
+was dropped after the flat throughput and increased rounding error.
+[Apple guidance on vector loads](https://developer.apple.com/videos/play/wwdc2020/10632/?time=1275)
+
 ### Online softmax and long-span merge
 
 Replacing two exponentials in the online softmax update with one
 exponential and a select failed bitwise live-state parity on both
 Ministral Q4_K_M checkpoints. The runtime keeps the original update.
+
+A follow-up used one exponential of the negative absolute score
+difference and selected the two rescaling factors in the wide FP16
+paired kernel. With 8,192 prefix tokens on the same M2 Max and Ministral
+3B checkpoint, the 64-step median went from 67.75 to 67.42 tokens/s.
+All fixed-prefix and continuation tokens matched, and the maximum
+relative logit L2 distance was `4.92e-5`. The update was dropped after
+the median throughput loss.
 
 The maximum of the long-attention tiles is now reduced across SIMD lanes
 before the original ordered weighted sum. A follow-up also grouped the

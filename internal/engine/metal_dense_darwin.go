@@ -15,11 +15,13 @@ var metalDenseDecodeEnabled = os.Getenv("GOPHERLLM_METAL_DENSE_DECODE") != "0"
 
 type metalDenseState struct {
 	pin                                         runtime.Pinner
-	sharedK, sharedV                            [][]float32
+	sharedK, sharedV                            []unsafe.Pointer
 	output                                      *metalbackend.Weight
 	decoder                                     *metalbackend.Decoder
 	owner                                       *LayerWeights
 	cache                                       *KVCache
+	format                                      kvFormat
+	maxLen                                      int
 	dim, hidden, heads, kvheads, layers, window int
 	eps, scale                                  float32
 	refs, owned                                 []*metalbackend.Weight
@@ -52,14 +54,49 @@ func metalDenseEligible(c Config, w ModelWeights, k *KVCache) bool {
 	// check here (rather than only inside newMetalDenseState) avoids retrying
 	// a doomed, non-trivial device allocation on every single decoded token
 	// once a too-long context is configured.
-	if !metalDenseDecodeEnabled || k == nil || k.F16 || k.I8 || k.MaxLen > 16384 || k.MaxLen <= 0 ||
+	if k == nil || k.MaxLen > metalDenseMaxKVLen || k.MaxLen <= 0 || k.PerPosKDim != c.NKVHeads*128 || k.PerPosVDim != c.NKVHeads*128 ||
+		!metalDenseModelEligible(c, w) {
+		return false
+	}
+	format := k.kvFormat()
+	switch format {
+	case kvF32:
+		if len(k.K) != c.NLayers || len(k.V) != c.NLayers {
+			return false
+		}
+	case kvF16:
+		if metalDenseLittleBitModel(w) || !metalDenseF16KVEnabled() ||
+			len(k.K16) != c.NLayers || len(k.V16) != c.NLayers {
+			return false
+		}
+	default:
+		return false
+	}
+	for i := range w.Layers {
+		if format == kvF16 {
+			if len(k.K16[i])/k.MaxLen < k.PerPosKDim || len(k.V16[i])/k.MaxLen < k.PerPosVDim ||
+				!metalKVShareable(k.K16[i]) || !metalKVShareable(k.V16[i]) {
+				return false
+			}
+		} else if len(k.K[i])/k.MaxLen < k.PerPosKDim || len(k.V[i])/k.MaxLen < k.PerPosVDim {
+			return false
+		}
+	}
+	return true
+}
+
+func metalDenseF16KVEnabled() bool {
+	return os.Getenv("GOPHERLLM_METAL_DENSE_F16_KV") != "0" && os.Getenv("GOPHERLLM_METAL_DENSE_SHARED_KV") != "0"
+}
+
+func metalDenseModelEligible(c Config, w ModelWeights) bool {
+	if !metalDenseDecodeEnabled ||
 		(c.Arch != "mistral3" && c.Arch != "ministral" && c.Arch != "qwen3" && c.Arch != "llama") ||
 		c.HeadDim != 128 || c.ValueDim != 128 || c.RopeDimensionCount != 128 || c.RopeThetaSWA != 0 ||
 		c.UseLayerNorm || c.ParallelResidual || c.UseGELU || c.UsesMLA || c.AttnLogitSoftcap != 0 ||
 		c.ResidualScale != 1 || c.usesAbsolutePositionEmbd() || c.usesALiBi() ||
 		c.NLayers <= 0 || len(w.Layers) != c.NLayers || len(w.OutputNorm) != c.Dim || !metalDenseZero(w.OutputNormBias) ||
-		c.NHeads <= 0 || c.NKVHeads <= 0 || c.NHeads%c.NKVHeads != 0 || max(1, c.KVMul) != c.NHeads/c.NKVHeads || len(c.LayerHeads)+len(c.LayerKVHeads)+len(c.LayerFFNDim) != 0 ||
-		k.PerPosKDim != c.NKVHeads*128 || k.PerPosVDim != c.NKVHeads*128 || len(k.K) != c.NLayers || len(k.V) != c.NLayers {
+		c.NHeads <= 0 || c.NKVHeads <= 0 || c.NHeads%c.NKVHeads != 0 || max(1, c.KVMul) != c.NHeads/c.NKVHeads || len(c.LayerHeads)+len(c.LayerKVHeads)+len(c.LayerFFNDim) != 0 {
 		return false
 	}
 	littleBit := metalDenseLittleBitModel(w)
@@ -71,8 +108,7 @@ func metalDenseEligible(c Config, w ModelWeights, k *KVCache) bool {
 		if l.HasQKV || l.HasGateUp || l.MoE != nil || l.MLA != nil ||
 			len(l.AttnNorm) != c.Dim || len(l.FFNNorm) != c.Dim ||
 			!metalDenseZero(l.AttnNormBias, l.FFNNormBias, l.BQ, l.BK, l.BV, l.BO, l.FFNUpBias, l.FFNDownBias) || len(l.PostAttnNorm)+len(l.PostFFNNorm)+len(l.AttnSinks) != 0 ||
-			(len(l.AttnQNorm) != 0 && len(l.AttnQNorm) != 128) || (len(l.AttnKNorm) != 0 && len(l.AttnKNorm) != 128) ||
-			len(k.K[i]) < k.MaxLen*k.PerPosKDim || len(k.V[i]) < k.MaxLen*k.PerPosVDim {
+			(len(l.AttnQNorm) != 0 && len(l.AttnQNorm) != 128) || (len(l.AttnKNorm) != 0 && len(l.AttnKNorm) != 128) {
 			return false
 		}
 		if littleBit {
@@ -81,6 +117,26 @@ func metalDenseEligible(c Config, w ModelWeights, k *KVCache) bool {
 			}
 		} else if l.W1.Metal == nil || l.WQ.LittleBit != nil || l.WK.LittleBit != nil || l.WV.LittleBit != nil || l.WO.LittleBit != nil ||
 			l.W1.LittleBit != nil || l.W2.LittleBit != nil || l.W3.LittleBit != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runner) metalKVAutoEligible() bool {
+	c, w := r.config, r.standard
+	if runtime.GOARCH != "arm64" || r.kind != loadedStandard || r.outOfCore || len(r.metalMapping) == 0 ||
+		(c.Arch != "ministral" && c.Arch != "mistral3") || c.Dim != 3072 || c.NHeads != 32 || c.NKVHeads != 8 || c.NLayers != 26 ||
+		c.SlidingWindow != 0 || c.MaxSeqLen < metalF16AutoMinKVLen || !metalDenseF16KVEnabled() ||
+		os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") == "0" || os.Getenv("GOPHERLLM_METAL_WHOLE_PREFILL") == "0" ||
+		!metalBatchAttentionEnabled || !metalFusedFFNEnabled || metalDenseLittleBitModel(w) || !metalDenseModelEligible(c, w) {
+		return false
+	}
+	if output, _ := metalDenseOutputWeight(c, w.Output); output == nil {
+		return false
+	}
+	for i := range w.Layers {
+		if _, ok := metalDenseLayerProjections(c, &w.Layers[i]); !ok {
 			return false
 		}
 	}
@@ -107,9 +163,13 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte) *m
 	if scale == 0 {
 		scale = float32(1 / math.Sqrt(128))
 	}
-	s := &metalDenseState{sharedK: make([][]float32, c.NLayers), sharedV: make([][]float32, c.NLayers), owner: &w.Layers[0], cache: k, dim: c.Dim, hidden: c.HiddenDim, heads: c.NHeads, kvheads: c.NKVHeads, layers: c.NLayers, window: c.SlidingWindow, eps: c.RMSNormEps, scale: c.AttentionScale}
+	s := &metalDenseState{sharedK: make([]unsafe.Pointer, c.NLayers), sharedV: make([]unsafe.Pointer, c.NLayers), owner: &w.Layers[0], cache: k, format: k.kvFormat(), maxLen: k.MaxLen, dim: c.Dim, hidden: c.HiddenDim, heads: c.NHeads, kvheads: c.NKVHeads, layers: c.NLayers, window: c.SlidingWindow, eps: c.RMSNormEps, scale: c.AttentionScale}
 	s.littleBit = metalDenseLittleBitModel(w)
-	s.decoder = metalbackend.NewDecoder(c.Dim, c.HiddenDim, c.NHeads, c.NKVHeads, c.NLayers, k.MaxLen, c.RMSNormEps, scale, w.OutputNorm)
+	if s.format == kvF16 {
+		s.decoder = metalbackend.NewDecoderF16KV(c.Dim, c.HiddenDim, c.NHeads, c.NKVHeads, c.NLayers, k.MaxLen, c.RMSNormEps, scale, w.OutputNorm)
+	} else {
+		s.decoder = metalbackend.NewDecoder(c.Dim, c.HiddenDim, c.NHeads, c.NKVHeads, c.NLayers, k.MaxLen, c.RMSNormEps, scale, w.OutputNorm)
+	}
 	if s.decoder == nil {
 		return nil
 	}
@@ -129,12 +189,20 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte) *m
 		} else if !s.bindQuantizedLayer(c, l, i, window, mapping) {
 			return fail()
 		}
-		if os.Getenv("GOPHERLLM_METAL_DENSE_SHARED_KV") != "0" && metalKVShareable(k.K[i]) && metalKVShareable(k.V[i]) {
+		if s.format == kvF16 {
+			s.pin.Pin(&k.K16[i][0])
+			s.pin.Pin(&k.V16[i][0])
+			if !s.decoder.BindCacheF16(i, k.K16[i], k.V16[i]) {
+				return fail()
+			}
+			s.sharedK[i] = unsafe.Pointer(&k.K16[i][0])
+			s.sharedV[i] = unsafe.Pointer(&k.V16[i][0])
+		} else if os.Getenv("GOPHERLLM_METAL_DENSE_SHARED_KV") != "0" && metalKVShareable(k.K[i]) && metalKVShareable(k.V[i]) {
 			s.pin.Pin(&k.K[i][0])
 			s.pin.Pin(&k.V[i][0])
 			if s.decoder.BindCache(i, k.K[i], k.V[i]) {
-				s.sharedK[i] = k.K[i]
-				s.sharedV[i] = k.V[i]
+				s.sharedK[i] = unsafe.Pointer(&k.K[i][0])
+				s.sharedV[i] = unsafe.Pointer(&k.V[i][0])
 			}
 		}
 	}
@@ -142,16 +210,27 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte) *m
 	return s
 }
 
-func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, window int, mapping []byte) bool {
+func metalDenseLayerProjections(c Config, l *LayerWeights) ([7]Weight, bool) {
 	matrices := [7]Weight{l.WQ, l.WK, l.WV, l.WO, l.W1, l.W3, l.W2}
 	rows := [7]int{c.NHeads * 128, c.NKVHeads * 128, c.NKVHeads * 128, c.Dim, c.HiddenDim, c.HiddenDim, c.Dim}
 	cols := [7]int{c.Dim, c.Dim, c.Dim, c.NHeads * 128, c.Dim, c.Dim, c.HiddenDim}
+	for j, m := range matrices {
+		if m.Rows != rows[j] || m.Cols != cols[j] || m.F32 != nil || m.Cols%256 != 0 ||
+			(m.Type != GGMLTypeQ4_K && m.Type != GGMLTypeQ6_K && m.Type != GGMLTypeQ8_0) {
+			return matrices, false
+		}
+	}
+	return matrices, true
+}
+
+func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, window int, mapping []byte) bool {
+	matrices, ok := metalDenseLayerProjections(c, l)
+	if !ok {
+		return false
+	}
 	var refs [7]*metalbackend.Weight
 	var quant [7]uint32
 	for j, m := range matrices {
-		if m.Rows != rows[j] || m.Cols != cols[j] || m.F32 != nil || m.Cols%256 != 0 {
-			return false
-		}
 		var p *metalbackend.Weight
 		switch m.Type {
 		case GGMLTypeQ4_K:
@@ -169,8 +248,6 @@ func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, windo
 			if m.Metal != nil {
 				p = m.Metal.q8
 			}
-		default:
-			return false
 		}
 		if p == nil {
 			borrow := weightBytesInMapping(m.Raw, mapping)
@@ -244,7 +321,13 @@ func tryMetalDenseVerify(ctx context.Context, c Config, w ModelWeights, k *KVCac
 	prepareDenseBatchInputs(c, w, b, tokens, start)
 	ensureLenNoClear(predictions, n)
 	work := &b.batch
-	ok, err := s.decoder.VerifyBatch(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, n, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat, recent, penalty, *predictions)
+	var ok bool
+	var err error
+	if s.format == kvF16 {
+		ok, err = s.decoder.VerifyBatchF16(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, n, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat, recent, penalty, *predictions)
+	} else {
+		ok, err = s.decoder.VerifyBatch(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, n, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat, recent, penalty, *predictions)
+	}
 	runtime.KeepAlive(s)
 	if !ok || err != nil {
 		return nil, false, err
@@ -254,22 +337,25 @@ func tryMetalDenseVerify(ctx context.Context, c Config, w ModelWeights, k *KVCac
 	return work.XN, true, nil
 }
 
-func (s *metalDenseState) bindOutput(c Config, w ModelWeights) bool {
-	if w.Output.LittleBit != nil || w.Output.F32 != nil || w.Output.Metal == nil || w.Output.Cols != c.Dim || w.Output.Rows != c.VocabSize {
-		return false
+func metalDenseOutputWeight(c Config, w Weight) (*metalbackend.Weight, uint32) {
+	if w.LittleBit != nil || w.F32 != nil || w.Metal == nil || w.Cols != c.Dim || w.Rows != c.VocabSize {
+		return nil, 0
 	}
-	var output *metalbackend.Weight
-	var quant uint32
-	switch w.Output.Type {
+	switch w.Type {
 	case GGMLTypeQ4_K:
-		output, quant = w.Output.Metal.q4, 4
+		return w.Metal.q4, 4
 	case GGMLTypeQ6_K:
-		output, quant = w.Output.Metal.q6, 6
+		return w.Metal.q6, 6
 	case GGMLTypeQ8_0:
-		output, quant = w.Output.Metal.q8, 8
+		return w.Metal.q8, 8
 	case GGMLTypeBF16:
-		output, quant = w.Output.Metal.bf16, 16
+		return w.Metal.bf16, 16
 	}
+	return nil, 0
+}
+
+func (s *metalDenseState) bindOutput(c Config, w ModelWeights) bool {
+	output, quant := metalDenseOutputWeight(c, w.Output)
 	if output == nil {
 		return false
 	}
@@ -312,11 +398,13 @@ func tryMetalDenseStep(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, to
 	}
 	ensureLenNoClear(&b.XN, c.Dim)
 	// CPU cache remains authoritative. Page-aligned pinned caches are shared
-	// directly; external allocations copy the prefix and read back the new row.
-	// Both preserve cache edits, rewinds, restoration and CPU fallback.
-	for i := range w.Layers {
-		if s.sharedK[i] == nil && !s.decoder.Cache(i, pos, k.K[i], k.V[i], true) {
-			return false
+	// directly. External F32 allocations copy the prefix and read back the new
+	// row. Both preserve cache edits, rewinds, restoration and CPU fallback.
+	if s.format == kvF32 {
+		for i := range w.Layers {
+			if s.sharedK[i] == nil && !s.decoder.Cache(i, pos, k.K[i], k.V[i], true) {
+				return false
+			}
 		}
 	}
 	if !s.decoder.Step(b.X, b.RopeSin, b.RopeCos, pairs, pos, ropeInterleaved(c.Arch), attentionTemperatureAt(c, pos), b.X, b.XN, projected, recent, penalty, next) {
@@ -324,9 +412,11 @@ func tryMetalDenseStep(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, to
 		b.metalDense = nil
 		return false
 	}
-	for i := range w.Layers {
-		if s.sharedK[i] == nil {
-			s.decoder.Cache(i, pos, k.K[i][pos*k.PerPosKDim:], k.V[i][pos*k.PerPosVDim:], false)
+	if s.format == kvF32 {
+		for i := range w.Layers {
+			if s.sharedK[i] == nil {
+				s.decoder.Cache(i, pos, k.K[i][pos*k.PerPosKDim:], k.V[i][pos*k.PerPosVDim:], false)
+			}
 		}
 	}
 	runtime.KeepAlive(s)
@@ -356,30 +446,54 @@ func metalDenseZero(vectors ...[]float32) bool {
 
 // Metal's no-copy buffers require page-aligned starts and lengths. Retain
 // enough capacity after the visible KV rows to round the buffer length up.
-func makeKVF32(n int) []float32 {
-	page := os.Getpagesize() / 4
+func makeKVF32(n int) []float32 { return makeMetalKV[float32](n) }
+func makeKVF16(n int) []uint16  { return makeMetalKV[uint16](n) }
+
+func makeMetalKV[T float32 | uint16](n int) []T {
+	var elem T
+	pageBytes := os.Getpagesize()
+	elemBytes := int(unsafe.Sizeof(elem))
+	page := pageBytes / elemBytes
 	if n <= 0 || n > int(^uint(0)>>1)-2*page {
-		return make([]float32, n)
+		return make([]T, n)
 	}
-	storage := make([]float32, n+2*page)
-	offset := int((uintptr(os.Getpagesize())-uintptr(unsafe.Pointer(&storage[0]))%uintptr(os.Getpagesize()))%uintptr(os.Getpagesize())) / 4
+	storage := make([]T, n+2*page)
+	offset := int((uintptr(pageBytes)-uintptr(unsafe.Pointer(&storage[0]))%uintptr(pageBytes))%uintptr(pageBytes)) / elemBytes
 	return storage[offset : offset+n]
 }
-func metalKVShareable(v []float32) bool {
+
+func metalKVShareable[T float32 | uint16](v []T) bool {
+	var elem T
 	page := os.Getpagesize()
-	return len(v) > 0 && uintptr(unsafe.Pointer(&v[0]))%uintptr(page) == 0 && cap(v) >= (len(v)*4+page-1)/page*(page/4)
+	n := page / int(unsafe.Sizeof(elem))
+	return len(v) > 0 && uintptr(unsafe.Pointer(&v[0]))%uintptr(page) == 0 && (len(v)-1)/n < cap(v)/n
 }
-func (s *metalDenseState) matchesCache(k *KVCache) bool {
-	if s.cache != k || len(k.K) != len(s.sharedK) || len(k.V) != len(s.sharedV) {
+
+func matchingMetalKVSlices[T float32 | uint16](keys, values [][]T, sharedK, sharedV []unsafe.Pointer, required int) bool {
+	if len(keys) != len(sharedK) || len(values) != len(sharedV) {
 		return false
 	}
-	for i, v := range s.sharedK {
-		if v != nil && (len(v) != len(k.K[i]) || len(s.sharedV[i]) != len(k.V[i]) ||
-			&v[0] != &k.K[i][0] || &s.sharedV[i][0] != &k.V[i][0]) {
+	for i, key := range keys {
+		value := values[i]
+		if len(key) < required || len(value) < required ||
+			(sharedK[i] != nil && unsafe.Pointer(unsafe.SliceData(key)) != sharedK[i]) ||
+			(sharedV[i] != nil && unsafe.Pointer(unsafe.SliceData(value)) != sharedV[i]) {
 			return false
 		}
 	}
 	return true
+}
+
+func (s *metalDenseState) matchesCache(k *KVCache) bool {
+	width := s.kvheads * 128
+	if s.cache != k || s.format != k.kvFormat() || s.maxLen != k.MaxLen || width != k.PerPosKDim || width != k.PerPosVDim {
+		return false
+	}
+	required := width * s.maxLen
+	if s.format == kvF16 {
+		return matchingMetalKVSlices(k.K16, k.V16, s.sharedK, s.sharedV, required)
+	}
+	return matchingMetalKVSlices(k.K, k.V, s.sharedK, s.sharedV, required)
 }
 
 // valid reports whether s is still the correct bound decoder for c/w/k: the
@@ -389,7 +503,7 @@ func (s *metalDenseState) matchesCache(k *KVCache) bool {
 // checks can have started failing, since nothing they inspect changes
 // without also changing one of these.
 func (s *metalDenseState) valid(c Config, w ModelWeights, k *KVCache) bool {
-	return s.matchesCache(k) && s.owner == &w.Layers[0] && s.cache == k && s.dim == c.Dim &&
+	return len(w.Layers) != 0 && s.matchesCache(k) && s.owner == &w.Layers[0] && s.dim == c.Dim &&
 		s.hidden == c.HiddenDim && s.heads == c.NHeads && s.kvheads == c.NKVHeads &&
 		s.layers == c.NLayers && s.window == c.SlidingWindow && s.eps == c.RMSNormEps && s.scale == c.AttentionScale
 }
@@ -471,9 +585,15 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 	}
 	var ok bool
 	var err error
-	if !allRows && !metalDenseLittleBitModel(w) && os.Getenv("GOPHERLLM_NO_METAL_PREFILL_TAIL") != "1" {
+	generation := !allRows && !metalDenseLittleBitModel(w) && os.Getenv("GOPHERLLM_NO_METAL_PREFILL_TAIL") != "1"
+	switch {
+	case s.format == kvF16 && generation:
+		ok, err = s.decoder.PrefillGenerationF16(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat, last)
+	case s.format == kvF16:
+		ok, err = s.decoder.PrefillBatchF16(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat)
+	case generation:
 		ok, err = s.decoder.PrefillGeneration(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat, last)
-	} else {
+	default:
 		ok, err = s.decoder.PrefillBatch(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat)
 	}
 	runtime.KeepAlive(s)
@@ -534,7 +654,7 @@ var metalBatchAttentionTiled = os.Getenv("GOPHERLLM_METAL_BATCH_ATTENTION_TILED"
 // goroutines, where Metal parallelizes across thousands of independent
 // (token, head) GPU threads instead.
 func metalDenseBatchAttention(b *DecodeBuffer, layer int, cache *KVCache, q []float32, startPos, batch int, out []float32) bool {
-	if !metalBatchAttentionEnabled || b == nil || b.metalDense == nil || cache == nil {
+	if !metalBatchAttentionEnabled || b == nil || b.metalDense == nil || cache == nil || cache.kvFormat() != kvF32 {
 		return false
 	}
 	s := b.metalDense
