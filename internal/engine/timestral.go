@@ -252,6 +252,9 @@ func loadTimestral(c timestralConfig, tensors *SafetensorsFile) (*TimestralModel
 			if gate == "sdpa_sigmoid" {
 				a.gate = l.linear(prefix+"._gate", d, d, c.AttentionBias)
 			}
+			if l.err == nil {
+				a.qkv.packHeads(d, c.Heads)
+			}
 			layer.attentions = append(layer.attentions, a)
 		}
 	}

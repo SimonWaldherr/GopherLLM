@@ -272,7 +272,7 @@ func loadClipstral(ctx context.Context, data, tokJSON []byte, file *mmapfile.Fil
 	return m, nil
 }
 
-// Close waits for in-flight embeddings and releases the mapped checkpoint.
+// Close waits for current uses of the checkpoint and releases its mapping.
 func (m *ClipstralModel) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

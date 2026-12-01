@@ -13,6 +13,15 @@ type timestralHistory struct {
 	role            timestralRole
 }
 
+// Forecast blocks are consumed before the next block writes scratch. Only the
+// final quantile arrays belong to the result, so both signed passes can share
+// this request-local storage without retaining it on the loaded model.
+type timestralForecastScratch struct {
+	patchInput, patchOutput, hidden, headInput, raw timestralMatrix
+	projection                                      timestralProjectionScratch
+	transformer                                     timestralTransformerScratch
+}
+
 // Forecast applies the standard Timestral symmetric forecast and nonnegative
 // clipping. Requests contain one group of jointly modeled target rows.
 func (m *TimestralModel) Forecast(ctx context.Context, req TimestralRequest) (TimestralForecast, error) {
@@ -25,11 +34,12 @@ func (m *TimestralModel) Forecast(ctx context.Context, req TimestralRequest) (Ti
 	if len(req.CategoricalPastCovariates)+len(req.CategoricalKnownCovariates) > 0 {
 		req = m.encodeCategorical(req)
 	}
-	base, err := m.forecastPass(ctx, req, 1)
+	var scratch timestralForecastScratch
+	base, err := m.forecastPass(ctx, req, 1, &scratch)
 	if err != nil {
 		return TimestralForecast{}, err
 	}
-	mirrored, err := m.forecastPass(ctx, req, -1)
+	mirrored, err := m.forecastPass(ctx, req, -1, &scratch)
 	if err != nil {
 		return TimestralForecast{}, err
 	}
@@ -161,7 +171,7 @@ func timestralHistoryOf(values []float32, mask []bool, contextLength, patchSize,
 	return h
 }
 
-func (m *TimestralModel) forecastPass(ctx context.Context, req TimestralRequest, sign float32) ([][][]float32, error) {
+func (m *TimestralModel) forecastPass(ctx context.Context, req TimestralRequest, sign float32, scratch *timestralForecastScratch) ([][][]float32, error) {
 	c := m.config
 	length, horizon := len(req.Context[0]), req.PredictionLength
 	rows := make([]timestralHistory, 0, len(req.Context)+len(req.PastCovariates)+len(req.KnownCovariates))
@@ -188,7 +198,7 @@ func (m *TimestralModel) forecastPass(ctx context.Context, req TimestralRequest,
 	for start := 0; start < horizon; start += perBlock {
 		steps := min(perBlock, horizon-start)
 		patches := (steps + c.PatchSize - 1) / c.PatchSize
-		block, err := m.forecastBlock(ctx, rows, len(out), start, patches)
+		block, err := m.forecastBlock(ctx, rows, len(out), start, patches, scratch)
 		if err != nil {
 			return nil, err
 		}
@@ -274,7 +284,7 @@ func timestralForecastCap(values []float32, observed []bool, minimum float32) [2
 	}
 }
 
-func (m *TimestralModel) forecastBlock(ctx context.Context, rows []timestralHistory, targets, offset, patches int) ([][][]float32, error) {
+func (m *TimestralModel) forecastBlock(ctx context.Context, rows []timestralHistory, targets, offset, patches int, scratch *timestralForecastScratch) ([][][]float32, error) {
 	c := m.config
 	ps := c.PatchSize
 	layout := timestralLayout{
@@ -289,7 +299,8 @@ func (m *TimestralModel) forecastBlock(ctx context.Context, rows []timestralHist
 	if len(rows)*layout.slots > (8<<20)/max(c.Hidden, c.Dim) {
 		return nil, fmt.Errorf("timestral: too many rows for this context and checkpoint size")
 	}
-	patchIn := audioMatrixRows(len(rows)*layout.encoder, 2*ps)
+	patchRows := len(rows) * layout.encoder
+	patchIn := scratch.patchInput.resize(patchRows, 2*ps, true)
 	contextStats := make([]timestralMoments, targets)
 	layout.first = layout.encoder
 	for i, row := range rows {
@@ -310,8 +321,9 @@ func (m *TimestralModel) forecastBlock(ctx context.Context, rows []timestralHist
 	if layout.first == layout.encoder {
 		layout.first = 0
 	}
-	patchOut := m.patch.batch(patchIn)
-	full := audioMatrixRows(len(rows)*layout.slots, c.Dim)
+	patchOut := scratch.patchOutput.resize(patchRows, c.Dim, false)
+	m.patch.batch(patchIn, patchOut, &scratch.projection)
+	full := scratch.hidden.resize(len(rows)*layout.slots, c.Dim, false)
 	for i := range rows {
 		series := full[i*layout.slots : (i+1)*layout.slots]
 		for j := range layout.encoder {
@@ -321,17 +333,18 @@ func (m *TimestralModel) forecastBlock(ctx context.Context, rows []timestralHist
 			copy(series[j], m.query)
 		}
 	}
-	if err := m.transformer(ctx, layout, full); err != nil {
+	if err := m.transformer(ctx, layout, full, &scratch.transformer); err != nil {
 		return nil, err
 	}
-	headIn := audioMatrixRows(targets*patches, c.Dim)
+	headIn := scratch.headInput.resize(targets*patches, c.Dim, false)
 	for i := range targets {
 		for j := range patches {
 			rmsNormInto(full[i*layout.slots+layout.encoder+j], m.norm, c.Epsilon, &headIn[i*patches+j])
 		}
 	}
-	raw := m.head.batch(headIn)
 	nq := len(c.Quantiles)
+	raw := scratch.raw.resize(targets*patches, ps*nq, false)
+	m.head.batch(headIn, raw, &scratch.projection)
 	out := make([][][]float32, targets)
 	for i := range out {
 		out[i] = make([][]float32, patches*ps)

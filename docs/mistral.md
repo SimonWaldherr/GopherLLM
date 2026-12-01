@@ -48,6 +48,11 @@ llama.cpp on two text decisions and one image decision at threshold 0.5.
 The Go implementation scores all recognized single-token answer spellings.
 The llama.cpp comparison uses the model card's top-20 log-probability method.
 
+Repeated classifications on one open model reuse the tokenizer's answer IDs
+and the fixed system prompt's K/V rows when the bounded inference workspace
+can retain them. The policy instruction, query, and document are evaluated
+with each request.
+
 | Document | GopherLLM yes score | llama.cpp yes score |
 |---|---:|---:|
 | Bicycle described in text | 0.96965 | 0.96757 |
@@ -76,3 +81,37 @@ Q2_K checkpoint. A four-token function completion matched llama.cpp
 byte-for-byte, including whitespace. A separate 12-token sample agreed on
 the initial Python expression and diverged in the continuation after it.
 [Tested Mamba GGUF](https://huggingface.co/gabriellarson/Mamba-Codestral-7B-v0.1-GGUF/blob/d9d15af/Mamba-Codestral-7B-v0.1-Q2_K.gguf)
+
+## Local performance checks
+
+These are medians from three paired runs on an M2 Max with
+`GOMAXPROCS=8`, compared with `b9343fd`. Each pair alternated which build
+ran first. The allocation column reports Go heap bytes allocated per
+operation. Models were already open when timed.
+
+| Workload | Time before → after | Go allocations before → after |
+|---|---:|---:|
+| Mistral OCR, 8 MiB upload to a mock transport | 13.30 → 4.44 ms | 67.0 MiB → 71 KiB |
+| Shieldstral Q4_K_M, alternating short text documents on CPU with a warmed prefix | 1.53 → 0.69 s | 1.87 MiB → 211 KiB |
+| Timestral 5M, 8,192 history steps with covariates on CPU | 185 → 159 ms | 29.0 → 16.0 MiB |
+| Clipstral BF16, four 112px frames on Metal | 50.2 → 49.0 ms | 690 → 176 KiB |
+
+Clipstral's image timings and video timings overlapped across builds. The
+video allocation reduction was consistent. The OCR run measures local
+request preparation and body streaming through a mock transport, with
+16 uploads per sample.
+
+On Apple Silicon, the resident Metal decoder also handles Ministral prompt
+blocks shorter than 16 tokens, including appends after a prompt cache hit.
+Single-token blocks reuse the decode projections and fused SwiGLU while
+retaining staged KV publication and cancellation checks. Blocks of 8–16
+tokens use a 16-position SIMD matrix tile on supported Metal devices.
+For Ministral's 32-query-head and 8-KV-head geometry, Metal overlaps
+independent projections as soon as the generation block uses matrix kernels.
+
+On the same M2 Max, the Ministral 3B Q4_K_M decode benchmark with an
+8,192-token prefix measured 54.9 → 60.4 tokens/s when using 256-position
+attention blocks in place of 32-position blocks. Both variants produced
+the same 32-token greedy continuation. The benchmark notes document
+prefill, decode and the parity checks on the real checkpoints.
+[Ministral Metal performance](../benchmarks/metal/ministral-decode.md)

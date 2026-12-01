@@ -3199,7 +3199,11 @@ func (d *Decoder) prefillBatch(ctx context.Context, input, sn, cs, temperature [
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if d == nil || d.ptr == nil || batch < 2 || batch > 256 || start < 0 || start > d.maxlen-batch || len(keys) != d.layers || len(values) != d.layers || len(input) < batch*d.dim || len(residual) < batch*d.dim || len(output) < batch*d.dim || len(sn) < batch*64 || len(cs) < batch*64 || len(temperature) < batch {
+	minBatch := 1
+	if mode == C.GLLM_PREFILL_ALL_ROWS {
+		minBatch = 2
+	}
+	if d == nil || d.ptr == nil || batch < minBatch || batch > 256 || start < 0 || start > d.maxlen-batch || len(keys) != d.layers || len(values) != d.layers || len(input) < batch*d.dim || len(residual) < batch*d.dim || len(output) < batch*d.dim || len(sn) < batch*64 || len(cs) < batch*64 || len(temperature) < batch {
 		return false, nil
 	}
 	if recent != nil && (d.outputRows <= 0 || d.bf16Output || d.littleBit) {

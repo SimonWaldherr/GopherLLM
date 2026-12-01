@@ -47,6 +47,11 @@ In Go, use `gopherllm.OpenTimestral(modelDir)` and
 `float32(math.NaN())` for missing numeric observations and `math.NaN()` for
 missing category IDs. The Go API accepts one group of variates per call.
 
+The loader orders Q/K/V weights by attention head once. Each forecast reuses
+its own work buffers across blocks and both signed passes. A forecast with
+one target and zero covariates skips query and key projections in variate
+attention.
+
 The implementation follows [Mistral's Apache-2.0 reference code](https://github.com/mistralai/timestral)
 for checkpoint compatibility. Model weights use the terms in their respective
 model cards.

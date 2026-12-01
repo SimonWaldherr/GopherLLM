@@ -191,10 +191,12 @@ func TestMinistralConfiguredDecode(t *testing.T) {
 			}
 			state := buf.metalDense
 			median := specABDuration(decodeTimes).Seconds()
+			prefillMedian := specABDuration(prefillTimes).Seconds()
 			report := map[string]any{
 				"mode": mode.name, "model": path, "threads": 8, "kv": "f32", "seed": 1, "depth": depth, "steps": steps,
 				"input_digest": specABDigest(tokens), "median_seconds": median, "tokens_per_second": float64(steps) / median,
-				"median_prefill_seconds": specABDuration(prefillTimes).Seconds(), "samples": samples,
+				"median_prefill_seconds": prefillMedian, "prefill_tokens_per_second": float64(depth) / prefillMedian,
+				"samples":               samples,
 				"borrowed_weight_bytes": state.borrowedWeightBytes, "copied_weight_bytes": state.copiedWeightBytes,
 			}
 			if mode.greedy {

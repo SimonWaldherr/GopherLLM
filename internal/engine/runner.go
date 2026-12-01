@@ -108,6 +108,7 @@ type Runner struct {
 	bertScratch    bertEmbeddingScratch
 	prefixCache    prefixCacheState
 	conversations  conversationCache
+	shieldstral    *shieldstralPrompt // fixed tokenizer data, guarded by genLock
 	// mistralPrefixCacheMu protects the opt-in render-time cache used by the
 	// Mistral/Ministral chat renderer. Unlike prefixCache, it is intentionally
 	// reachable from concurrent PrepareChatContext calls, which do not take
@@ -664,6 +665,7 @@ func (r *Runner) Close() error {
 	r.bertScratch = bertEmbeddingScratch{}
 	r.prefixCache = prefixCacheState{}
 	r.conversations = conversationCache{}
+	r.shieldstral = nil
 	r.DisableMistralPromptPrefixCache()
 	r.DisableMistralKVPrefixCache()
 	// Close every shard of an out-of-core split model, keeping the first

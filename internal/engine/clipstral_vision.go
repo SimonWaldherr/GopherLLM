@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"image"
 	"math"
 )
 
@@ -78,27 +79,27 @@ func (l *clipstralWeights) temporalTower(c clipstralTowerConfig) clipstralTempor
 func (s *clipstralScratch) temporalRoPE(n, height, width int, c clipstralTowerConfig) clipstralRoPE {
 	ensureLenNoClear(&s.rope, n*c.headDim)
 	half := c.headDim / 2
-	spatial := half / 3
-	temporal := half - 2*spatial
+	spatial := 2 * (half / 3)
+	temporal := c.headDim - 2*spatial
 	area := height * width
-	for i := range half {
-		index, count := i, temporal
-		if i >= temporal {
-			index, count = (i-temporal)%spatial, spatial
-		}
-		freq := float32(math.Pow(c.theta, -float64(index)/float64(count)))
-		for j := range n {
-			p := j / area
-			switch {
-			case i >= temporal+spatial:
-				p = j % width
-			case i >= temporal:
-				p = (j % area) / width
-			}
-			sn, cs := math.Sincos(float64(float32(p) * freq))
-			base := j*c.headDim + 2*i
-			s.rope[base], s.rope[base+1] = float32(cs), float32(sn)
-		}
+	frames := (n + area - 1) / area
+	timeSize, verticalSize := frames*temporal, height*spatial
+	ensureLenNoClear(&s.ropeAxes, timeSize+verticalSize+width*spatial)
+	time, vertical, horizontal := s.ropeAxes[:timeSize], s.ropeAxes[timeSize:timeSize+verticalSize], s.ropeAxes[timeSize+verticalSize:]
+	fill := func(dst []float32, positions, pairs int) {
+		fillClipstralAxis(dst, positions, pairs, func(pair int) float32 {
+			return float32(math.Pow(c.theta, -float64(pair)/float64(pairs)))
+		})
+	}
+	fill(time, frames, temporal/2)
+	fill(vertical, height, spatial/2)
+	fill(horizontal, width, spatial/2)
+	for row := range n {
+		frame, y, x := row/area, (row%area)/width, row%width
+		phase := s.rope[row*c.headDim:][:c.headDim]
+		copy(phase[:temporal], time[frame*temporal:][:temporal])
+		copy(phase[temporal:temporal+spatial], vertical[y*spatial:][:spatial])
+		copy(phase[temporal+spatial:], horizontal[x*spatial:][:spatial])
 	}
 	return clipstralRoPE{cosSin: s.rope, splitHalf: true}
 }
@@ -213,21 +214,25 @@ func clipstralRows(x *clipstralBatch, first, n, dim int) clipstralBatch {
 	return clipstralBatch{flat: x.flat[first*dim : (first+n)*dim], rows: x.rows[first : first+n]}
 }
 
-func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, frames [][]float32, width, height int, out *clipstralBatch) error {
+func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, count, width, height int, load func(int) ([]float32, error), out *clipstralBatch) error {
 	c := v.tower.config
 	w, h := width/v.patch, height/v.patch
 	tokens := w * h
 	merged := (w / v.merge) * (h / v.merge)
 	rope := s.prepareRoPE(tokens, c.headDim, c.theta, w)
 	framesPerBatch := v.tower.metal.maxRows(c, false) / tokens
-	if len(frames) > 1 && framesPerBatch > 1 {
+	if count > 1 && framesPerBatch > 1 {
 		// Frames share the projection batch. Only the temporal tower may
 		// attend across frame boundaries.
-		for first := 0; first < len(frames); first += framesPerBatch {
-			input := frames[first:min(first+framesPerBatch, len(frames))]
-			x := s.x.resize(tokens*len(input), c.dim)
-			for i, frame := range input {
+		for first := 0; first < count; first += framesPerBatch {
+			group := min(framesPerBatch, count-first)
+			x := s.x.resize(tokens*group, c.dim)
+			for i := range group {
 				if err := ctx.Err(); err != nil {
+					return err
+				}
+				frame, err := load(first + i)
+				if err != nil {
 					return err
 				}
 				patches := clipstralRows(x, i*tokens, tokens, c.dim)
@@ -236,7 +241,7 @@ func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, frame
 			if _, err := v.tower.metal.forwardSegmented(ctx, c, x, rope, tokens, false); err != nil {
 				return err
 			}
-			for i := range input {
+			for i := range group {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -248,8 +253,12 @@ func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, frame
 		return ctx.Err()
 	}
 	x := s.x.resize(tokens, c.dim)
-	for i, frame := range frames {
+	for i := range count {
 		if err := ctx.Err(); err != nil {
+			return err
+		}
+		frame, err := load(i)
+		if err != nil {
 			return err
 		}
 		v.stem(s, frame, width, height, x)
@@ -265,16 +274,16 @@ func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, frame
 // EmbedImagePixels embeds one already normalized RGB image in planar CHW
 // order. Width and height must be multiples of the model's patch merge unit.
 func (m *ClipstralModel) EmbedImagePixels(ctx context.Context, pixels []float32, width, height int) ([]float32, error) {
-	return m.embedVisual(ctx, [][]float32{pixels}, width, height, false)
+	return m.embedVisual(ctx, [][]float32{pixels}, nil, width, height, false)
 }
 
 // EmbedVideoPixels embeds normalized RGB frames in temporal order. Each frame
 // has the same width, height and CHW layout as EmbedImagePixels.
 func (m *ClipstralModel) EmbedVideoPixels(ctx context.Context, frames [][]float32, width, height int) ([]float32, error) {
-	return m.embedVisual(ctx, frames, width, height, true)
+	return m.embedVisual(ctx, frames, nil, width, height, true)
 }
 
-func (m *ClipstralModel) embedVisual(ctx context.Context, frames [][]float32, width, height int, video bool) ([]float32, error) {
+func (m *ClipstralModel) embedVisual(ctx context.Context, frames [][]float32, images []image.Image, width, height int, video bool) ([]float32, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if m.mapped == nil {
@@ -291,8 +300,9 @@ func (m *ClipstralModel) embedVisual(ctx context.Context, frames [][]float32, wi
 	}
 	w, h := width/unit, height/unit
 	n := w * h
-	if len(frames) == 0 || len(frames) > clipstralMaxTokens/n {
-		return nil, fmt.Errorf("clipstral: invalid frame count %d for grid %dx%d", len(frames), w, h)
+	count := len(frames) + len(images)
+	if count == 0 || count > clipstralMaxTokens/n {
+		return nil, fmt.Errorf("clipstral: invalid frame count %d for grid %dx%d", count, w, h)
 	}
 	if video && len(m.temporal.blocks) == 0 {
 		return nil, fmt.Errorf("clipstral: model has no temporal encoder")
@@ -302,11 +312,27 @@ func (m *ClipstralModel) embedVisual(ctx context.Context, frames [][]float32, wi
 			return nil, fmt.Errorf("clipstral: frame %d has %d values, want %d", i, len(frame), 3*width*height)
 		}
 	}
+	load := func(i int) ([]float32, error) { return frames[i], nil }
+	if len(images) != 0 {
+		var resizer clipstralRGBResizer
+		load = func(i int) (pixels []float32, err error) {
+			// An image may invoke caller code from Bounds or At. Reacquire
+			// the lock before the stem uses weights and on a panic unwind.
+			m.mu.RUnlock()
+			defer func() {
+				m.mu.RLock()
+				if err == nil && m.mapped == nil {
+					pixels, err = nil, fmt.Errorf("clipstral: model is closed")
+				}
+			}()
+			return resizer.resize(ctx, images[i], width, height)
+		}
+	}
 	s := m.scratch.Get().(*clipstralScratch)
 	defer m.scratch.Put(s)
 	dim := v.tower.config.dim
-	all := s.visual.resize(len(frames)*n, dim)
-	if err := v.frames(ctx, s, frames, width, height, all); err != nil {
+	all := s.visual.resize(count*n, dim)
+	if err := v.frames(ctx, s, count, width, height, load, all); err != nil {
 		return nil, err
 	}
 	if video {

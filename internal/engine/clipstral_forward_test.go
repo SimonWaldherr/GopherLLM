@@ -1,9 +1,70 @@
 package engine
 
 import (
+	"math"
 	"math/rand"
 	"testing"
 )
+
+func TestClipstralAxisRoPEMatchesDirectPhases(t *testing.T) {
+	const n, width, height, head, theta = 27, 4, 3, 128, 10000
+	var scratch clipstralScratch
+	check := func(phases []float32, row, pair, pos int, freq float32) {
+		t.Helper()
+		sin, cos := math.Sincos(float64(float32(pos) * freq))
+		base := row*head + 2*pair
+		if phases[base] != float32(cos) || phases[base+1] != float32(sin) {
+			t.Fatalf("row %d pair %d: phases %v, want %g/%g", row, pair, phases[base:base+2], cos, sin)
+		}
+	}
+	spatial := scratch.prepareRoPE(n, head, theta, width)
+	for row := range n {
+		for pair := range head / 2 {
+			pos, index := row/width, 2*pair
+			if pair >= head/4 {
+				pos, index = row%width, 2*(pair-head/4)+1
+			}
+			check(spatial.cosSin, row, pair, pos, float32(1/math.Pow(theta, float64(2*index)/head)))
+		}
+	}
+	temporal := scratch.temporalRoPE(n, height, width, clipstralTowerConfig{headDim: head, theta: theta})
+	const spatialPairs = (head / 2) / 3
+	const temporalPairs = head/2 - 2*spatialPairs
+	for row := range n {
+		for pair := range head / 2 {
+			pos, index, pairs := row/(height*width), pair, temporalPairs
+			if pair >= temporalPairs {
+				pos, index, pairs = (row/width)%height, (pair-temporalPairs)%spatialPairs, spatialPairs
+			}
+			if pair >= temporalPairs+spatialPairs {
+				pos = row % width
+			}
+			check(temporal.cosSin, row, pair, pos, float32(math.Pow(theta, -float64(index)/float64(pairs))))
+		}
+	}
+}
+
+func BenchmarkClipstralRotaryPhases(b *testing.B) {
+	b.Run("Image448", func(b *testing.B) {
+		var scratch clipstralScratch
+		scratch.prepareRoPE(32*18, 128, 10000, 32)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			scratch.prepareRoPE(32*18, 128, 10000, 32)
+		}
+	})
+	b.Run("Video16x224", func(b *testing.B) {
+		var scratch clipstralScratch
+		config := clipstralTowerConfig{headDim: 128, theta: 10000}
+		scratch.temporalRoPE(16*5*8, 5, 8, config)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			scratch.temporalRoPE(16*5*8, 5, 8, config)
+		}
+	})
+}
 
 func TestClipstralPackedCPUEOS(t *testing.T) {
 	const dim = 32

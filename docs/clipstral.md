@@ -26,7 +26,9 @@ Images use Clipstral's keep-ratio area resize and RGB normalization. The
 longest side defaults to 448 pixels for images and 224 for video. Each side
 rounds up to the model's patch merge unit. `-size` overrides the longest side.
 Video input consists of decoded frames in presentation order. The caller
-controls decoding and sampling. The image and video pixel APIs also accept
+controls decoding and sampling. Video preprocessing reuses a single
+normalized RGB buffer and shares resize weights across consecutive frames
+with the same dimensions. The image and video pixel APIs also accept
 normalized planar RGB data for custom preprocessing.
 
 The Go API exposes `OpenClipstral`, `EmbedText`, `EmbedBatch`, `EmbedImage`,

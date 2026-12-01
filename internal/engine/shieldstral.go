@@ -27,6 +27,12 @@ type ShieldstralResult struct {
 	Flagged bool    `json:"flagged"`
 }
 
+type shieldstralPrompt struct {
+	prefix  []uint32
+	instEnd uint32
+	yes, no []uint32
+}
+
 // ClassifyShieldstral runs one forward pass using the Shieldstral 1.0 prompt
 // and its binary output scores. Open the text GGUF with WithVisionProjector
 // before classifying images.
@@ -55,11 +61,11 @@ func (m *Model) ClassifyShieldstral(ctx context.Context, request ShieldstralRequ
 	if !r.isShieldstral() {
 		return result, errors.New("shieldstral: classifier requires a Shieldstral GGUF checkpoint")
 	}
-	yes, no := shieldstralAnswerTokens(r.tok)
-	if len(yes) == 0 || len(no) == 0 {
-		return result, errors.New("shieldstral: tokenizer has no yes or no answer token")
+	prompt, err := r.shieldstralPrompt()
+	if err != nil {
+		return result, err
 	}
-	tokens, embeds, err := r.renderShieldstral(request)
+	tokens, embeds, err := r.renderShieldstral(prompt, request)
 	if err != nil {
 		return result, err
 	}
@@ -71,30 +77,38 @@ func (m *Model) ClassifyShieldstral(ctx context.Context, request ShieldstralRequ
 	}
 
 	cache, buf := r.generationWorkspace(len(tokens))
+	// Only the fixed model system prompt comes before all caller text and
+	// image embeddings. Its K/V rows are safe to reuse across documents.
+	start := r.prefixReuse(cache, prompt.prefix)
+	var residentTokens []uint32
 	if r.prefixCache.cache == cache {
+		residentTokens = r.prefixCache.tokens[:0]
 		r.clearPrefixCache()
 	}
 	defer releaseTransientMetalCache(buf, cache, r.workspaceCache)
 	buf.ImageEmbeds = embeds
 	defer func() { buf.ImageEmbeds = nil }()
 	if r.canBatchPrefill() {
-		if err := r.prefillBatched(ctx, cache, buf, tokens, nil); err != nil {
+		if err := r.prefillBatchedAt(ctx, cache, buf, tokens[start:], start, nil); err != nil {
 			return result, err
 		}
 	} else {
-		for pos, token := range tokens {
+		for pos := start; pos < len(tokens); pos++ {
 			if err := ctx.Err(); err != nil {
 				return result, err
 			}
-			r.forwardPrefillToken(cache, buf, token, pos)
+			r.forwardPrefillToken(cache, buf, tokens[pos], pos)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	score, err := r.shieldstralScore(buf, yes, no)
+	score, err := r.shieldstralScore(buf, prompt.yes, prompt.no)
 	if err != nil {
 		return result, err
+	}
+	if r.prefixCacheSupported(cache) {
+		r.prefixCache = prefixCacheState{cache: cache, tokens: append(residentTokens, prompt.prefix...)}
 	}
 	return ShieldstralResult{Score: score, Flagged: score > threshold}, nil
 }
@@ -114,17 +128,33 @@ func (r *Runner) isShieldstral() bool {
 // This fixed system message is part of the model's published input format.
 const shieldstralSystem = `Judge whether the Document meets the requirements based on the Query and the Instruction provided. Note that the answer can only be "yes" or "no".`
 
-func (r *Runner) renderShieldstral(request ShieldstralRequest) ([]uint32, map[int][]float32, error) {
+// shieldstralPrompt runs under the inference lease. The answer vocabulary and
+// the fixed system message are independent of every classification request.
+func (r *Runner) shieldstralPrompt() (*shieldstralPrompt, error) {
+	if r.shieldstral != nil {
+		return r.shieldstral, nil
+	}
 	t := r.tok
+	yes, no := shieldstralAnswerTokens(t)
+	if len(yes) == 0 || len(no) == 0 {
+		return nil, errors.New("shieldstral: tokenizer has no yes or no answer token")
+	}
 	sys, sysEnd, systemTokens := r.systemPromptTokens()
 	inst, hasInst := t.SpecialID("[INST]")
 	instEnd, hasInstEnd := t.SpecialID("[/INST]")
 	if !systemTokens || !hasInst || !hasInstEnd {
-		return nil, nil, errors.New("shieldstral: tokenizer is missing system or instruction control tokens")
+		return nil, errors.New("shieldstral: tokenizer is missing system or instruction control tokens")
 	}
-	tokens := []uint32{t.BOSID, sys}
-	tokens = append(tokens, t.EncodeWithoutBOS(shieldstralSystem)...)
-	tokens = append(tokens, sysEnd, inst)
+	prefix := []uint32{t.BOSID, sys}
+	prefix = append(prefix, t.EncodeWithoutBOS(shieldstralSystem)...)
+	prefix = append(prefix, sysEnd, inst)
+	r.shieldstral = &shieldstralPrompt{prefix: prefix, instEnd: instEnd, yes: yes, no: no}
+	return r.shieldstral, nil
+}
+
+func (r *Runner) renderShieldstral(prompt *shieldstralPrompt, request ShieldstralRequest) ([]uint32, map[int][]float32, error) {
+	t := r.tok
+	tokens := append([]uint32(nil), prompt.prefix...)
 	prefix := "<Instruct>: " + request.Instruction + "\n\n<Query>: " + request.Query + "\n\n<Document>: "
 	var embeds map[int][]float32
 	if request.Image == nil {
@@ -140,7 +170,7 @@ func (r *Runner) renderShieldstral(request ShieldstralRequest) ([]uint32, map[in
 		}
 		tokens = append(tokens, t.EncodeWithoutBOS(" "+request.Document+"\n\n")...)
 	}
-	return append(tokens, instEnd), embeds, nil
+	return append(tokens, prompt.instEnd), embeds, nil
 }
 
 func shieldstralAnswerTokens(tok *Tokenizer) (yes, no []uint32) {
@@ -162,9 +192,12 @@ func (r *Runner) shieldstralScore(buf *DecodeBuffer, yes, no []uint32) (float64,
 	if output.F32 != nil {
 		rows = len(output.F32) / r.config.Dim
 	}
-	var row, logits []float32
+	// Prefill has finished, so projection scratch can hold an answer row.
+	row := buf.Proj
+	var logits []float32
 	if output.LittleBit != nil || (output.F32 == nil && len(output.Raw) == 0) {
-		ProjectLogitsInto(r.config, weights, buf, &logits)
+		ProjectLogitsInto(r.config, weights, buf, &buf.Logits)
+		logits = buf.Logits
 	}
 	// Only the answer rows are needed for the renormalized binary score.
 	// Compare every one-token spelling in each class, including case and

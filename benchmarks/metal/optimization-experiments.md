@@ -5,6 +5,29 @@ own starting build. [Decoder comparison](decoder-comparison.md).
 
 ## Prefill on real Ministral and Qwen checkpoints
 
+### Matrix tiles and scheduling for short Ministral blocks
+
+Extending the 32-token tile to four new tokens slowed Ministral 3B from
+34.4 to 63.6 ms and Ministral 14B from 143.6 to 210.3 ms. A 16-token tile
+improved on the 32-token tile at four tokens, reaching 53.0 ms and 160.3
+ms in a separate run. Four-token blocks keep the register-based vectors.
+[Ministral short-block measurements](ministral-decode.md#matrix-tiles-for-816-tokens)
+
+Forcing a concurrent encoder with the original short vector path left
+logits unchanged but produced mixed timing results. On the M2 Max the
+3B eight-token append went from 65.4 to 61.2 ms, while the 14B 15-token
+append went from 428.8 to 434.0 ms. Both comparisons used a 128-token
+prefix, four warm samples per mode, and Q4_K_M checkpoints. The small
+matrix path benefits more from concurrent dispatch than the vector path.
+
+Splitting the narrow FFN down projection into eight K ranges increased
+27-token prefill from 414.7 to 425.3 tokens/s on 3B and from 124.6 to
+126.3 tokens/s on 14B. At 48 tokens the 14B comparison exceeded the
+validation tolerance, with relative logit L2 error of 1.62e-4. The
+prototype stayed out of the runtime.
+
+### Larger matrix tiles
+
 The whole-prefill benchmark processes fixed input IDs and measures the
 transformer body without reading vocabulary logits. Each 256-token value
 below is the median of two benchmark averages, with two timed submissions
@@ -402,6 +425,112 @@ ending the graph's compute encoder for each MPS operation. The matrix
 path stays packed. [Apple MPS matrix multiplication](https://developer.apple.com/documentation/metalperformanceshaders/mpsmatrixmultiplication)
 
 ## Dense decode on real checkpoints
+
+### GQA scheduling and split width at an 8K prefix
+
+Flash-Decoding splits the KV sequence to expose GPU parallelism and
+combines the partial softmax results in a second pass. MLX also reuses
+each KV load across several query heads. Its specialized GQA geometry
+and tested hardware differ from this Ministral workload. llama.cpp's
+Metal path uses a parallel reduction over its partial results.
+[Flash-Decoding](https://pytorch.org/blog/flash-decoding/) ·
+[MLX Metal GQA](https://github.com/ml-explore/mlx/pull/4077) ·
+[llama.cpp Metal reduction](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-metal/kernels/fa_aux.metal)
+
+Each row is a separate serial A/B run on the M2 Max with Ministral 3B
+Q4_K_M and an 8,192-token prefix. The rates are the reciprocals of
+median decode step times. Four query heads, adjacent pairs and
+parallel weight calculation matched bitwise. Changing a split width or
+grouping the weighted sum changed FP32 rounding. Greedy choices still
+matched, and the maximum relative L2 error in the checked live state
+and logits was 1.76e-6.
+
+| Variant | Before → after, decode tokens/s |
+| --- | ---: |
+| Four query heads sharing one load | 55.33 → 55.43 |
+| Put both pairs for a KV tile in the same threadgroup | 55.34 → 55.65 |
+| Calculate merge weights in parallel and broadcast them in order | 55.16 → 54.86 |
+| 64 KV positions per block | 53.04 → 53.84 |
+| 128 KV positions per block | 54.90 → 57.65 |
+| 256 KV positions per block | 55.14 → 60.53 |
+| 512 KV positions per block | 55.31 → 54.12 |
+| Eight SIMD groups for the weighted merge, 32-position blocks | 55.24 → 61.15 |
+| Eight SIMD groups for the weighted merge, 256-position blocks | 60.64 → 61.01 |
+
+The 256-position split gives most of the measured gain with the
+existing merge. Its size bounds both the sequential work in each SIMD
+group and the number of global partials. The 512-position variant
+launched fewer threadgroups and ran slower on this workload.
+
+### Online softmax and long-span merge
+
+Replacing two exponentials in the online softmax update with one
+exponential and a select failed bitwise live-state parity on both
+Ministral Q4_K_M checkpoints. The runtime keeps the original update.
+
+The maximum of the long-attention tiles is now reduced across SIMD lanes
+before the original ordered weighted sum. A follow-up also grouped the
+tile maxima and normalizers into a contiguous side array. Both variants
+matched the baseline bitwise. The isolated ABBA runs on the M2 Max gave
+the following paired median step savings, in separate measurement windows.
+
+| Model and prefix | Parallel maximum | Parallel maximum and contiguous statistics |
+| --- | ---: | ---: |
+| Ministral 3B, 8,192 tokens | 1.67 ms | 1.50 ms |
+| Ministral 14B, 4,096 tokens | 1.48 ms | 1.51 ms |
+
+The parallel maximum accounts for the gain. The layout variant added
+indexing and produced no consistent further savings.
+
+### Exact SIMD-group counts for fused attention
+
+Launching one SIMD group per active 32-position chunk avoided idle groups.
+The rounded and exact schedules produced bitwise identical state and greedy
+choices in the 32-step ABBA comparison. At a 128-token prefix, median
+3B step time went from 11.35 to 11.47 ms and 14B went from 38.13 to
+37.76 ms. At 320 tokens, paired median savings were 0.02 and 0.20 ms
+respectively. The rounded schedule remains the default. Serial versus
+concurrent decode also produced only small differences on these prompts.
+
+### RoPE, cache update and short attention in one dispatch
+
+The prototype rotated the query inside each attention tile. Only the last
+tile consumed the current raw K/V, and one query head per group published
+the new cache row. The fused and separate paths matched bitwise on both
+Ministral Q4_K_M checkpoints.
+
+On the M2 Max, 32 decode positions per run with ABBA ordering yielded these
+median step times. The 3B run at 32 prompt tokens had a paired median
+slowdown of 0.13 ms despite a slightly lower unpaired median. The savings
+at 64 and 96 tokens were small, so the prototype stays out of the runtime.
+
+| Model | Prefix tokens | Separate → fused |
+| --- | ---: | ---: |
+| Ministral 3B | 32 | 11.44 → 11.35 ms |
+| Ministral 3B | 64 | 11.53 → 11.45 ms |
+| Ministral 3B | 96 | 11.54 → 11.44 ms |
+| Ministral 14B | 64 | 38.37 → 37.95 ms |
+
+### Q6_K word loads
+
+The prototype read each packed four-byte slice as two aligned 16-bit words.
+A second variant also forced unrolling of the two loops over a block.
+Each comparison alternated builds in ABBA order on the M2 Max, with six
+warm measurements per build. Both checkpoints used 64 prompt IDs and 64
+fixed decode steps with greedy selection and a repeat penalty.
+
+| Change | Ministral 3B, decode tokens/s | Ministral 14B, decode tokens/s |
+| --- | ---: | ---: |
+| Word loads alone | 91.19 → 91.27 | 26.96 → 27.23 |
+| Word loads and unrolling | 87.93 → 89.64 | 25.90 → 26.60 |
+
+The two rows have separate baseline measurements. Word loads alone had
+overlapping ranges on both models. All measured greedy selections agreed
+with the baseline, while the final logit and live state hashes differed
+for both variants. The production Q6_K decode kernel keeps its original
+loads and loop schedule.
+
+### Q4_K projection and dispatch experiments
 
 The fixed-input comparison uses 64 prompt IDs and 32 decode steps. Where
 indicated, it alternates builds in ABBA order and reports six warm samples

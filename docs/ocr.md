@@ -29,7 +29,8 @@ provides `Available`, `Recognize` for bytes and `RecognizeFile` for files.
 Set `MISTRAL_API_KEY` in the environment and select the remote backend
 explicitly. GopherLLM sends the document as a data URL to Mistral's
 `POST /v1/ocr` endpoint over HTTPS. This applies to the whole file even when
-`--pages` selects specific pages for processing.
+`--pages` selects specific pages for processing. The client encodes the
+file in chunks and sends a fixed HTTP content length.
 
 ```sh
 ./bin/gopherllm ocr --backend mistral ./invoice.pdf

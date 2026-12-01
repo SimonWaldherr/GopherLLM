@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"testing"
+	"time"
 )
 
 // Optional checkpoint validation compares the complete submission with the
@@ -91,6 +92,125 @@ func TestMetalWholePrefillModelParity(t *testing.T) {
 			t.Fatalf("CPU fallback greedy differs at %d", pos)
 		}
 		token = argmaxFiniteToken(want)
+	}
+}
+
+// TestMetalMinistralShortPrefillModel compares short prefill routes using
+// the same cached prefix and fixed suffix IDs.
+func TestMetalMinistralShortPrefillModel(t *testing.T) {
+	path := os.Getenv("GOPHERLLM_MINISTRAL_MODEL")
+	if path == "" {
+		t.Skip("set GOPHERLLM_MINISTRAL_MODEL for short-prefill validation")
+	}
+	if !MetalAvailable() {
+		t.Fatal(MetalError())
+	}
+	setPerformanceThreads(t, 8)
+	r, _, err := RunnerFromPathWithOptions(path, LoadOptions{UseMetal: true, Prefault: MmapPrefaultNone, LogWriter: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if !r.IsMapped() || r.kind != loadedStandard || (r.arch != "ministral" && r.arch != "mistral3") {
+		t.Fatal("requires a mapped Ministral model")
+	}
+	const prefix = 128
+	sizes := []int{1, 2, 4, 8, 9, 12, 15, 16}
+	setting, route := "GOPHERLLM_METAL_WHOLE_PREFILL", "mixed → resident"
+	switch os.Getenv("GOPHERLLM_PREFILL_SHORT_AB") {
+	case "matrix":
+		sizes = []int{8, 9, 12, 15, 16}
+		setting, route = "GOPHERLLM_METAL_SHORT_PREFILL_MATRIX", "previous → 16-token tile"
+	case "concurrent":
+		sizes = []int{8, 15, 16, 27, 32}
+		setting, route = "GOPHERLLM_METAL_CONCURRENT_PREFILL", "serial → concurrent"
+	default:
+		if os.Getenv("GOPHERLLM_PREFILL_SINGLE_AB") == "1" {
+			sizes = []int{1}
+			setting, route = "GOPHERLLM_METAL_PREFILL_SINGLE_VECTOR", "batched → single-vector"
+		}
+	}
+	capacity := prefix + sizes[len(sizes)-1]
+	k, b := r.generationWorkspace(capacity)
+	tokens := make([]uint32, capacity)
+	for i := range tokens {
+		tokens[i] = uint32(i+3) % uint32(r.config.VocabSize)
+	}
+	t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
+	ForwardBatchInto(r.config, r.standard, k, b, tokens[:prefix], 0, false, nil)
+	if b.metalDense == nil || b.metalDense.decoder.PrefillScratchBytes() == 0 {
+		t.Fatal("requires resident Metal prefill")
+	}
+	for _, depth := range []int{0, prefix} {
+		for _, n := range sizes {
+			t.Run(fmt.Sprintf("prefix%d/N%d", depth, n), func(t *testing.T) {
+				var times [2][]time.Duration
+				var logits []float32
+				var exact [2][]float32
+				// The mixed route can use Q8 activations on the CPU. Compare
+				// both routes with FP32 activations before timing the defaults.
+				func() {
+					q8 := useQ8Activations.Swap(false)
+					defer useQ8Activations.Store(q8)
+					for mode := range exact {
+						t.Setenv(setting, fmt.Sprint(mode))
+						if err := r.prefillBatchedAt(context.Background(), k, b, tokens[depth:depth+n], depth, &exact[mode]); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}()
+				if len(exact[0]) != r.config.VocabSize || len(exact[1]) != r.config.VocabSize {
+					t.Fatal("incomplete logits")
+				}
+				var error2, norm2 float64
+				for i, v := range exact[0] {
+					if !finite32(v) || !finite32(exact[1][i]) {
+						t.Fatal("nonfinite logits")
+					}
+					d := float64(exact[1][i]) - float64(v)
+					error2 += d * d
+					norm2 += float64(v) * float64(v)
+				}
+				relative := math.Sqrt(error2 / max(norm2, 1e-30))
+				if relative > .0001 {
+					t.Fatalf("FP32 activation relative logit L2 = %g", relative)
+				}
+				fp32Token := argmaxFiniteToken(exact[1])
+				if fp32Token != argmaxFiniteToken(exact[0]) {
+					t.Fatal("FP32 activation greedy token differs")
+				}
+				var nextByMode [2]uint32
+				for i, mode := range []int{0, 1, 1, 0, 0, 1, 1, 0, 0, 1} {
+					t.Setenv(setting, fmt.Sprint(mode))
+					begin := time.Now()
+					err := r.prefillBatchedAt(context.Background(), k, b, tokens[depth:depth+n], depth, nil)
+					elapsed := time.Since(begin)
+					if err != nil {
+						t.Fatal(err)
+					}
+					next, ok := r.greedyOutputToken(b, nil, 1, &logits)
+					if !ok {
+						t.Fatal("greedy output unavailable")
+					}
+					if i < 2 {
+						nextByMode[mode] = next
+						continue
+					}
+					if next != nextByMode[mode] {
+						t.Fatalf("unstable greedy token in mode %d: %d != %d", mode, next, nextByMode[mode])
+					}
+					times[mode] = append(times[mode], elapsed)
+				}
+				before, after := specABDuration(times[0]), specABDuration(times[1])
+				t.Logf("%s: %s → %s (%.1f → %.1f tokens/s), greedy %v, FP32 L2 %.3g, FP32 greedy %d", route, before, after, float64(n)/before.Seconds(), float64(n)/after.Seconds(), nextByMode, relative, fp32Token)
+			})
+		}
+		// The zero-prefix cases overwrite the first few cache rows. Rebuild
+		// the fixed prefix before measuring append latency.
+		if depth == 0 {
+			t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
+			ForwardBatchInto(r.config, r.standard, k, b, tokens[:prefix], 0, false, nil)
+		}
 	}
 }
 

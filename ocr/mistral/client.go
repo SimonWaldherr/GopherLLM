@@ -54,12 +54,6 @@ type Options struct {
 	ConfidenceScoresGranularity string `json:"confidence_scores_granularity,omitempty"`
 }
 
-type documentInput struct {
-	Type        string `json:"type"`
-	DocumentURL string `json:"document_url,omitempty"`
-	ImageURL    string `json:"image_url,omitempty"`
-}
-
 // HTTPError reports a non-2xx response without including potentially
 // sensitive content from the response body.
 type HTTPError struct {
@@ -85,9 +79,12 @@ var fileMediaTypes = map[string]string{
 	".webp": "image/webp",
 }
 
-// ProcessFile reads a local PDF or image and sends it to the hosted OCR API.
-// Its filename is used to select the media type.
+// ProcessFile streams a local PDF or image to the hosted OCR API. Its filename
+// selects the media type, and its size at opening determines the upload length.
 func (c Client) ProcessFile(ctx context.Context, path string, opts Options) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
 	mediaType := fileMediaTypes[strings.ToLower(filepath.Ext(path))]
 	if mediaType == "" {
 		return Response{}, errors.New("Mistral OCR accepts PDF and supported image files")
@@ -107,15 +104,24 @@ func (c Client) ProcessFile(ctx context.Context, path string, opts Options) (Res
 		return Response{}, fmt.Errorf("opening OCR document: %w", err)
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, MaxDocumentBytes+1))
+	// Use the opened descriptor for the final type and size check. The path
+	// could identify another file after the first Stat.
+	info, err = file.Stat()
 	if err != nil {
-		return Response{}, fmt.Errorf("reading OCR document: %w", err)
+		return Response{}, fmt.Errorf("opening OCR document: %w", err)
 	}
-	return c.Process(ctx, data, mediaType, opts)
+	if !info.Mode().IsRegular() {
+		return Response{}, errors.New("OCR document must be a regular file")
+	}
+	return c.process(ctx, file, info.Size(), mediaType, opts)
 }
 
 // Process sends a PDF or image in memory to the hosted OCR API.
 func (c Client) Process(ctx context.Context, data []byte, mediaType string, opts Options) (Response, error) {
+	return c.process(ctx, bytes.NewReader(data), int64(len(data)), mediaType, opts)
+}
+
+func (c Client) process(ctx context.Context, input io.ReaderAt, size int64, mediaType string, opts Options) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
@@ -123,7 +129,7 @@ func (c Client) Process(ctx context.Context, data []byte, mediaType string, opts
 	if key == "" {
 		return Response{}, errors.New("Mistral OCR requires an API key")
 	}
-	if err := validateDocumentSize(int64(len(data))); err != nil {
+	if err := validateDocumentSize(size); err != nil {
 		return Response{}, err
 	}
 	mediaType, _, err := mime.ParseMediaType(mediaType)
@@ -144,22 +150,32 @@ func (c Client) Process(ctx context.Context, data []byte, mediaType string, opts
 		return Response{}, errors.New("OCR confidence granularity must be page, block, or word")
 	}
 
-	dataURL := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(data)
-	document := documentInput{Type: "document_url", DocumentURL: dataURL}
+	field := "document_url"
 	if strings.HasPrefix(mediaType, "image/") {
-		document = documentInput{Type: "image_url", ImageURL: dataURL}
+		field = "image_url"
 	}
-	body, err := json.Marshal(struct {
-		Options
-		Document documentInput `json:"document"`
-	}{opts, document})
+	optionsJSON, err := json.Marshal(opts)
 	if err != nil {
 		return Response{}, fmt.Errorf("encoding OCR request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, defaultEndpoint, bytes.NewReader(body))
+	// JSON-escape the small URL prefix, then write the Base64 alphabet
+	// directly into the open JSON string. It needs no escaping.
+	urlJSON, _ := json.Marshal("data:" + mediaType + ";base64,")
+	prefix := string(optionsJSON[:len(optionsJSON)-1]) +
+		`,"document":{"type":"` + field + `","` + field + `":` + string(urlJSON[:len(urlJSON)-1])
+	const suffix = `"}}`
+	newBody := func() (io.ReadCloser, error) {
+		encoded := &base64DocumentReader{ctx: ctx, input: io.NewSectionReader(input, 0, size), remaining: size}
+		return io.NopCloser(io.MultiReader(strings.NewReader(prefix), encoded, strings.NewReader(suffix))), nil
+	}
+	body, _ := newBody()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, defaultEndpoint, body)
 	if err != nil {
 		return Response{}, fmt.Errorf("creating OCR request: %w", err)
 	}
+	// Preserve retries on reused connections when no request bytes were sent.
+	req.GetBody = newBody
+	req.ContentLength = int64(len(prefix) + base64.StdEncoding.EncodedLen(int(size)) + len(suffix))
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -178,6 +194,44 @@ func (c Client) Process(ctx context.Context, data []byte, mediaType string, opts
 		return Response{}, &HTTPError{StatusCode: resp.StatusCode}
 	}
 	return decodeResponse(resp.Body)
+}
+
+// base64DocumentReader reads exactly the validated document size in aligned
+// chunks. A short source fails the send before the JSON string is closed.
+type base64DocumentReader struct {
+	ctx       context.Context
+	input     io.Reader
+	remaining int64
+	raw       [12 << 10]byte
+	encoded   [16 << 10]byte
+	pending   []byte
+}
+
+func (r *base64DocumentReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(r.pending) == 0 {
+		if r.remaining == 0 {
+			return 0, io.EOF
+		}
+		size := min(r.remaining, int64(len(r.raw)))
+		if _, err := io.ReadFull(r.input, r.raw[:size]); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return 0, fmt.Errorf("reading OCR document: %w", err)
+		}
+		r.remaining -= size
+		r.pending = r.encoded[:base64.StdEncoding.EncodedLen(int(size))]
+		base64.StdEncoding.Encode(r.pending, r.raw[:size])
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
 }
 
 func validateDocumentSize(size int64) error {

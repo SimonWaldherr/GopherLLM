@@ -14,20 +14,80 @@ func (w timestralLinear) batch(in, out [][]float32) {
 	}
 }
 
-func (w timestralResidual) batch(in [][]float32) [][]float32 {
-	hidden := audioMatrixRows(len(in), w.hidden.rows)
+// Timestral stores each Q, K and V group as [channel, head]. Pack the owned
+// weights into [head, channel] once so each forward writes contiguous heads.
+func (w timestralLinear) packHeads(dim, heads int) {
+	if heads == 1 {
+		return
+	}
+	headDim := dim / heads
+	saved := make([]float32, dim)
+	visited := make([]bool, dim)
+	for part := range 3 {
+		weights := w.weight[part*dim*dim : (part+1)*dim*dim]
+		var biases []float32
+		if w.bias != nil {
+			biases = w.bias[part*dim : (part+1)*dim]
+		}
+		clear(visited)
+		for start := range dim {
+			if visited[start] || (start%headDim)*heads+start/headDim == start {
+				continue
+			}
+			// Follow one permutation cycle. Saving a row is enough to
+			// avoid allocating a second copy of the checkpoint matrix.
+			copy(saved, weights[start*dim:(start+1)*dim])
+			var savedBias float32
+			if biases != nil {
+				savedBias = biases[start]
+			}
+			row := start
+			for {
+				visited[row] = true
+				from := (row%headDim)*heads + row/headDim
+				dst := weights[row*dim : (row+1)*dim]
+				if from == start {
+					copy(dst, saved)
+					if biases != nil {
+						biases[row] = savedBias
+					}
+					break
+				}
+				copy(dst, weights[from*dim:(from+1)*dim])
+				if biases != nil {
+					biases[row] = biases[from]
+				}
+				row = from
+			}
+		}
+	}
+}
+
+type timestralMatrix struct {
+	data []float32
+	rows [][]float32
+}
+
+func (m *timestralMatrix) resize(rows, width int, zero bool) [][]float32 {
+	return resizeMatrixRows(&m.data, &m.rows, rows, width, zero)
+}
+
+type timestralProjectionScratch struct {
+	hidden, skip timestralMatrix
+}
+
+func (w timestralResidual) batch(in, out [][]float32, s *timestralProjectionScratch) {
+	hidden := s.hidden.resize(len(in), w.hidden.rows, false)
 	w.hidden.batch(in, hidden)
 	for _, row := range hidden {
 		for i, value := range row {
 			row[i] = siluExact(value)
 		}
 	}
-	out := audioMatrixRows(len(in), w.output.rows)
-	skip := audioMatrixRows(len(in), w.skip.rows)
+	skip := s.skip.resize(len(in), w.skip.rows, false)
 	w.output.batch(hidden, out)
 	w.skip.batch(in, skip)
 	timestralAddRows(out, skip)
-	return out
 }
 
 func timestralAddRows(x, y [][]float32) {
@@ -87,14 +147,14 @@ func (l timestralLayout) position(slot int) int {
 	return slot - l.first
 }
 
-func (c timestralConfig) rotations(l timestralLayout) ([][]float32, [][]float32) {
+func (c timestralConfig) rotations(l timestralLayout, sinBuf, cosBuf *timestralMatrix) ([][]float32, [][]float32) {
 	headDim := c.Dim / c.Heads
 	ropeDim := int(float64(headDim) * c.RopeFraction)
-	sin := audioMatrixRows(l.slots, ropeDim/2)
-	cos := audioMatrixRows(l.slots, ropeDim/2)
-	for slot := range sin {
-		for i := range sin[slot] {
-			freq := float32(1 / math.Pow(c.RopeTheta, float64(2*i)/float64(ropeDim)))
+	sin := sinBuf.resize(l.slots, ropeDim/2, false)
+	cos := cosBuf.resize(l.slots, ropeDim/2, false)
+	for i := range ropeDim / 2 {
+		freq := float32(1 / math.Pow(c.RopeTheta, float64(2*i)/float64(ropeDim)))
+		for slot := range sin {
 			s, co := math.Sincos(float64(float32(l.position(slot)) * freq))
 			sin[slot][i], cos[slot][i] = float32(s), float32(co)
 		}
@@ -113,27 +173,49 @@ func timestralRotate(x []float32, sin, cos []float32) {
 type timestralAttentionScratch struct {
 	norm, qkv, out, gate [][]float32
 	sin, cos             [][]float32
-	fusedRow             []float32
 }
 
 func (a timestralAttention) forward(ctx context.Context, c timestralConfig, l timestralLayout, x [][]float32, s *timestralAttentionScratch) error {
-	d, heads := c.Dim, c.Heads
-	headDim := d / heads
+	d := c.Dim
 	for i, row := range x {
 		rmsNormInto(row, a.norm, c.Epsilon, &s.norm[i])
 	}
+	if !a.time && len(l.roles) == 1 {
+		// With one variate every query can attend only to itself. Its
+		// entire attention result is V, before the usual gate and output.
+		value := timestralLinear{weight: a.qkv.weight[2*d*d:], rows: d}
+		if a.qkv.bias != nil {
+			value.bias = a.qkv.bias[2*d:]
+		}
+		value.batch(s.norm, s.out)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	} else if err := a.attend(ctx, c, l, s); err != nil {
+		return err
+	}
+	if a.gate.weight != nil {
+		a.gate.batch(s.norm, s.gate)
+		for i, row := range s.gate {
+			for j, value := range row {
+				s.out[i][j] /= 1 + float32(math.Exp(float64(-value)))
+			}
+		}
+	}
+	a.out.batch(s.out, s.norm)
+	timestralAddRows(x, s.norm)
+	return nil
+}
+
+func (a timestralAttention) attend(ctx context.Context, c timestralConfig, l timestralLayout, s *timestralAttentionScratch) error {
+	d, heads := c.Dim, c.Heads
+	headDim := d / heads
 	a.qkv.batch(s.norm, s.qkv)
-	for i, row := range s.qkv {
-		copy(s.fusedRow, row)
-		for part := range 3 {
-			for h := range heads {
-				p := part*d + h*headDim
-				for channel := range headDim {
-					row[p+channel] = s.fusedRow[part*d+channel*heads+h]
-				}
-				if a.time && part < 2 {
-					timestralRotate(row[p:p+headDim], s.sin[i%l.slots], s.cos[i%l.slots])
-				}
+	if a.time {
+		for i, row := range s.qkv {
+			sin, cos := s.sin[i%l.slots], s.cos[i%l.slots]
+			for offset := 0; offset < 2*d; offset += headDim {
+				timestralRotate(row[offset:offset+headDim], sin, cos)
 			}
 		}
 	}
@@ -171,45 +253,36 @@ func (a timestralAttention) forward(ctx context.Context, c timestralConfig, l ti
 				acc := s.out[i][begin:stop]
 				clear(acc)
 				for k, index := range keys[:n] {
-					for j, v := range s.qkv[index][2*d+begin : 2*d+stop] {
-						acc[j] += scores[k] * v
-					}
+					axpyF32(acc, scores[k], s.qkv[index][2*d+begin:2*d+stop])
 				}
 			}
 		}
 	}
-	if len(x) >= 32 {
-		parallelChunks(len(x), attend)
+	if len(s.qkv) >= 32 {
+		parallelChunks(len(s.qkv), attend)
 	} else {
-		attend(0, len(x))
+		attend(0, len(s.qkv))
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if a.gate.weight != nil {
-		a.gate.batch(s.norm, s.gate)
-		for i, row := range s.gate {
-			for j, value := range row {
-				s.out[i][j] /= 1 + float32(math.Exp(float64(-value)))
-			}
-		}
-	}
-	a.out.batch(s.out, s.norm)
-	timestralAddRows(x, s.norm)
-	return nil
+	return ctx.Err()
 }
 
-func (m *TimestralModel) transformer(ctx context.Context, l timestralLayout, x [][]float32) error {
+type timestralTransformerScratch struct {
+	norm, qkv, out, gate, sin, cos, hidden timestralMatrix
+	product                                [][]float32
+}
+
+func (m *TimestralModel) transformer(ctx context.Context, l timestralLayout, x [][]float32, w *timestralTransformerScratch) error {
 	c := m.config
-	sin, cos := c.rotations(l)
+	sin, cos := c.rotations(l, &w.sin, &w.cos)
 	s := timestralAttentionScratch{
-		norm: audioMatrixRows(len(x), c.Dim), qkv: audioMatrixRows(len(x), 3*c.Dim),
-		out: audioMatrixRows(len(x), c.Dim), gate: audioMatrixRows(len(x), c.Dim),
-		sin: sin, cos: cos, fusedRow: make([]float32, 3*c.Dim),
+		norm: w.norm.resize(len(x), c.Dim, false), qkv: w.qkv.resize(len(x), 3*c.Dim, false),
+		out: w.out.resize(len(x), c.Dim, false), gate: w.gate.resize(len(x), c.Dim, false),
+		sin: sin, cos: cos,
 	}
 	norm := s.norm
-	hidden := audioMatrixRows(len(x), 2*c.Hidden)
-	product := make([][]float32, len(x))
+	hidden := w.hidden.resize(len(x), 2*c.Hidden, false)
+	ensureLenNoClear(&w.product, len(x))
+	product := w.product
 	for i := range product {
 		product[i] = hidden[i][:c.Hidden]
 	}

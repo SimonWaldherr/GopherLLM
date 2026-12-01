@@ -18,7 +18,7 @@ func (b *clipstralBatch) resize(n, width int) *clipstralBatch {
 
 type clipstralScratch struct {
 	x, norm, q, k, v, attn, output, up, gate, ffInput, visual clipstralBatch
-	rope                                                      []float32
+	rope, ropeAxes                                            []float32
 	int8Activations                                           bool
 	pool                                                      clipstralBatch
 	textIDs, textEnds, sequenceStarts                         []uint32
@@ -45,29 +45,45 @@ func (q clipstralQueries) position(row int) int {
 
 func (s *clipstralScratch) prepareRoPE(n, headDim int, theta float64, gridWidth int) clipstralRoPE {
 	ensureLenNoClear(&s.rope, n*headDim)
-	for pair := range headDim / 2 {
-		freqIndex := pair
-		if gridWidth != 0 {
-			freqIndex = 2 * pair
-			if pair >= headDim/4 {
-				freqIndex = 2*(pair-headDim/4) + 1
-			}
-		}
-		freq := float32(1 / math.Pow(theta, float64(2*freqIndex)/float64(headDim)))
-		for i := range n {
-			pos := i
-			if gridWidth != 0 {
-				pos = i / gridWidth
-				if pair >= headDim/4 {
-					pos = i % gridWidth
-				}
-			}
-			sn, cs := math.Sincos(float64(float32(pos) * freq))
-			base := i*headDim + 2*pair
-			s.rope[base], s.rope[base+1] = float32(cs), float32(sn)
+	inverse := func(index int) float32 {
+		return float32(1 / math.Pow(theta, float64(2*index)/float64(headDim)))
+	}
+	if gridWidth == 0 {
+		fillClipstralAxis(s.rope, n, headDim/2, inverse)
+		return clipstralRoPE{cosSin: s.rope}
+	}
+	// A spatial coordinate's phase is shared by every patch along the
+	// other axis. Lay out the small axis tables once before expanding them
+	// into the per-position form shared by the CPU and Metal graphs.
+	gridHeight := (n + gridWidth - 1) / gridWidth
+	yStride := 2 * (headDim / 4)
+	xStride := headDim - yStride
+	verticalSize := gridHeight * yStride
+	ensureLenNoClear(&s.ropeAxes, verticalSize+gridWidth*xStride)
+	vertical, horizontal := s.ropeAxes[:verticalSize], s.ropeAxes[verticalSize:]
+	fillClipstralAxis(vertical, gridHeight, yStride/2, func(pair int) float32 { return inverse(2 * pair) })
+	fillClipstralAxis(horizontal, gridWidth, xStride/2, func(pair int) float32 { return inverse(2*pair + 1) })
+	for y := range gridHeight {
+		yPhase := vertical[y*yStride:][:yStride]
+		for x := range min(gridWidth, n-y*gridWidth) {
+			phase := s.rope[(y*gridWidth+x)*headDim:][:headDim]
+			copy(phase[:yStride], yPhase)
+			copy(phase[yStride:], horizontal[x*xStride:][:xStride])
 		}
 	}
 	return clipstralRoPE{cosSin: s.rope}
+}
+
+// Fill one axis's phases in position-major order.
+func fillClipstralAxis(dst []float32, positions, pairs int, inverse func(int) float32) {
+	for pair := range pairs {
+		freq := inverse(pair)
+		for pos := range positions {
+			sn, cs := math.Sincos(float64(float32(pos) * freq))
+			base := 2 * (pos*pairs + pair)
+			dst[base], dst[base+1] = float32(cs), float32(sn)
+		}
+	}
 }
 
 func (p clipstralRoPE) rotate(rows [][]float32, positions clipstralQueries, headDim int) {

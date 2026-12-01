@@ -1,10 +1,13 @@
 package mistral
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +15,12 @@ import (
 	"strings"
 	"testing"
 )
+
+type documentInput struct {
+	Type        string `json:"type"`
+	DocumentURL string `json:"document_url,omitempty"`
+	ImageURL    string `json:"image_url,omitempty"`
+}
 
 type testTransport func(*http.Request) (*http.Response, error)
 
@@ -125,6 +134,110 @@ func TestProcessImage(t *testing.T) {
 	images := result.Pages[0].Images
 	if len(images) != 1 || images[0].ImageBase64 == nil || *images[0].ImageBase64 != "data:image/png;base64,AA==" {
 		t.Fatalf("incorrect images: %+v", images)
+	}
+}
+
+func TestProcessStreamsExactRequest(t *testing.T) {
+	// Cross the upload chunk boundary and exercise both final padding bytes.
+	payload := bytes.Repeat([]byte{0xff, 0x11, 0x00, 0x7f}, 4000)
+	opts := Options{Model: "custom<&", Pages: "0,2-4", IncludeBlocks: true}
+	for _, tt := range []struct {
+		mediaType string
+		file      bool
+	}{
+		{"application/pdf", true},
+		{"image/x&y", false},
+	} {
+		t.Run(tt.mediaType, func(t *testing.T) {
+			url := "data:" + tt.mediaType + ";base64," + base64.StdEncoding.EncodeToString(payload)
+			document := documentInput{Type: "image_url", ImageURL: url}
+			if tt.file {
+				document = documentInput{Type: "document_url", DocumentURL: url}
+			}
+			want, err := json.Marshal(struct {
+				Options
+				Document documentInput `json:"document"`
+			}{opts, document})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := mockClient(func(w http.ResponseWriter, req *http.Request) {
+				if got := req.ContentLength; got != int64(len(want)) {
+					t.Errorf("ContentLength = %d, want %d", got, len(want))
+				}
+				reader := make([]byte, 17)
+				for start := 0; start < len(want); {
+					n, err := req.Body.Read(reader)
+					if err != nil {
+						t.Fatalf("reading request after %d bytes: %v", start, err)
+					}
+					if n == 0 || n > len(want)-start || !bytes.Equal(reader[:n], want[start:start+n]) {
+						t.Fatalf("different request bytes at offset %d", start)
+					}
+					start += n
+				}
+				if n, err := req.Body.Read(reader); n != 0 || err != io.EOF {
+					t.Fatalf("unexpected trailing data: %d bytes, %v", n, err)
+				}
+				if req.GetBody == nil {
+					t.Fatal("request body cannot be replayed")
+				}
+				replay, err := req.GetBody()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer replay.Close()
+				if got, err := io.ReadAll(replay); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("replayed request differs: read %d bytes, %v", len(got), err)
+				}
+				fmt.Fprint(w, `{"pages":[]}`)
+			})
+			if tt.file {
+				path := filepath.Join(t.TempDir(), "sample.pdf")
+				if err := os.WriteFile(path, payload, 0600); err != nil {
+					t.Fatal(err)
+				}
+				_, err = client.ProcessFile(t.Context(), path, opts)
+			} else {
+				_, err = client.Process(t.Context(), payload, tt.mediaType, opts)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestProcessFileRejectsTruncationDuringUpload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sample.pdf")
+	if err := os.WriteFile(path, []byte("%PDF-1.0"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := Client{APIKey: "test-key", HTTPClient: &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
+		if err := os.Truncate(path, 4); err != nil {
+			t.Fatal(err)
+		}
+		_, err := io.Copy(io.Discard, req.Body)
+		if err == nil {
+			t.Fatal("sent truncated file")
+		}
+		return nil, err
+	})}}
+	if _, err := client.ProcessFile(t.Context(), path, Options{}); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("ProcessFile error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+}
+
+func TestProcessStopsReadingAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := Client{APIKey: "test-key", HTTPClient: &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
+		cancel()
+		_, err := io.Copy(io.Discard, req.Body)
+		return nil, err
+	})}}
+	if _, err := client.Process(ctx, []byte("%PDF-1.0"), "application/pdf", Options{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Process error = %v, want %v", err, context.Canceled)
 	}
 }
 

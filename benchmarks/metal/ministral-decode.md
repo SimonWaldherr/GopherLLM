@@ -1,11 +1,131 @@
-# Ministral decode measurements
+# Ministral Metal performance
 
-Measured on an M2 Max with 32 GiB RAM, macOS 27.2 and Go 1.25.3 on
-2026-10-24. Model: `Ministral-3-3B-Instruct-2512-Q4_K_M.gguf`. The baseline
-uses the vocabulary selection from `afa18b1`; both modes run in the same
-loaded Runner with the same projection kernels.
+## Decode at 8,192 visible positions
 
-## Complete chat requests
+The Metal decoder uses 256-position attention blocks once at least 8,192
+positions are visible for the dense Ministral 3B geometry (3,072 hidden
+channels, 32 query heads, eight KV heads). The paired query heads still
+share each K/V read. With an 8,192-token prefix, the first decode step
+sees 8,193 positions and writes 33 partial records per head, down from
+257. The shared KV cache and softmax accumulators use FP32.
+[Flash-Decoding](https://pytorch.org/blog/flash-decoding/) ·
+[MLX Metal GQA](https://github.com/ml-explore/mlx/pull/4077)
+
+The final A/B runs used Ministral 3B Q4_K_M on an M2 Max. Each of 32
+fixed decode positions used ABBA order in one loaded process. These
+are the reciprocals of median step times, excluding prefill and loading.
+
+| Prefix | Visible positions at first step | 32-position → 256-position blocks (decode tokens/s) |
+| ---: | ---: | ---: |
+| 8,191 | 8,192 | 55.6 → 60.8 |
+| 8,192 | 8,193 | 54.9 → 60.4 |
+
+A separate run at an 8,192-token prefix measured 54.6 → 60.1 tokens/s.
+All runs selected identical greedy tokens at each timed position and
+in a separate 32-token autoregressive continuation. Changing the block
+width changes the FP32 summation order. The worst relative L2 error in
+the checked logits and live state was 1.61e-6. A synthetic test covers
+exact block sizes, partial tails, and shifted sliding windows.
+[Other tested block sizes and merge strategies](optimization-experiments.md#gqa-scheduling-and-split-width-at-an-8k-prefix)
+
+```sh
+GOPHERLLM_ATTENTION_WIDE_AB=1 GOPHERLLM_NO_METAL_WARMUP=1 \
+  GOPHERLLM_ATTENTION_MODEL=/path/to/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf \
+  GOPHERLLM_ATTENTION_DEPTH=8192 go test -tags metal ./internal/engine \
+    -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v
+```
+
+Set `GOPHERLLM_METAL_DENSE_WIDE_ATTENTION=0` to select 32-position
+blocks in a normal run.
+
+## Q4_K header loads and attention merge
+
+The Q4_K decode projections load an aligned block header as one vector
+and unpack its scales and minima in integer registers. The original
+loader covers unaligned offsets or an unavailable specialized pipeline.
+For long attention, SIMD lanes find the maximum over the partial tiles
+in parallel. The weighted sum keeps its existing FP32 accumulation order.
+The parallel maximum starts at 32 attention tiles.
+
+The M2 Max comparison used the two mapped Q4_K_M checkpoints with eight
+CPU threads, F32 KV, 32-position attention blocks, 32 fixed decode
+positions and a repeat penalty of 1.1. At each position it measured
+the modes in ABBA order after warmup.
+The rates are the reciprocals of the median step times, including the
+greedy vocabulary head. Values exclude model loading and prefill.
+
+| Checkpoint | Prefix tokens | Original → optimized header and merge (decode tokens/s) |
+| --- | ---: | ---: |
+| Ministral 3B Instruct | 128 | 88.5 → 89.7 |
+| Ministral 3B Instruct | 1,024 | 80.9 → 83.4 |
+| Ministral 3B Instruct | 8,192 | 50.4 → 55.1 |
+| Ministral 14B Reasoning | 128 | 26.7 → 27.5 |
+| Ministral 14B Reasoning | 4,096 | 22.7 → 23.9 |
+
+Every greedy choice and every checked residual, normalized state and
+new KV row matched bitwise. The synthetic tests also compare
+materialized logits across short spans and a shifted sliding window.
+
+```sh
+GOPHERLLM_DECODE_KERNEL_AB=1 GOPHERLLM_NO_METAL_WARMUP=1 \
+  GOPHERLLM_ATTENTION_MODEL=/path/to/model.gguf GOPHERLLM_ATTENTION_DEPTH=8192 \
+  go test -tags metal ./internal/engine \
+    -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v
+```
+
+Set `GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER=0` or
+`GOPHERLLM_METAL_DENSE_PARALLEL_MAX=0` to select the corresponding
+previous kernel in a normal run.
+
+## Prefill and greedy decode throughput
+
+The 2026-12-01 M2 Max runs used local Q4_K_M checkpoints, eight CPU
+threads, F32 KV, 64 fixed decode steps and a repeat penalty of 1.1.
+Prefill includes the final vocabulary projection. Load time and warmup
+are outside the timing.
+
+On the 32-query-head and 8-KV-head geometry, the concurrent Metal
+encoder now overlaps independent projections in generation blocks that
+use matrix kernels. The 16-token tile also handles a full 16-token block.
+At 27 prompt tokens the process order was serial, concurrent, concurrent,
+serial, with three warm samples per process.
+
+| Checkpoint | Prompt tokens | Prefill, serial → concurrent (tokens/s) | Decode with concurrent prefill (tokens/s) |
+| --- | ---: | ---: | ---: |
+| Ministral 3B Instruct | 27 | 397.0 → 466.3 | 85.5 |
+| Ministral 14B Reasoning | 27 | 120.8 → 136.4 | 26.3 |
+
+Both schedules produced bitwise identical logits, residual state and KV
+after decode, and the same 64 greedy selections in every repetition.
+With a 128-token cached prefix and 27 new tokens, the isolated prefill
+body reached 398.8 → 466.9 tokens/s on 3B and 123.4 → 138.5 on 14B.
+
+With 128 prompt tokens, the final 3B build measured 833.2 prefill and
+85.4 decode tokens/s. The 14B medians varied by measurement window.
+The first baseline reached 214.7 prefill and 26.1 decode tokens/s, and
+the first final-build run reached 200.8 and 24.6. A separate ABBA build
+comparison gave 184.8 → 187.5 prefill and 21.6 → 21.3 decode tokens/s.
+The sample ranges overlapped and outputs matched bitwise, so the 128-token
+measurements show no consistent build effect.
+
+```sh
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_MODEL=/path/to/model.gguf \
+  GOPHERLLM_MINISTRAL_DECODE_CONTEXT=128 GOPHERLLM_MINISTRAL_DECODE_STEPS=64 \
+  GOPHERLLM_MINISTRAL_DECODE_REPS=5 go test -tags metal ./internal/engine \
+    -run '^TestMinistralConfiguredDecode$/^greedy$' -count=1 -v
+```
+
+For the 27-token comparison, use
+`GOPHERLLM_MINISTRAL_DECODE_CONTEXT=27` and
+`GOPHERLLM_MINISTRAL_DECODE_REPS=3`. Alternate the default with
+`GOPHERLLM_METAL_CONCURRENT_PREFILL=0`.
+
+## Vocabulary selection in cached chat requests
+
+This comparison ran on an M2 Max with 32 GiB RAM, macOS 27.2, and Go
+1.25.3 on 2026-10-24. It used `Ministral-3-3B-Instruct-2512-Q4_K_M.gguf`
+and the vocabulary selection from `afa18b1` as its baseline. Both modes
+ran in the same loaded Runner with the same projection kernels.
 
 Each repetition warms one request, then alternates the original and parallel
 vocabulary reductions in ABBA order for four cycles. Settings: eight threads,
@@ -28,9 +148,8 @@ the first token can use the logits already retained at the prompt boundary.
 
 Host load increased in the third run. Immediately after it, the ANE compiler
 used about 92% of one CPU core, simulator/rendering processes were active and
-14.6 GB of swap was occupied. This observation does not isolate the cause of
-the slowdown; both selection modes slowed down together. All three runs are
-included rather than quoting only the fastest result.
+14.6 GB of swap was occupied. Both selection modes slowed down. The load
+observations alone leave the cause uncertain.
 
 [All 48 request measurements](m2-max-ministral3b-generation-2026-10-24.csv)
 include token and state digests. Generated text, token IDs, residual vectors
@@ -39,7 +158,7 @@ borrows 470605824 bytes of additional mapped projections and copies zero weight
 bytes, preserving the earlier 448.8 MiB saving. The new partial-winner buffer
 contains 256 bytes for this vocabulary; driver allocation overhead is separate.
 
-## Paired fixed decode inputs
+### Vocabulary selection on fixed decode inputs
 
 After the requests, each of the 64 generated tokens is replayed at its own
 position in ABBA order. All four calls overwrite the same cache row and must
@@ -58,7 +177,7 @@ These are fixed-input measurements, separate from the chat rates above.
 are retained. The paired saving is the median of each input's time difference,
 so it need not equal the difference between the two medians.
 
-## Reproduction
+### Reproducing the vocabulary selection runs
 
 ```sh
 GOPHERLLM_MINISTRAL_MODEL=/path/to/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf \
@@ -72,8 +191,134 @@ GOPHERLLM_MINISTRAL_MODEL=/path/to/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf \
 previous reduction. Small vocabularies retain it automatically.
 
 The test uses a cached short prompt. Longer contexts, cold loading, paging,
-sampling and competing GPU work can change throughput. Earlier exploratory
-request comparisons fluctuated under background load, so the measured gain
-should not be read as a guarantee for every run. This change does not alter
-Qwen3.8's hybrid decoder, and these measurements establish no M4 or
-Ministral-14B throughput figure.
+sampling and competing GPU work can change throughput. Exploratory request
+comparisons fluctuated under background load.
+
+## Short prompt blocks on Metal
+
+Ministral now keeps generation prefill blocks of 1–15 tokens in one Metal
+submission. In 9–15-token blocks, the projection kernels reuse packed weights
+across tiles of up to eight tokens. This also covers short chat appends and
+small remainders after the last full prompt chunk.
+
+The measurements on 2026-12-01 give warm medians in milliseconds on an M2
+Max for each checkpoint's Q4_K_M GGUF. The two routes alternated in one loaded process
+with four measured samples per route and eight CPU threads. Each run used
+the same 128-token prefix and produced the final hidden state. Loading,
+initial prefix calculation, and the vocabulary head were outside the
+timed window.
+
+| Appended tokens | Ministral 3B Instruct, mixed → resident | Ministral 14B Reasoning, mixed → resident |
+| ---: | ---: | ---: |
+| 1 | 30.6 → 16.6 | 91.4 → 59.8 |
+| 2 | 46.3 → 17.5 | 120.4 → 70.5 |
+| 4 | 74.1 → 33.9 | 213.2 → 142.8 |
+| 8 | 116.0 → 62.6 | 368.7 → 269.0 |
+| 15 | 226.9 → 106.3 | 820.6 → 430.4 |
+
+With FP32 activations, the two routes chose the same greedy token in all
+20 cases across both models, including the zero-prefix cases. The largest
+relative logit L2 difference was 2.34e-5. Default Q8 activations on the old
+mixed CPU/GPU route changed the greedy choice in five of the ten fixed-ID
+zero-prefix cases. The resident route matched the FP32 choice in those
+cases. Both defaults chose the same token in every measured append case.
+
+The initial resident implementation still streamed the weight matrix
+separately for each token at batch sizes 9–15. For a 15-token append its
+median was 178 ms on 3B and 715 ms on 14B. These were measured in an earlier
+window with higher host load. The first 14B timing attempt was discarded
+after an unrelated Xcode/Simulator build saturated the host.
+
+```sh
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_MODEL=/path/to/model.gguf \
+  go test -tags metal ./internal/engine \
+    -run '^TestMetalMinistralShortPrefillModel$' -count=1 -v
+```
+
+### One-token projection kernels
+
+Single-token generation prefill reuses the resident decode matvec and fused
+SwiGLU kernels. It still stages K/V updates for the existing cancellation
+boundary. The measurements compare two resident Metal paths using the same
+checkpoints and the same timing boundaries as above.
+
+| Workload | Ministral 3B Instruct, previous → single-vector | Ministral 14B Reasoning, previous → single-vector |
+| --- | ---: | ---: |
+| One token, empty prefix | 16.3 → 10.2 ms | 59.2 → 35.8 ms |
+| One token after a 128-token prefix | 16.5 → 10.8 ms | 59.5 → 36.2 ms |
+
+Repeating the 128-token prefix case on the final build gave 16.1 → 10.5 ms
+on 3B and 58.2 → 35.4 ms on 14B.
+
+The greedy choices agreed and the largest relative logit L2 difference in
+the four one-token cases was 1.50e-6. Applying the same kernels only in the
+last layer of multi-token blocks gave no consistent gain, so the change
+applies to single-token blocks.
+
+Set `GOPHERLLM_PREFILL_SINGLE_AB=1` for the one-token A/B comparison and use
+`-run '^TestMetalMinistralShortPrefillModel$/(prefix0|prefix128)/N1$'`.
+
+### Matrix tiles for 8–16 tokens
+
+The resident generation graph now uses 32 weight rows by 16 token positions
+per tile for short blocks of 8–16 tokens. Each of the four SIMD groups
+computes distinct output rows in FP32. Weights stay packed in memory and
+are unpacked one tile at a time. The graph publishes the staged KV rows
+after cancellation checks.
+
+On the M2 Max, medians of four warm samples per route in an interleaved
+comparison gave the following prefill-body times after a 128-token prefix.
+Both checkpoints were Q4_K_M. The comparison used the serial encoder to
+isolate the tile layout.
+
+| Appended tokens | Ministral 3B Instruct, vector → matrix | Ministral 14B Reasoning, vector → matrix |
+| ---: | ---: | ---: |
+| 8 | 63.4 → 53.8 ms | 277.1 → 160.5 ms |
+| 9 | 83.3 → 54.3 ms | 322.2 → 162.1 ms |
+| 12 | 92.2 → 54.9 ms | 358.3 → 162.8 ms |
+| 15 | 109.3 → 55.6 ms | 429.9 → 164.6 ms |
+
+Greedy choices matched in all 20 model/prefix/block cases, including the
+four-token control cases. The maximum relative FP32 logit L2 difference
+between vectors and the new tile was 3.20e-5. The 16-token and 32-token tiles
+produced identical FP32 logits in the separate tile comparison.
+
+Set `GOPHERLLM_METAL_SHORT_PREFILL_MATRIX=0` to use the previous vectors.
+
+```sh
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_MODEL=/path/to/model.gguf \
+  GOPHERLLM_PREFILL_SHORT_AB=matrix go test -tags metal ./internal/engine \
+    -run '^TestMetalMinistralShortPrefillModel$' \
+    -count=1 -v
+```
+
+## Paired query heads with 32-position attention blocks
+
+At more than 4,096 visible positions, the 32-query-head, 8-KV-head geometry
+used by both checkpoints defaults to a paired attention tile. A SIMD group
+loads a key/value tile once for two query heads. Each head keeps its own
+online softmax and writes the same partial results for the existing merge.
+Shorter windows use the original schedule. Both modes below use
+32-position blocks to isolate the effect of pairing the query heads.
+
+The M2 Max comparison warmed both routes and ran 32 fixed-token decode steps
+with the two modes alternating in ABBA order at each position. The table
+reports the reciprocal of each median step time, including the greedy head.
+The selected token, residual, normalized state, and new KV row matched
+bitwise throughout.
+
+| Checkpoint, Q4_K_M | Prefix tokens | Separate → paired, decode tokens/s |
+| --- | ---: | ---: |
+| Ministral 3B Instruct | 4,096 | 62.9 → 63.9 |
+| Ministral 3B Instruct | 8,192 | 47.8 → 50.2 |
+| Ministral 14B Reasoning | 4,096 | 22.8 → 23.0 |
+
+These figures describe warm long-context steps.
+Set `GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION=0` to use the former schedule.
+
+```sh
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_ATTENTION_MODEL=/path/to/model.gguf \
+  GOPHERLLM_ATTENTION_PAIRED_AB=1 GOPHERLLM_ATTENTION_DEPTH=8192 \
+  go test -tags metal ./internal/engine \
+    -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v
+```

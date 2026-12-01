@@ -15,18 +15,25 @@ type clipstralResizeTap struct {
 	weight float32
 }
 
+type clipstralRGBResizer struct {
+	shape        [4]int
+	xTaps, yTaps [][]clipstralResizeTap
+	row          [][3]float32
+	pixels       []float32
+}
+
 // Clipstral's default processor resizes the longest side and rounds both
 // scaled sides up to the patch-merge grid before applying RGB normalization.
-func (m *ClipstralModel) clipstralPixels(ctx context.Context, img image.Image, size int) ([]float32, int, int, error) {
+func (m *ClipstralModel) clipstralImageSize(img image.Image, size int) (int, int, error) {
 	if img == nil || img.Bounds().Empty() {
-		return nil, 0, 0, fmt.Errorf("clipstral: empty image")
+		return 0, 0, fmt.Errorf("clipstral: empty image")
 	}
 	if size == 0 {
 		size = clipstralDefaultImageSize
 	}
 	unit := m.vision.patch * m.vision.merge
 	if unit == 0 || size < 1 || size/m.vision.patch > 90 {
-		return nil, 0, 0, fmt.Errorf("clipstral: invalid image resolution %d", size)
+		return 0, 0, fmt.Errorf("clipstral: invalid image resolution %d", size)
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
@@ -37,10 +44,9 @@ func (m *ClipstralModel) clipstralPixels(ctx context.Context, img image.Image, s
 	}
 	width, height := aligned(w), aligned(h)
 	if width/m.vision.patch > clipstralMaxTokens/(height/m.vision.patch) {
-		return nil, 0, 0, fmt.Errorf("clipstral: resized image %dx%d exceeds patch budget", width, height)
+		return 0, 0, fmt.Errorf("clipstral: resized image %dx%d exceeds patch budget", width, height)
 	}
-	pixels, err := clipstralResizeRGB(ctx, img, width, height)
-	return pixels, width, height, err
+	return width, height, nil
 }
 
 func clipstralAreaTaps(src, dst int, area bool) [][]clipstralResizeTap {
@@ -113,20 +119,32 @@ func clipstralRGBReader(img image.Image) func(int, int) (uint8, uint8, uint8) {
 	}
 }
 
-func clipstralResizeRGB(ctx context.Context, img image.Image, width, height int) ([]float32, error) {
+// resize returns a frame that remains valid until the next call.
+func (r *clipstralRGBResizer) resize(ctx context.Context, img image.Image, width, height int) ([]float32, error) {
 	b := img.Bounds()
 	rgbAt := clipstralRGBReader(img)
-	area := width <= b.Dx() && height <= b.Dy()
-	xTaps := clipstralAreaTaps(b.Dx(), width, area)
-	yTaps := clipstralAreaTaps(b.Dy(), height, area)
-	out := make([]float32, 3*width*height)
+	shape := [4]int{b.Dx(), b.Dy(), width, height}
+	if shape != r.shape {
+		area := width <= b.Dx() && height <= b.Dy()
+		r.xTaps = clipstralAreaTaps(b.Dx(), width, area)
+		r.yTaps = clipstralAreaTaps(b.Dy(), height, area)
+		ensureLenNoClear(&r.row, width)
+		r.shape = shape
+	}
+	size := 3 * width * height
+	if cap(r.pixels) < size {
+		r.pixels = make([]float32, size)
+	} else {
+		r.pixels = r.pixels[:size]
+		clear(r.pixels)
+	}
+	out, row := r.pixels, r.row
 	mean := [3]float32{0.48145466, 0.4578275, 0.40821073}
 	std := [3]float32{0.26862954, 0.26130258, 0.27577711}
 	// Reuse a horizontal row across adjacent destination rows. These scan
 	// monotonically, and only the last source row can overlap the next one.
-	row := make([][3]float32, width)
 	last := -1
-	for y, sources := range yTaps {
+	for y, sources := range r.yTaps {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -135,7 +153,7 @@ func clipstralResizeRGB(ctx context.Context, img image.Image, width, height int)
 				continue
 			}
 			if sy.index != last {
-				for x, taps := range xTaps {
+				for x, taps := range r.xTaps {
 					var sum [3]float32
 					for _, sx := range taps {
 						red, green, blue := rgbAt(b.Min.X+sx.index, b.Min.Y+sy.index)
@@ -167,7 +185,12 @@ func clipstralResizeRGB(ctx context.Context, img image.Image, width, height int)
 // EmbedImage resizes an RGB image with the Clipstral keep-ratio transform
 // and returns its normalized embedding. A zero size selects 448 pixels.
 func (m *ClipstralModel) EmbedImage(ctx context.Context, img image.Image, size int) ([]float32, error) {
-	pixels, w, h, err := m.clipstralPixels(ctx, img, size)
+	w, h, err := m.clipstralImageSize(img, size)
+	if err != nil {
+		return nil, err
+	}
+	var resizer clipstralRGBResizer
+	pixels, err := resizer.resize(ctx, img, w, h)
 	if err != nil {
 		return nil, err
 	}
@@ -183,10 +206,12 @@ func (m *ClipstralModel) EmbedVideoFrames(ctx context.Context, frames []image.Im
 	if size == 0 {
 		size = 224
 	}
-	pixels := make([][]float32, len(frames))
 	var width, height int
 	for i, frame := range frames {
-		row, w, h, err := m.clipstralPixels(ctx, frame, size)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		w, h, err := m.clipstralImageSize(frame, size)
 		if err != nil {
 			return nil, err
 		}
@@ -198,7 +223,6 @@ func (m *ClipstralModel) EmbedVideoFrames(ctx context.Context, frames []image.Im
 		} else if w != width || h != height {
 			return nil, fmt.Errorf("clipstral: frame %d resizes to %dx%d, want %dx%d", i, w, h, width, height)
 		}
-		pixels[i] = row
 	}
-	return m.EmbedVideoPixels(ctx, pixels, width, height)
+	return m.embedVisual(ctx, nil, frames, width, height, true)
 }

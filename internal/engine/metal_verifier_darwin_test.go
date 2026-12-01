@@ -24,11 +24,13 @@ func TestMetalVerifierStatesParity(t *testing.T) {
 					c.SlidingWindow, c.SWAPattern = 5, []bool{true, false}
 					ck, cb := metalPrefillBuffer(t, c, 64)
 					gk, gb := metalPrefillBuffer(t, c, 64)
-					// Ordinary short prefill must retain its existing dispatch policy.
 					tokens := metalPrefillTokens(n)
-					ForwardBatchInto(c, gpu, gk, gb, tokens, 0, false, nil)
-					if gb.metalDense != nil && gb.metalDense.decoder.PrefillScratchBytes() != 0 {
-						t.Fatal("normal short prefill used the verifier dispatch")
+					// Ministral's short generation path has its own test.
+					if arch != "ministral" {
+						ForwardBatchInto(c, gpu, gk, gb, tokens, 0, false, nil)
+						if gb.metalDense != nil && gb.metalDense.decoder.PrefillScratchBytes() != 0 {
+							t.Fatal("ordinary short prefill unexpectedly used the resident graph")
+						}
 					}
 					for _, start := range []int{0, n, 1} {
 						want := make([][]float32, n)

@@ -234,7 +234,10 @@ For complete recent experiments with raw data and reproduction commands, see
   A follow-up with six cached samples per version measured 929 → 931 ms (3B) and
   1582 → 1589 ms (14B). Background-load variation was present.
 - From 32 positions, dense Metal prefill uses a concurrent encoder for
-  independent Q/K/V projections and FFN gate/up projections. Buffer
+  independent Q/K/V projections and FFN gate/up projections. The resident
+  quantized generation path with 32 query heads and 8 KV heads can use the
+  concurrent encoder as soon as the matrix kernels are eligible, typically
+  at eight tokens. Buffer
   barriers order the dependent phases, including reuse of tiled attention
   partials. Set `GOPHERLLM_METAL_CONCURRENT_PREFILL=0` to use serial
   dispatch. [Apple Metal resource synchronization](https://developer.apple.com/documentation/metal/resource-synchronization)

@@ -40,8 +40,12 @@ func TestShieldstralPromptAndSelectiveLogits(t *testing.T) {
 		r.tok.EncodeWithoutBOS(shieldstralSystem),
 		[]uint32{token("[/SYSTEM_PROMPT]"), token("[INST]")},
 	)
+	prompt, err := r.shieldstralPrompt()
+	if err != nil {
+		t.Fatal(err)
+	}
 	body := "<Instruct>: Use a strict policy.\n\n<Query>: Does the document meet the condition?\n\n<Document>: "
-	tokens, embeds, err := r.renderShieldstral(req)
+	tokens, embeds, err := r.renderShieldstral(prompt, req)
 	want := slices.Concat(prefix, r.tok.EncodeWithoutBOS(body+req.Document), []uint32{token("[/INST]")})
 	if err != nil || len(embeds) != 0 || !slices.Equal(tokens, want) {
 		t.Fatalf("text template mismatch (%d vs %d tokens, %d images): %v", len(tokens), len(want), len(embeds), err)
@@ -52,7 +56,7 @@ func TestShieldstralPromptAndSelectiveLogits(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Image = &ImageContent{Bytes: pngData.Bytes()}
-	tokens, embeds, err = r.renderShieldstral(req)
+	tokens, embeds, err = r.renderShieldstral(prompt, req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +89,32 @@ func TestShieldstralPromptAndSelectiveLogits(t *testing.T) {
 	}
 	if r.workspaceBuf.ImageEmbeds != nil {
 		t.Fatal("image embeddings survived request cleanup")
+	}
+	if !slices.Equal(r.prefixCache.tokens, prefix) || r.prefixReuse(r.workspaceCache, prefix) != len(prefix) {
+		t.Fatal("resident prefix must contain only the fixed system message and control tokens")
+	}
+
+	textReq := req
+	textReq.Image = nil
+	textReq.Document = "Different text after an image request."
+	warm, err := m.ClassifyShieldstral(t.Context(), textReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.clearPrefixCache()
+	cold, err := m.ClassifyShieldstral(t.Context(), textReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(warm.Score-cold.Score) > 1e-5 || warm.Flagged != cold.Flagged {
+		t.Fatalf("fixed prefix reuse changed the text score: warm=%+v cold=%+v", warm, cold)
+	}
+	warmImage, err := m.ClassifyShieldstral(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(warmImage.Score-got.Score) > 1e-5 || warmImage.Flagged != got.Flagged {
+		t.Fatalf("fixed prefix reuse changed the image score: warm=%+v cold=%+v", warmImage, got)
 	}
 }
 

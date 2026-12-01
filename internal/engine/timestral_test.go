@@ -155,6 +155,38 @@ func TestTimestralAttentionFirewalls(t *testing.T) {
 	}
 }
 
+func TestTimestralQKVPacksWeightsAndBiases(t *testing.T) {
+	const dim, heads = 12, 3
+	w := timestralLinear{
+		weight: make([]float32, 3*dim*dim),
+		bias:   make([]float32, 3*dim),
+		rows:   3 * dim,
+	}
+	for row := range w.rows {
+		w.bias[row] = float32(row)
+		for col := range dim {
+			w.weight[row*dim+col] = float32(row*dim + col)
+		}
+	}
+	w.packHeads(dim, heads)
+	for part := range 3 {
+		for head := range heads {
+			for channel := range dim / heads {
+				dst := part*dim + head*(dim/heads) + channel
+				src := part*dim + channel*heads + head
+				if got := w.bias[dst]; got != float32(src) {
+					t.Fatalf("packed bias row %d = %g, source row %d", dst, got, src)
+				}
+				for col := range dim {
+					if got := w.weight[dst*dim+col]; got != float32(src*dim+col) {
+						t.Fatalf("packed weight row %d column %d = %g, source row %d", dst, col, got, src)
+					}
+				}
+			}
+		}
+	}
+}
+
 // GOPHERLLM_TIMESTRAL_MODEL points to an official model directory and
 // GOPHERLLM_TIMESTRAL_REFERENCE to the forecasts produced by upstream PyTorch.
 func TestTimestralOfficialCheckpoint(t *testing.T) {

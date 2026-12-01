@@ -584,8 +584,8 @@ func forwardBatchIntoContext(ctx context.Context, config Config, weights ModelWe
 // forwardBatchStatesIntoContext returns every output-normalized hidden state
 // from a verification block. Rows borrow buf.batch.XN and remain valid only
 // until the next batched forward using buf. The final row is also copied to
-// buf.XN, matching the single-token body's result. Short GPU submissions are
-// enabled only here; ordinary prompt prefill keeps its larger batch threshold.
+// buf.XN, matching the single-token body's result. Verification can use the
+// short resident GPU graph while preserving all normalized rows.
 func forwardBatchStatesIntoContext(ctx context.Context, config Config, weights ModelWeights, cache *KVCache, buf *DecodeBuffer, tokens []uint32, startPos int) ([][]float32, error) {
 	if err := forwardBatchGraphIntoContext(ctx, config, weights, cache, buf, tokens, startPos, true, nil, nil, true); err != nil {
 		return nil, err
