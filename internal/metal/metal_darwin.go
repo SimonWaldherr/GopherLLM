@@ -27,6 +27,7 @@ typedef struct {
 	int cols;
 	int row_bytes;
 	NSUInteger weight_offset;
+	uint32_t packed_bits;
 } GLLMMetalWeight;
 
 typedef struct {
@@ -1536,6 +1537,8 @@ static void gllm_metal_release_weight(void* handle) {
 		free(w);
 	}
 }
+#include "hadamard.h"
+#include "packed_projection.h"
 #include "q8_0.h"
 #include "inkling_experts.h"
 #include "inkling_graph_moe.h"
@@ -1804,6 +1807,46 @@ type Weight struct {
 	ptr  unsafe.Pointer
 	rows int
 	cols int
+}
+
+// HadamardSigns owns one width's signed, normalized Hadamard transform.
+type HadamardSigns struct {
+	ptr   unsafe.Pointer
+	width int
+}
+
+// PrepareHadamardSigns uploads one signed byte per input column. A block
+// must be a power of two in 128 through 4096 and tile the input width.
+func PrepareHadamardSigns(signs []float32, block int) *HadamardSigns {
+	if block < 128 || block > 4096 || block&(block-1) != 0 ||
+		len(signs) == 0 || len(signs) > math.MaxInt32 || len(signs)%block != 0 {
+		return nil
+	}
+	compact := make([]int8, len(signs))
+	for i, sign := range signs {
+		if sign != 1 && sign != -1 {
+			return nil
+		}
+		compact[i] = int8(sign)
+	}
+	scale := float32(1 / math.Sqrt(float64(block)))
+	ptr := C.gllm_metal_new_hadamard_signs((*C.int8_t)(unsafe.Pointer(&compact[0])),
+		C.uint32_t(len(compact)), C.uint32_t(block), C.float(scale))
+	if ptr == nil {
+		return nil
+	}
+	h := &HadamardSigns{ptr: ptr, width: len(signs)}
+	runtime.SetFinalizer(h, ReleaseHadamardSigns)
+	return h
+}
+
+// ReleaseHadamardSigns releases the GPU copy after the last projection.
+func ReleaseHadamardSigns(h *HadamardSigns) {
+	if h != nil && h.ptr != nil {
+		C.gllm_metal_release_hadamard_signs(h.ptr)
+		h.ptr = nil
+		runtime.SetFinalizer(h, nil)
+	}
 }
 
 //go:embed inkling_experts.metal
@@ -2516,6 +2559,118 @@ func ArgmaxBF16Head(w *Weight, x []float32, recent []uint32, penalty float32) (u
 	return uint32(token), true
 }
 
+// PrepareQ4_1 prepares a packed affine matrix. Borrowed data must stay mapped
+// until Release and is used directly as the Metal weight buffer.
+func PrepareQ4_1(data []byte, rows, cols int, borrow bool) *Weight {
+	return preparePacked(data, rows, cols, borrow, false)
+}
+
+// PrepareQ2_0 prepares 64-value blocks with a FP16 scale and 16 packed bytes.
+func PrepareQ2_0(data []byte, rows, cols int, borrow bool) *Weight {
+	return preparePacked(data, rows, cols, borrow, true)
+}
+
+func preparePacked(data []byte, rows, cols int, borrow, q2 bool) *Weight {
+	blockCols, blockBytes := 32, 20
+	if q2 {
+		blockCols, blockBytes = 64, 18
+	}
+	data = quantizedWeightData(data, rows, cols, blockCols, blockBytes)
+	if len(data) == 0 {
+		return nil
+	}
+	ptr := C.gllm_metal_new_packed(unsafe.Pointer(&data[0]), C.long(len(data)), C.int(rows), C.int(cols), C.bool(borrow), C.bool(q2))
+	if ptr == nil {
+		return nil
+	}
+	w := &Weight{ptr: ptr, rows: rows, cols: cols}
+	runtime.SetFinalizer(w, Release)
+	return w
+}
+
+func packedProjectionFits(w *Weight, x []float32, batch int) bool {
+	return w != nil && w.ptr != nil && w.rows > 0 && w.cols > 0 && batch > 0 && batch <= 256 && batch <= len(x)/w.cols
+}
+
+// MatvecPacked projects a contiguous slab with Q4_1 or Q2_0 weights.
+func MatvecPacked(w *Weight, x, out []float32, batch int) bool {
+	if !packedProjectionFits(w, x, batch) || batch > len(out)/w.rows {
+		return false
+	}
+	ok := C.gllm_metal_run_packed(w.ptr, (*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&out[0])),
+		C.int(batch), nil, 0, 1, nil)
+	runtime.KeepAlive(w)
+	return bool(ok)
+}
+
+// MatvecPackedGroup projects a contiguous input slab with two or three packed
+// weights using one upload and command buffer. The third weight and output can
+// be omitted for a pair.
+func MatvecPackedGroup(a, b, c *Weight, x, aOut, bOut, cOut []float32, batch int) bool {
+	if !packedProjectionFits(a, x, batch) || !packedProjectionFits(b, x, batch) ||
+		a.cols != b.cols || batch > len(aOut)/a.rows || batch > len(bOut)/b.rows || (c == nil && len(cOut) != 0) {
+		return false
+	}
+	var third unsafe.Pointer
+	if c != nil {
+		if !packedProjectionFits(c, x, batch) || c.cols != a.cols || batch > len(cOut)/c.rows {
+			return false
+		}
+		third = c.ptr
+	}
+	ok := C.gllm_metal_run_packed_group(a.ptr, b.ptr, third, (*C.float)(unsafe.Pointer(&x[0])),
+		(*C.float)(unsafe.Pointer(&aOut[0])), (*C.float)(unsafe.Pointer(&bOut[0])), (*C.float)(unsafe.Pointer(unsafe.SliceData(cOut))), C.int(batch))
+	runtime.KeepAlive(a)
+	runtime.KeepAlive(b)
+	runtime.KeepAlive(c)
+	return bool(ok)
+}
+
+// ArgmaxPackedPenalized projects and selects a vocabulary winner on Metal.
+func ArgmaxPackedPenalized(w *Weight, x []float32, recent []uint32, penalty float32) (uint32, bool) {
+	if !packedProjectionFits(w, x, 1) || len(recent) > 64 || penalty <= 0 ||
+		math.IsNaN(float64(penalty)) || math.IsInf(float64(penalty), 0) {
+		return 0, false
+	}
+	var token C.uint32_t
+	ok := C.gllm_metal_run_packed(w.ptr, (*C.float)(unsafe.Pointer(&x[0])), nil, 1,
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(recent))), C.uint32_t(len(recent)), C.float(penalty), &token)
+	runtime.KeepAlive(w)
+	return uint32(token), bool(ok)
+}
+
+// MatvecQ4_1SwiGLU keeps the two expanding projections, activation and
+// contracting projection in one command buffer.
+func MatvecQ4_1SwiGLU(gate, up, down *Weight, x, out []float32, batch int) bool {
+	return matvecPackedSwiGLU(gate, up, down, nil, nil, x, out, batch)
+}
+
+// MatvecQ2_0SwiGLU rotates plain input for both expanding projections and
+// rotates the SwiGLU activation before the contracting projection.
+func MatvecQ2_0SwiGLU(gate, up, down *Weight, inputSigns, hiddenSigns *HadamardSigns, x, out []float32, batch int) bool {
+	if gate == nil || inputSigns == nil || hiddenSigns == nil || inputSigns.ptr == nil || hiddenSigns.ptr == nil ||
+		inputSigns.width != gate.cols || hiddenSigns.width != gate.rows {
+		return false
+	}
+	ok := matvecPackedSwiGLU(gate, up, down, inputSigns.ptr, hiddenSigns.ptr, x, out, batch)
+	runtime.KeepAlive(inputSigns)
+	runtime.KeepAlive(hiddenSigns)
+	return ok
+}
+
+func matvecPackedSwiGLU(gate, up, down *Weight, inputSigns, hiddenSigns unsafe.Pointer, x, out []float32, batch int) bool {
+	if !packedProjectionFits(gate, x, batch) || up == nil || up.ptr == nil || down == nil || down.ptr == nil ||
+		gate.cols != up.cols || gate.rows != up.rows || down.cols != gate.rows || down.rows <= 0 || batch > len(out)/down.rows {
+		return false
+	}
+	ok := C.gllm_metal_packed_swiglu(gate.ptr, up.ptr, down.ptr, inputSigns, hiddenSigns,
+		(*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&out[0])), C.int(batch))
+	runtime.KeepAlive(gate)
+	runtime.KeepAlive(up)
+	runtime.KeepAlive(down)
+	return bool(ok)
+}
+
 // PrepareQ4K prepares one quantized matrix. With noCopy, data must remain
 // mapped until Release; allocation failure returns nil without copying it.
 func PrepareQ4K(data []byte, rows, cols int, noCopy bool) *Weight {
@@ -2685,6 +2840,12 @@ func MatvecQ4K2SwiGLUQ4KBatch(gate, up, down *Weight, x, out []float32, batch in
 // downstream CPU-Q8 activation quantization in mixed hybrid graphs.
 func MatvecQ4K2SwiGLUDecodeBatch(gate, up, down *Weight, x, out []float32, batch int, downQ4 bool) bool {
 	return matvecQ4K2SwiGLUBatch(gate, up, down, x, out, batch, downQ4, true)
+}
+
+// QwenQ4WordHeaderAvailable reports whether the aligned Q4_K FFN variant
+// can use the same specialization for single-token and batched projections.
+func QwenQ4WordHeaderAvailable() bool {
+	return Available() && bool(C.gllm_metal_qwen_verify_ready(4, true))
 }
 
 func matvecQ4K2SwiGLUBatch(gate, up, down *Weight, x, out []float32, batch int, downQ4, decodeOrder bool) bool {

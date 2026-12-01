@@ -1,4 +1,4 @@
-package main
+package hftokenizer
 
 import (
 	"encoding/binary"

@@ -6,6 +6,20 @@ package engine
 // having written nothing, whenever types or shapes do not line up, and the
 // caller falls back to independent matvecs.
 func tryMatvec3Into(wq, wk, wv Weight, x []float32, q4kXSums *[]float32, q, k, v *[]float32) bool {
+	if wq.hadamard != nil || wk.hadamard != nil || wv.hadamard != nil {
+		if wq.hadamard == nil || wq.hadamard != wk.hadamard || wq.hadamard != wv.hadamard || len(x) != wq.Cols {
+			return false
+		}
+		xr := wq.hadamard.rotate(x)
+		wq.hadamard, wk.hadamard, wv.hadamard = nil, nil, nil
+		if !tryMatvec3Into(wq, wk, wv, *xr, q4kXSums, q, k, v) {
+			wq.MatvecInto(*xr, q)
+			wk.MatvecInto(*xr, k)
+			wv.MatvecInto(*xr, v)
+		}
+		hadamardScratchPool.Put(xr)
+		return true
+	}
 	if wq.LittleBit != nil || wk.LittleBit != nil || wv.LittleBit != nil {
 		return matvecMetalLittleBitQKVInto(wq, wk, wv, x, q, k, v)
 	}
@@ -45,6 +59,21 @@ func tryMatvec3Into(wq, wk, wv Weight, x []float32, q4kXSums *[]float32, q, k, v
 		)
 	case GGMLTypeQ6_K:
 		return MatvecQ6K3Into(wq.Raw, wq.Rows, wq.Cols, wk.Raw, wk.Rows, wk.Cols, wv.Raw, wv.Rows, wv.Cols, x, q, k, v)
+	case GGMLTypeQ4_1, GGMLTypeQ2_0:
+		if matvecMetalPackedGroup(wq.Metal, wk.Metal, wv.Metal, x, q, k, v) {
+			return true
+		}
+		if usesMetalPacked(wq) || usesMetalPacked(wk) || usesMetalPacked(wv) {
+			if wq.Type == GGMLTypeQ4_1 {
+				return false
+			}
+			// A shared Hadamard transform, when present, has already run.
+			wq.MatvecInto(x, q)
+			wk.MatvecInto(x, k)
+			wv.MatvecInto(x, v)
+			return true
+		}
+		return matvecSameType3Into(wq, wk, wv, x, q, k, v)
 	case GGMLTypeQ2_K, GGMLTypeQ3_K:
 		// The generic same-type fusion below calls the exact float row dots.
 		// That bypasses these formats' Q8-activation SIMD kernels, which is a
@@ -101,6 +130,19 @@ func tryMatvecAttentionInto(wq, wk, wv Weight, x []float32, q4kXSums *[]float32,
 }
 
 func tryMatvec2Into(a, b Weight, x []float32, q4kXSums *[]float32, aOut, bOut *[]float32) bool {
+	if a.hadamard != nil || b.hadamard != nil {
+		if a.hadamard == nil || a.hadamard != b.hadamard || len(x) != a.Cols {
+			return false
+		}
+		xr := a.hadamard.rotate(x)
+		a.hadamard, b.hadamard = nil, nil
+		if !tryMatvec2Into(a, b, *xr, q4kXSums, aOut, bOut) {
+			a.MatvecInto(*xr, aOut)
+			b.MatvecInto(*xr, bOut)
+		}
+		hadamardScratchPool.Put(xr)
+		return true
+	}
 	if a.LittleBit != nil || b.LittleBit != nil {
 		return false
 	}
@@ -125,6 +167,19 @@ func tryMatvec2Into(a, b Weight, x []float32, q4kXSums *[]float32, aOut, bOut *[
 		return MatvecQ4K2IntoWithXSums(a.Raw, a.Rows, a.Cols, b.Raw, b.Rows, b.Cols, x, q4kXSums, aOut, bOut)
 	case GGMLTypeQ6_K:
 		return MatvecQ6K2Into(a.Raw, a.Rows, a.Cols, b.Raw, b.Rows, b.Cols, x, aOut, bOut)
+	case GGMLTypeQ4_1, GGMLTypeQ2_0:
+		if matvecMetalPackedGroup(a.Metal, b.Metal, nil, x, aOut, bOut, nil) {
+			return true
+		}
+		if usesMetalPacked(a) || usesMetalPacked(b) {
+			if a.Type == GGMLTypeQ4_1 {
+				return false
+			}
+			a.MatvecInto(x, aOut)
+			b.MatvecInto(x, bOut)
+			return true
+		}
+		return matvecSameType2Into(a, b, x, aOut, bOut)
 	case GGMLTypeQ2_K, GGMLTypeQ3_K:
 		// See the matching Q/K/V case above. A future fused Q8 multi-matrix
 		// kernel can replace this fallback; until then, two Q8 SIMD matvecs are
@@ -164,7 +219,7 @@ func matvecSameType2Into(a, b Weight, x []float32, aOut, bOut *[]float32) bool {
 
 func matvecSameType3Into(a, b, c Weight, x []float32, aOut, bOut, cOut *[]float32) bool {
 	dot, rowBytes, ok := sameTypeQuantDot(a, b, x)
-	if !ok || c.F32 != nil || c.Type != a.Type || c.Cols != a.Cols || c.Rows < 0 || len(c.Raw) < c.Rows*rowBytes {
+	if !ok || c.hadamard != nil || c.F32 != nil || c.Type != a.Type || c.Cols != a.Cols || c.Rows < 0 || len(c.Raw) < c.Rows*rowBytes {
 		return false
 	}
 	ensureLenNoClear(aOut, a.Rows)
@@ -189,7 +244,7 @@ func matvecSameType3Into(a, b, c Weight, x []float32, aOut, bOut, cOut *[]float3
 type quantRowDot func(row []byte, x []float32, cols int) float32
 
 func sameTypeQuantDot(a, b Weight, x []float32) (quantRowDot, int, bool) {
-	if a.F32 != nil || b.F32 != nil || a.Type != b.Type || a.Cols <= 0 || a.Cols != b.Cols || a.Cols != len(x) || a.Rows < 0 || b.Rows < 0 {
+	if a.hadamard != nil || b.hadamard != nil || a.F32 != nil || b.F32 != nil || a.Type != b.Type || a.Cols <= 0 || a.Cols != b.Cols || a.Cols != len(x) || a.Rows < 0 || b.Rows < 0 {
 		return nil, 0, false
 	}
 	rowBytes, ok := a.Type.DataSize(a.Cols)

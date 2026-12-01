@@ -322,3 +322,13 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_ATTENTION_MODEL=/path/to/model.gguf \
   go test -tags metal ./internal/engine \
     -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v
 ```
+
+### 32-position softmax subtiles inside the 256-position split
+
+This trial processed each 256-position paired attention tile as eight
+32-position softmax reductions, preserving the existing global merge.
+On the M2 Max with Ministral 3B Instruct Q4_K_M, 8,192 prefix tokens and
+32 decode steps in ABBA order, the median complete step grew from
+16.51 ms to 17.74 ms (60.6 → 56.4 tokens/s). The two routes chose the same
+32-token greedy continuation. The maximum relative L2 difference in the
+parity check was `1.05e-6`. The trial was removed after the throughput loss.

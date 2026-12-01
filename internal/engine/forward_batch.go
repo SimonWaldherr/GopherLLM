@@ -140,12 +140,15 @@ type batchActivationTask struct {
 	gate, up, gateUp, hidden     [][]float32
 	hiddenDim                    int
 	plainMLP, exactGELU, useGELU bool
+	xielu                        *xieluActivation
 }
 
 func (t *batchActivationTask) runRows(start, end int) {
 	for token := start; token < end; token++ {
 		if t.plainMLP {
-			if t.exactGELU {
+			if t.xielu != nil {
+				t.xielu.apply(t.hidden[token], t.up[token])
+			} else if t.exactGELU {
 				for i := 0; i < t.hiddenDim; i++ {
 					t.hidden[token][i] = geluExact(t.up[token][i])
 				}
@@ -316,6 +319,10 @@ func matvecBatchWithQ8AndSlabs(w Weight, xs, outs [][]float32, useQ8 bool, input
 	if cols == 0 {
 		return
 	}
+	if w.hadamard != nil {
+		w.matvecBatchHadamard(xs, outs, useQ8, output)
+		return
+	}
 	if w.LittleBit != nil {
 		if w.LittleBit.Metal != nil {
 			x, inputOK := batchRowsInSlab(xs, w.Cols, input)
@@ -331,6 +338,13 @@ func matvecBatchWithQ8AndSlabs(w Weight, xs, outs [][]float32, useQ8 bool, input
 			w.MatvecInto(xs[t], &outs[t])
 		}
 		return
+	}
+	if usesMetalPacked(w) {
+		x, inputOK := batchRowsInSlab(xs, w.Cols, input)
+		y, outputOK := batchRowsInSlab(outs, w.Rows, output)
+		if inputOK && outputOK && matvecMetalPackedBatch(w.Metal, x, y, p) {
+			return
+		}
 	}
 	if matvecBatchBLASWithSlabs(w, xs, outs, useQ8, input, output) {
 		return
@@ -416,11 +430,22 @@ func matvecBatchWithQ8AndSlabs(w Weight, xs, outs [][]float32, useQ8 bool, input
 // Prompt prefill uses the combined worker queue only for larger chunks.
 const q8FusedPrefillMinRows = 32
 
+func usesMetalPacked(w Weight) bool {
+	return (w.Type == GGMLTypeQ4_1 || w.Type == GGMLTypeQ2_0) &&
+		w.F32 == nil && w.hadamard == nil && metalWeightUsesDirect(w.Metal)
+}
+
 func matvecBatchQ8Fused2(a, b Weight, xs, aOut, bOut [][]float32) bool {
+	if a.hadamard != nil || b.hadamard != nil || usesMetalPacked(a) || usesMetalPacked(b) {
+		return false
+	}
 	return useQ8Activations.Load() && len(xs) >= q8FusedPrefillMinRows && matvecBatchQ8Pair(a, b, xs, aOut, bOut)
 }
 
 func matvecBatchQ8Fused3(a, b, c Weight, xs, aOut, bOut, cOut [][]float32) bool {
+	if a.hadamard != nil || b.hadamard != nil || c.hadamard != nil || usesMetalPacked(a) || usesMetalPacked(b) || usesMetalPacked(c) {
+		return false
+	}
 	return useQ8Activations.Load() && len(xs) >= q8FusedPrefillMinRows && matvecBatchQ8Triple(a, b, c, xs, aOut, bOut, cOut)
 }
 
@@ -861,6 +886,7 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 			activationTask.gate, activationTask.up, activationTask.gateUp, activationTask.hidden = Gate, Up, GateUp, Hidden
 			activationTask.hiddenDim = hDim
 			activationTask.plainMLP, activationTask.exactGELU, activationTask.useGELU = config.usesPlainMLP(), config.UseExactGELU, config.UseGELU
+			activationTask.xielu = layer.xielu
 			parallelChunksTask(p, activationTask)
 			*activationTask = batchActivationTask{}
 			batchActivationTaskPool.Put(activationTask)

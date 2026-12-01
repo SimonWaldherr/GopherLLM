@@ -12,8 +12,8 @@ func qwen35MetalBatchCPUInput(w Weight) bool {
 
 // Independent input projections can run before the chronological recurrence.
 // Treat CPU pairs together: token decode may fuse/demote a pair, so moving
-// just one member could change its arithmetic. A direct QKV explicitly skips
-// that pair in qwen35DeltaNetMix and permits independent gate batching.
+// just one member could change its arithmetic. A direct Q6_K QKV uses an
+// independent projection and permits independent gate batching.
 func qwen35MetalBatchDeltaInputs(w Qwen35DeltaNetWeights, xs [][]float32, b *qwen35BatchScratch) (qkv, gate, alphaBeta bool) {
 	if len(xs) <= 1 {
 		return
@@ -21,7 +21,7 @@ func qwen35MetalBatchDeltaInputs(w Qwen35DeltaNetWeights, xs [][]float32, b *qwe
 	if qwen35MetalBatchCPUInput(w.QKVConv) && qwen35MetalBatchCPUInput(w.Gate) {
 		matvecBatch2Slabs(w.QKVConv, w.Gate, xs, b.QKV, b.Gate, b.XNFlat, b.QKVFlat, b.GateFlat)
 		qkv, gate = true, true
-	} else if w.QKVConv.GPU == nil && metalWeightUsesDirect(w.QKVConv.Metal) {
+	} else if w.QKVConv.hadamard == nil && w.QKVConv.GPU == nil && metalWeightUsesDirect(w.QKVConv.Metal) {
 		qkv = matvecMetalQ6KDecodeBatchInto(w.QKVConv.Metal, b.XNFlat, len(xs), &b.QKVFlat)
 		if qwen35MetalBatchCPUInput(w.Gate) {
 			matvecBatchSlabs(w.Gate, xs, b.Gate, b.XNFlat, b.GateFlat)
@@ -41,8 +41,7 @@ func qwen35DeltaNetBatchInputs(w Qwen35DeltaNetWeights, x []float32, buf *Decode
 	qkv, gate, alpha, beta []float32, haveQKV, haveGate, haveAlphaBeta bool,
 ) ([]float32, []float32, []float32, []float32) {
 	if !haveQKV && !haveGate {
-		if metalWeightUsesDirect(w.QKVConv.Metal) ||
-			!tryMatvec2Into(w.QKVConv, w.Gate, x, &buf.Q4KXSums, &buf.MambaIn, &buf.MambaZ) {
+		if !tryQwen35DeltaQKVGate(w, x, buf) {
 			w.QKVConv.MatvecInto(x, &buf.MambaIn)
 			w.Gate.MatvecInto(x, &buf.MambaZ)
 		}

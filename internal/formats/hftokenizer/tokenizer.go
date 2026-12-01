@@ -1,4 +1,5 @@
-package main
+// Package hftokenizer imports Hugging Face tokenizer metadata into GGUF.
+package hftokenizer
 
 import (
 	"encoding/json"
@@ -69,7 +70,45 @@ func (s *specialToken) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-func (cfg hfConfig) tokenizer(dir string, meta map[string]gguf.MetaValue) error {
+// Config supplies the model vocabulary size and fallback special token IDs.
+type Config struct {
+	ModelType string
+	Vocab     int
+	BOS, Pad  *uint32
+	EOS       []uint32
+}
+
+// TokenIDs accepts the scalar and array forms of a Transformers token ID field.
+type TokenIDs []uint32
+
+func (t *TokenIDs) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return nil
+	}
+	if b[0] == '[' {
+		return json.Unmarshal(b, (*[]uint32)(t))
+	}
+	var id uint32
+	if err := json.Unmarshal(b, &id); err != nil {
+		return err
+	}
+	*t = []uint32{id}
+	return nil
+}
+
+func readJSON(dir, name string, dest any) error {
+	raw, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, dest); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return nil
+}
+
+// AddMetadata adds vocabulary, token IDs, and the chat template to meta.
+func AddMetadata(dir string, cfg Config, meta map[string]gguf.MetaValue) error {
 	var info tokenizerConfig
 	for _, name := range []string{"special_tokens_map.json", "tokenizer_config.json"} {
 		if err := readJSON(dir, name, &info); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -78,7 +117,7 @@ func (cfg hfConfig) tokenizer(dir string, meta map[string]gguf.MetaValue) error 
 	}
 	var gen struct {
 		BOS *uint32  `json:"bos_token_id"`
-		EOS tokenIDs `json:"eos_token_id"`
+		EOS TokenIDs `json:"eos_token_id"`
 		Pad *uint32  `json:"pad_token_id"`
 	}
 	if err := readJSON(dir, "generation_config.json", &gen); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -92,8 +131,9 @@ func (cfg hfConfig) tokenizer(dir string, meta map[string]gguf.MetaValue) error 
 	// Use the original SentencePiece scores when tokenizer.model is present.
 	// Transformers Llama 3 and Qwen3 save byte-level BPE as tokenizer.json.
 	useByteBPE := jsonTok.Decoder.Type == "ByteLevel"
-	if cfg.ModelType == "qwen3" && !useByteBPE {
-		return fmt.Errorf("Qwen3 requires a byte-level BPE tokenizer.json")
+	isQwen := cfg.ModelType == "qwen3" || cfg.ModelType == "qwen35"
+	if isQwen && !useByteBPE {
+		return fmt.Errorf("%s requires a byte-level BPE tokenizer.json", cfg.ModelType)
 	}
 	model := "llama"
 	var tokens tokenTable
@@ -179,11 +219,15 @@ func (cfg hfConfig) tokenizer(dir string, meta map[string]gguf.MetaValue) error 
 	}
 	meta["tokenizer.ggml.model"] = gguf.MetaValue{Kind: "str", Value: model}
 	meta["tokenizer.ggml.tokens"] = gguf.MetaValue{Kind: "array", Value: tokens.pieces}
-	meta["tokenizer.ggml.token_type"] = gguf.MetaValue{Kind: "array", Value: metaU32Array(tokens.types)}
+	types := make([]gguf.MetaValue, len(tokens.types))
+	for i, kind := range tokens.types {
+		types[i] = gguf.MetaValue{Kind: "i32", Value: int32(kind)}
+	}
+	meta["tokenizer.ggml.token_type"] = gguf.MetaValue{Kind: "array", Value: types}
 	if !useByteBPE {
 		meta["tokenizer.ggml.scores"] = gguf.MetaValue{Kind: "array", Value: tokens.scores}
 	}
-	addBOS := cfg.ModelType != "qwen3"
+	addBOS := !isQwen
 	if info.AddBOS != nil {
 		addBOS = *info.AddBOS
 	}
@@ -263,6 +307,7 @@ func (t tokenizerJSON) byteBPEPre(arch string) (string, error) {
 	// alternative is the models' only difference in pre-tokenization.
 	const front = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}`
 	const back = `| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+	const qwen35 = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 	if t.Pre.Type != "Sequence" || len(t.Pre.Stages) != 2 ||
 		t.Normalizer.Type != "" && t.Normalizer.Type != "NFC" {
 		return "", fmt.Errorf("unsupported byte-BPE tokenizer normalization or pre-tokenization")
@@ -274,6 +319,8 @@ func (t tokenizerJSON) byteBPEPre(arch string) (string, error) {
 	switch {
 	case arch == "qwen3" && a.Pattern.Regex == front+back:
 		return "qwen3", nil
+	case arch == "qwen35" && a.Pattern.Regex == qwen35:
+		return "qwen35", nil
 	case arch == "llama" && a.Pattern.Regex == front+`{1,3}`+back:
 		return "llama-bpe", nil
 	default:

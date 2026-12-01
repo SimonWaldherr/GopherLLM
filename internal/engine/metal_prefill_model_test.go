@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"testing"
 	"time"
 )
@@ -95,12 +96,20 @@ func TestMetalWholePrefillModelParity(t *testing.T) {
 	}
 }
 
-// TestMetalMinistralShortPrefillModel compares short prefill routes using
-// the same cached prefix and fixed suffix IDs.
 func TestMetalMinistralShortPrefillModel(t *testing.T) {
-	path := os.Getenv("GOPHERLLM_MINISTRAL_MODEL")
+	testMetalDenseShortPrefillModel(t, "GOPHERLLM_MINISTRAL_MODEL", "ministral", "mistral3")
+}
+
+func TestMetalQwen3ShortPrefillModel(t *testing.T) {
+	testMetalDenseShortPrefillModel(t, "GOPHERLLM_QWEN3_MODEL", "qwen3")
+}
+
+// Compare the prefill routes using the same cached prefix and fixed suffix IDs.
+func testMetalDenseShortPrefillModel(t *testing.T, modelEnv string, architectures ...string) {
+	t.Helper()
+	path := os.Getenv(modelEnv)
 	if path == "" {
-		t.Skip("set GOPHERLLM_MINISTRAL_MODEL for short-prefill validation")
+		t.Skipf("set %s for short-prefill validation", modelEnv)
 	}
 	if !MetalAvailable() {
 		t.Fatal(MetalError())
@@ -111,8 +120,8 @@ func TestMetalMinistralShortPrefillModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if !r.IsMapped() || r.kind != loadedStandard || (r.arch != "ministral" && r.arch != "mistral3") {
-		t.Fatal("requires a mapped Ministral model")
+	if !r.IsMapped() || r.kind != loadedStandard || !slices.Contains(architectures, r.arch) {
+		t.Fatalf("requires a mapped dense checkpoint with architecture in %v, got %q", architectures, r.arch)
 	}
 	const prefix = 128
 	sizes := []int{1, 2, 4, 8, 9, 12, 15, 16}

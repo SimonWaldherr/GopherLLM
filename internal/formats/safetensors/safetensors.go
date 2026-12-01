@@ -16,8 +16,8 @@ import (
 // header length, that many bytes of JSON describing every tensor (dtype,
 // shape, and a [begin,end) byte range within the data section), then the raw
 // tensor data itself starting immediately after the header. Unlike GGUF,
-// there is no quantization here -- tensors are dense fp16/bf16/fp32 (or,
-// rarely, other IEEE/int types), and shapes are already in the row-major
+// quantization is outside the format. A checkpoint may use dense integer
+// tensors to store packed weights. Shapes are already in the row-major
 // [outermost..innermost] order callers expect, needing no dims[0]/dims[1]
 // swap the way GGUF's tensor metadata does.
 //
@@ -34,6 +34,7 @@ const (
 	F16  DType = "F16"
 	BF16 DType = "BF16"
 	I8   DType = "I8"
+	U32  DType = "U32"
 )
 
 // SafetensorsTensorInfo is one tensor's entry in the safetensors header.
@@ -113,7 +114,7 @@ func (s *SafetensorsFile) Bytes(name string) ([]byte, error) {
 	}
 	width := 0
 	switch info.DType {
-	case F32:
+	case F32, U32:
 		width = 4
 	case F16, BF16:
 		width = 2

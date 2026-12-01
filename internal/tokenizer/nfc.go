@@ -10,35 +10,53 @@ var nfcOnce sync.Once
 var nfcDecomp map[rune][]rune
 var nfcCCC map[rune]int
 var nfcCompose map[[2]rune]rune
+var nfkcOnce sync.Once
+var nfkcDecomp map[rune][]rune
+
+func normalizationHex(s string) rune {
+	v, err := strconv.ParseInt(s, 16, 32)
+	if err != nil {
+		panic(err)
+	}
+	return rune(v)
+}
+
+func loadDecompositions(data string) map[rune][]rune {
+	out := map[rune][]rune{}
+	for _, entry := range strings.Fields(data) {
+		a, b, _ := strings.Cut(entry, ":")
+		key := normalizationHex(a)
+		for _, v := range strings.Split(b, ",") {
+			out[key] = append(out[key], normalizationHex(v))
+		}
+	}
+	return out
+}
 
 func loadNFCTables() {
-	nfcDecomp = map[rune][]rune{}
+	nfcDecomp = loadDecompositions(nfcDecompositions)
 	nfcCCC = map[rune]int{}
 	nfcCompose = map[[2]rune]rune{}
-	number := func(s string) rune {
-		v, e := strconv.ParseInt(s, 16, 32)
-		if e != nil {
-			panic(e)
-		}
-		return rune(v)
-	}
-	for _, entry := range strings.Fields(nfcDecompositions) {
-		a, b, _ := strings.Cut(entry, ":")
-		for _, v := range strings.Split(b, ",") {
-			nfcDecomp[number(a)] = append(nfcDecomp[number(a)], number(v))
-		}
-	}
 	for _, entry := range strings.Fields(nfcClasses) {
 		a, b, _ := strings.Cut(entry, ":")
-		nfcCCC[number(a)] = int(number(b))
+		nfcCCC[normalizationHex(a)] = int(normalizationHex(b))
 	}
 	for _, entry := range strings.Fields(nfcCompositions) {
 		a, b, _ := strings.Cut(entry, ":")
 		x, y, _ := strings.Cut(a, ",")
-		nfcCompose[[2]rune{number(x), number(y)}] = number(b)
+		nfcCompose[[2]rune{normalizationHex(x), normalizationHex(y)}] = normalizationHex(b)
 	}
 }
+
 func normalizeNFC(s string) string {
+	return normalizeUnicode(s, false)
+}
+
+func normalizeNFKC(s string) string {
+	return normalizeUnicode(s, true)
+}
+
+func normalizeUnicode(s string, compatibility bool) string {
 	ascii := true
 	for i := range len(s) {
 		if s[i] >= 128 {
@@ -50,6 +68,9 @@ func normalizeNFC(s string) string {
 		return s
 	}
 	nfcOnce.Do(loadNFCTables)
+	if compatibility {
+		nfkcOnce.Do(func() { nfkcDecomp = loadDecompositions(nfkcDecompositions) })
+	}
 	var d []rune
 	var expand func(rune)
 	expand = func(r rune) {
@@ -67,6 +88,14 @@ func normalizeNFC(s string) string {
 				expand(v)
 			}
 			return
+		}
+		if compatibility {
+			if seq, ok := nfkcDecomp[r]; ok {
+				for _, v := range seq {
+					expand(v)
+				}
+				return
+			}
 		}
 		d = append(d, r)
 		c := nfcCCC[r]

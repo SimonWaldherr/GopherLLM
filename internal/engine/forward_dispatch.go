@@ -213,28 +213,28 @@ func (r *Runner) canBatchPrefill() bool {
 
 // canBatchQwen35 is separate from canBatchPrefill: the hybrid graph requires
 // chronological convolution/DeltaNet updates that the standard batch graph
-// does not implement. Keep sparse experts, out-of-core and accelerator-backed
-// graphs on their established token path until each has its own schedule.
+// does not implement. CPU and packed Q2_0 Metal projections use the same
+// batched Weight dispatch, including any activation rotation.
 func (r *Runner) canBatchQwen35() bool {
 	if r.kind != loadedQwen35 || r.outOfCore || r.config.Arch == "qwen35moe" || len(r.qwen35.Layers) == 0 || os.Getenv("GOPHERLLM_NO_BATCH_PREFILL") != "" {
 		return false
 	}
-	cpu := func(w Weight) bool { return w.Metal == nil && w.GPU == nil }
-	if !cpu(r.qwen35.TokenEmbd) || !cpu(r.qwen35.Output) {
+	batchable := func(w Weight) bool { return w.GPU == nil && (w.Metal == nil || w.Type == GGMLTypeQ2_0) }
+	if !batchable(r.qwen35.TokenEmbd) || !batchable(r.qwen35.Output) {
 		return false
 	}
 	for _, layer := range r.qwen35.Layers {
-		if layer.FFN.MoE != nil || !cpu(layer.FFN.Gate) || !cpu(layer.FFN.Up) || !cpu(layer.FFN.Down) {
+		if layer.FFN.MoE != nil || !batchable(layer.FFN.Gate) || !batchable(layer.FFN.Up) || !batchable(layer.FFN.Down) {
 			return false
 		}
 		if layer.Kind == qwen35Attention {
 			w := layer.Attention
-			if !cpu(w.Q) || !cpu(w.K) || !cpu(w.V) || !cpu(w.O) {
+			if !batchable(w.Q) || !batchable(w.K) || !batchable(w.V) || !batchable(w.O) {
 				return false
 			}
 		} else {
 			w := layer.DeltaNet
-			if !cpu(w.QKVConv) || !cpu(w.Gate) || !cpu(w.AlphaProj) || !cpu(w.BetaProj) || !cpu(w.Out) {
+			if !batchable(w.QKVConv) || !batchable(w.Gate) || !batchable(w.AlphaProj) || !batchable(w.BetaProj) || !batchable(w.Out) {
 				return false
 			}
 		}

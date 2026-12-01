@@ -453,7 +453,7 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 			metalDenseFor(c, w, k, b) != nil
 	} else if shortVerifier && batch >= 2 && batch <= 8 {
 		eligible = os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil
-	} else if !allRows && batch > 0 && batch < 16 && (c.Arch == "mistral3" || c.Arch == "ministral") {
+	} else if !allRows && batch > 0 && batch < 16 && (c.Arch == "mistral3" || c.Arch == "ministral" || c.Arch == "qwen3") {
 		// Chat cache hits and the last slab of a long prompt can leave
 		// only a few tokens. Keep those projections in one submission too.
 		eligible = os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil

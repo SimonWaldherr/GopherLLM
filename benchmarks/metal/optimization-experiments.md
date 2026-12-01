@@ -567,6 +567,15 @@ by AC. The one-minute load averages were between 4.39 and 5.23. This
 observation cannot determine the thermal state during earlier runs that had
 no host telemetry. [Apple thermal state reference](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum)
 
+### Concurrent gate and up for Qwen3.8
+
+A concurrent encoder overlapped the two Q4_K input projections from the
+first Qwen3.8-27B FFN with the aligned header loader already enabled.
+Outputs matched bitwise across 24 warm samples per mode in each of three
+ABBA runs on the M2 Max. One-token results ranged from 0.61% faster
+to 0.57% slower. The eight-token batches were 0.80–1.15% faster.
+The FFN keeps serial encoding. [Aligned header measurements](qwen-inference.md#qwen38-27b-q4_k_m-feed-forward-layer)
+
 ### Q8_0 weight loads during Qwen decode
 
 A temporary resident decode kernel read each group of four signed weight

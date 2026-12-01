@@ -417,7 +417,7 @@ func run() error {
 			}
 			return fmt.Errorf("Metal requested but unavailable")
 		}
-		fmt.Fprintln(os.Stderr, "Metal: enabled (selective Q4_K/Q6_K matvec offload)")
+		fmt.Fprintln(os.Stderr, "Metal: enabled (selective projection offload)")
 	} else if metalAvailable && cfg.autoTune {
 		// Saying "pass --metal" here would be wrong: --auto is about to decide
 		// it by measurement, and may well turn it on.

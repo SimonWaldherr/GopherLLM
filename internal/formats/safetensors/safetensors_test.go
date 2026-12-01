@@ -29,6 +29,30 @@ func TestBorrowTensorBytes(t *testing.T) {
 	}
 }
 
+func TestPackedU32TensorBytes(t *testing.T) {
+	const header = `{"packed":{"dtype":"U32","shape":[1,2],"data_offsets":[0,8]}}`
+	raw := binary.LittleEndian.AppendUint32(nil, 0x76543210)
+	raw = binary.LittleEndian.AppendUint32(raw, 0xfedcba98)
+	s, err := Parse(testContainer(header, raw...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.Bytes("packed")
+	if err != nil || len(p) != 8 || &p[0] != &s.Data[s.DataOffset] || binary.LittleEndian.Uint32(p[4:]) != 0xfedcba98 {
+		t.Fatalf("borrowed U32 data = %x, %v", p, err)
+	}
+	if _, err := s.F32("packed"); err == nil {
+		t.Fatal("accepted packed U32 as floating-point data")
+	}
+	bad, err := Parse(testContainer(`{"packed":{"dtype":"U32","shape":[1,3],"data_offsets":[0,8]}}`, raw...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bad.Bytes("packed"); err == nil {
+		t.Fatal("accepted incorrect U32 byte length")
+	}
+}
+
 func TestRejectMalformedTensor(t *testing.T) {
 	for name, tensor := range map[string]string{
 		"negative dimension": `"shape":[-1],"data_offsets":[0,0]`,

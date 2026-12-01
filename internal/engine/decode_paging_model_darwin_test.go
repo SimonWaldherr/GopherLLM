@@ -54,10 +54,18 @@ func TestConfiguredDecodePaging(t *testing.T) {
 		}
 		modes = []string{mode}
 	}
-	// Start fused-only memory runs without ever allocating the reference slabs.
-	for _, key := range []string{"GOPHERLLM_METAL_DENSE_FUSED_ATTENTION", "GOPHERLLM_QWEN_OVERLAP_INPUTS", "GOPHERLLM_METAL_QWEN_INPLACE_SILU", "GOPHERLLM_METAL_FFN_INPLACE", "GOPHERLLM_METAL_GEMMA_PARALLEL_ARGMAX"} {
-		t.Setenv(key, modes[0])
+	q4HeaderAB := os.Getenv("GOPHERLLM_DECODE_Q4_FFN_AB") == "1"
+	settings := []string{"GOPHERLLM_METAL_DENSE_FUSED_ATTENTION", "GOPHERLLM_QWEN_OVERLAP_INPUTS", "GOPHERLLM_METAL_QWEN_INPLACE_SILU", "GOPHERLLM_METAL_FFN_INPLACE", "GOPHERLLM_METAL_GEMMA_PARALLEL_ARGMAX"}
+	if q4HeaderAB {
+		settings = []string{"GOPHERLLM_METAL_QWEN_Q4_WORD_HEADER"}
 	}
+	setMode := func(mode string) {
+		for _, key := range settings {
+			t.Setenv(key, mode)
+		}
+	}
+	// Start fused-only memory runs without ever allocating the reference slabs.
+	setMode(modes[0])
 	emit := func(v any) {
 		raw, err := json.Marshal(v)
 		if err != nil {
@@ -76,6 +84,17 @@ func TestConfiguredDecodePaging(t *testing.T) {
 	t.Cleanup(func() { r.Close() })
 	if r.kind != loadedStandard && r.kind != loadedQwen35 && r.kind != loadedGemma4 {
 		t.Fatal("requires a standard, hybrid Qwen or Gemma model")
+	}
+	if q4HeaderAB {
+		if r.kind != loadedQwen35 || len(r.qwen35.Layers) == 0 {
+			t.Fatal("Q4_K FFN comparison requires a hybrid Qwen model")
+		}
+		ffn := r.qwen35.Layers[0].FFN
+		if ffn.Gate.Type != GGMLTypeQ4_K || ffn.Up.Type != GGMLTypeQ4_K ||
+			!metalQwen35FFNBatchReady(ffn.Gate.Metal, ffn.Up.Metal, ffn.Down.Metal) ||
+			!metalbackend.QwenQ4WordHeaderAvailable() {
+			t.Fatal("requires Q4_K gate/up weights and both Metal FFN loaders")
+		}
 	}
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &afterLoad); err != nil {
 		t.Fatal(err)
@@ -103,11 +122,7 @@ func TestConfiguredDecodePaging(t *testing.T) {
 	var promptDepth int
 	run := func(cycle, order int, mode string) {
 		t.Helper()
-		t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_ATTENTION", mode)
-		t.Setenv("GOPHERLLM_QWEN_OVERLAP_INPUTS", mode)
-		t.Setenv("GOPHERLLM_METAL_QWEN_INPLACE_SILU", mode)
-		t.Setenv("GOPHERLLM_METAL_FFN_INPLACE", mode)
-		t.Setenv("GOPHERLLM_METAL_GEMMA_PARALLEL_ARGMAX", mode)
+		setMode(mode)
 		r.ClearConversationCache()
 		_, _, startFaults, startPageins, ok := metalbackend.ProcessMemory()
 		if !ok {
@@ -164,6 +179,10 @@ func TestConfiguredDecodePaging(t *testing.T) {
 		}
 		row := map[string]any{"phase": phase, "model": path, "cycle": cycle, "order": order, "fused": mode == "1", "prompt_tokens": result.Stats.PromptTokens, "tokens": tokens, "prefill_ns": result.Stats.PrefillTime.Nanoseconds(), "decode_ns": result.Stats.DecodeTime.Nanoseconds(), "token_digest": specABDigest(ids), "state_sha256": state, "major_faults": after.Majflt - before.Majflt, "minor_faults": after.Minflt - before.Minflt, "rss_bytes": resident, "physical_footprint_bytes": footprint, "mach_faults": faults - startFaults, "mach_pageins": pageins - startPageins, "max_rss_bytes": after.Maxrss, "heap_alloc_bytes": memory.HeapAlloc, "metal_batch_bytes": metalbackend.BatchScratchBytes(), "kv_bytes": kvCacheStorageBytes(k)}
 		row["repeat_penalty"] = opts.Sampler.RepeatPenalty
+		if q4HeaderAB {
+			delete(row, "fused")
+			row["q4_word_header"] = mode == "1"
+		}
 		if b.metalDense != nil {
 			row["copied_weight_bytes"] = b.metalDense.copiedWeightBytes
 			row["borrowed_weight_bytes"] = b.metalDense.borrowedWeightBytes
@@ -207,7 +226,7 @@ func TestConfiguredDecodePaging(t *testing.T) {
 			emit(map[string]any{"phase": "decode_pair", "position": depth + i, "baseline_ns": duration[0].Nanoseconds(), "fused_ns": duration[1].Nanoseconds()})
 		}
 	}
-	if r.kind == loadedQwen35 {
+	if r.kind == loadedQwen35 && !q4HeaderAB {
 		if os.Getenv("GOPHERLLM_DECODE_QWEN_PAIRS") == "1" {
 			// Optional fixed-input whole-forward comparison. The extra recurrent
 			// checkpoint is test-only and allocated after the memory samples.

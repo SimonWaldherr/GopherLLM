@@ -3,6 +3,7 @@ package engine
 import (
 	"math"
 	"math/rand"
+	"strings"
 	"testing"
 )
 
@@ -209,12 +210,57 @@ func TestQwen35DeltaNetMatchesScalarReferenceAcrossSteps(t *testing.T) {
 	}
 	cache := newQwen35Cache(cfg, 1)
 	buf := NewDecodeBuffer(cfg, 2, 1, 2)
+	grouped := w
+	grouped.groupedOutput = true
+	groupedCache := newQwen35Cache(cfg, 1)
+	groupedBuf := NewDecodeBuffer(cfg, 2, 1, 2)
 	for _, input := range []float32{1, .6} {
 		want := qwen35DeltaReferenceStep(cfg, qkv, gate, alpha, beta, a, dt, norm, input, refState)
 		qwen35DeltaNetForward(cfg, w, cache, []float32{input}, 0, buf)
 		for i, value := range want {
 			requireQwen35Close(t, buf.Proj[i], value)
 		}
+		// GGUF orders the four heads as A0,B0,A1,B1. A rotated Prism
+		// output matrix expects A0,A1,B0,B1, keeping each two-value head intact.
+		qwen35DeltaNetForward(cfg, grouped, groupedCache, []float32{input}, 0, groupedBuf)
+		for dst, src := range [...]int{0, 1, 4, 5, 2, 3, 6, 7} {
+			requireQwen35Close(t, groupedBuf.Proj[dst], want[src])
+		}
+	}
+}
+
+func TestQwen35RejectsLegacyPrismQ2BlockSize(t *testing.T) {
+	data := buildTinyQwen35MoEGGUF(false)
+	gguf, err := ParseGGUFQuiet(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "legacy.weight"
+	gguf.Tensors = append(gguf.Tensors, TensorInfo{
+		Name: name, DType: GGMLTypeQ2_0, Dims: []uint64{128, 1}, Offset: uint64(len(data) - gguf.DataOffset),
+	})
+	// Legacy Prism encoded 128 weights with one scale (34 bytes). Standard
+	// Q2_0 requires two scales (36 bytes) for the same row.
+	data = append(data, make([]byte, 34)...)
+	signs := make([]MetaValue, 128)
+	for i := range signs {
+		signs[i] = MetaValue{Kind: "i32", Value: int32(1)}
+	}
+	for key, value := range map[string]MetaValue{
+		"version":      {Kind: "u32", Value: uint32(1)},
+		"block_size":   {Kind: "u32", Value: uint32(64)},
+		"transform":    {Kind: "str", Value: "normalized-sylvester-walsh-hadamard"},
+		"axis":         {Kind: "str", Value: "input-last-dimension"},
+		"sign_mode":    {Kind: "str", Value: "explicit"},
+		"weight_names": {Kind: "array", Value: []string{name}},
+		"sign_widths":  {Kind: "array", Value: []uint32{128}},
+		"sign_values":  {Kind: "array", Value: signs},
+	} {
+		gguf.Metadata[prismHadamardPrefix+key] = value
+	}
+	_, _, err = LoadQwen35Model(data, gguf, true, false, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "expected 64 weights per block") {
+		t.Fatalf("expected legacy Q2_0 layout rejection, got %v", err)
 	}
 }
 

@@ -21,6 +21,7 @@ type Weight struct {
 	Prepared  *PreparedQuantizedWeight
 	Metal     *MetalWeight
 	LittleBit *LittleBitWeight
+	hadamard  *weightHadamard
 	// Packed Phonon encoder matrices are consumed by parakeetMatvecBatch.
 	phononProjection *phonon.Tensor
 	// GPU is this tensor's WebGPU-resident copy (Q4_K/Q6_K only), non-nil
@@ -41,6 +42,13 @@ func (w Weight) Matvec(x []float32) []float32 {
 }
 
 func (w Weight) MatvecInto(x []float32, out *[]float32) {
+	if w.hadamard != nil {
+		xr := w.hadamard.rotate(x)
+		w.hadamard = nil
+		w.MatvecInto(*xr, out)
+		hadamardScratchPool.Put(xr)
+		return
+	}
 	if w.LittleBit != nil {
 		if matvecMetalLittleBitInto(w.LittleBit.Metal, x, w.Rows, w.Cols, out) {
 			return
@@ -72,6 +80,9 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 	case GGMLTypeQ4_0:
 		MatvecQ4_0Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeQ4_1:
+		if matvecMetalPackedInto(w.Metal, x, w.Rows, w.Cols, out) {
+			return
+		}
 		MatvecQ4_1Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeIQ4_NL:
 		matvecIQ4NLInto(w.Raw, x, w.Rows, w.Cols, out)
@@ -127,6 +138,9 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 	case GGMLTypeQ1_0:
 		MatvecQ1_0Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeQ2_0:
+		if matvecMetalPackedInto(w.Metal, x, w.Rows, w.Cols, out) {
+			return
+		}
 		MatvecQ2_0Into(w.Raw, x, w.Rows, w.Cols, out)
 	default:
 		panic(fmt.Sprintf("unsupported quantized matvec: %v", w.Type))
@@ -246,6 +260,23 @@ func (w Weight) ArgmaxMatvec(x []float32) (uint32, bool) {
 			tok = argmaxQ8_0RowsFloat(w.Raw, x, w.Rows, w.Cols, rowBytes)
 		}
 		return tok, true
+	case GGMLTypeQ2_0:
+		rowBytes, ok := w.Type.DataSize(w.Cols)
+		if !ok || rowBytes == 0 || w.Rows > len(w.Raw)/rowBytes {
+			return 0, false
+		}
+		if w.hadamard != nil {
+			xr := w.hadamard.rotate(x)
+			x = *xr
+			defer hadamardScratchPool.Put(xr)
+		}
+		if token, ok := argmaxMetalPackedPenalized(w.Metal, x, nil, 1); ok {
+			return token, true
+		}
+		return argmaxMatvecRows(w.Rows, func(row int) float32 {
+			off := row * rowBytes
+			return DotQ2_0F32(w.Raw[off:off+rowBytes], x, w.Cols)
+		}), true
 	default:
 		return 0, false
 	}
@@ -509,6 +540,13 @@ func (w Weight) Row(row, cols int) []float32 {
 }
 
 func (w Weight) RowInto(row, cols int, out *[]float32) {
+	if w.hadamard != nil {
+		h := w.hadamard
+		w.hadamard = nil
+		w.RowInto(row, cols, out)
+		h.apply(*out, *out, true)
+		return
+	}
 	if w.LittleBit != nil {
 		panic("LittleBit projections do not support embedding lookup")
 	}
@@ -592,7 +630,7 @@ func (w Weight) RowF32(row, cols int) []float32 {
 		start := row * cols
 		return w.F32[start : start+cols]
 	}
-	if rawScalarWeight(w) {
+	if rawScalarWeight(w) || w.hadamard != nil {
 		// A raw scalar mapping has no stable []float32 view. Return a decoded
 		// row instead; RowF32 is a convenience accessor, not a mutation API.
 		return w.Row(row, cols)

@@ -261,7 +261,7 @@ var supportedArchitectureList = []string{
 	"kimi_k2", "phi3", "granite", "granitemoe", "exaone", "internlm2", "stablelm",
 	"gpt-oss", "gemma", "gemma2", "gemma3", "gemma4", "nemotron_h", "nemotron_h_moe",
 	"mamba2", "bert", "nomic-bert", inklingArch,
-	"smollm3", "exaone4",
+	"smollm3", "exaone4", "apertus",
 	"gpt2", "gptneox", "gptj", "bloom", "mpt", "falcon", "starcoder", "starcoder2",
 	"chatglm", "glm4", "command-r", "minicpm",
 	"olmo2",
@@ -378,6 +378,14 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 	declaredArch, _ := gguf.GetString("general.architecture")
 	declaredArch = strings.TrimSpace(declaredArch)
 	arch, hparamNS := ResolveArchitecture(gguf)
+	if hasWeightHadamard(gguf) {
+		if arch != "qwen35" {
+			return nil, fmt.Errorf("Prism Hadamard weights require the hybrid Qwen3.5 text loader")
+		}
+		if len(options.VisionProjectorBytes) != 0 || options.VisionProjectorPath != "" {
+			return nil, fmt.Errorf("Prism Hadamard models support text inference only")
+		}
+	}
 	if hasLittleBitGGUF(gguf) {
 		if !littleBitArchitectureSupported(arch) {
 			return nil, fmt.Errorf("LittleBit GGUF: architecture %q is unsupported", arch)

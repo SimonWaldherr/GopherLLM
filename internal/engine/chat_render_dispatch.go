@@ -48,6 +48,12 @@ func (r *Runner) renderMessages(messages []ChatMessage, systemPrompt string, too
 	}
 	generic, genericSystem := injectGenericTools(messages, systemPrompt, tools)
 	switch r.chatTemplateKind() {
+	case "apertus-chat":
+		if tokens, ok := r.renderApertusMessages(generic, genericSystem); ok {
+			return tokens
+		}
+	case "teuken-chat":
+		return r.renderTeukenMessages(generic, genericSystem)
 	case "exaone4-chat":
 		if tokens, ok := r.renderExaone4Messages(generic, genericSystem); ok {
 			return tokens

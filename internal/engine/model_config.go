@@ -309,7 +309,7 @@ func aLiBiSlope(h, nHeads int, maxBias float32) float32 {
 // this family's tanh-approximation GELU.
 func (c Config) usesPlainMLP() bool {
 	switch c.Arch {
-	case "phi2", "gpt2", "gptneox", "gptj", "bloom", "mpt", "starcoder", "starcoder2":
+	case "phi2", "gpt2", "gptneox", "gptj", "bloom", "mpt", "starcoder", "starcoder2", "apertus":
 		return true
 	default:
 		return false

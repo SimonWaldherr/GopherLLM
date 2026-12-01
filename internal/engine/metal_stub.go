@@ -6,6 +6,16 @@ import "context"
 
 type MetalWeight struct{}
 
+type metalHadamardSigns struct{}
+
+func releaseMetalHadamardSigns(*metalHadamardSigns) {}
+
+func prepareMetalQwen35HadamardFFN(Qwen35FFNWeights) {}
+
+func matvecMetalQwen35HadamardFFN(Qwen35FFNWeights, []float32, int, *[]float32) bool {
+	return false
+}
+
 func MetalAvailable() bool { return false }
 
 func applyMetalDenseRows(int) {}
@@ -25,6 +35,22 @@ func prepareMetalWeight(_ []byte, _ GGMLType, _, _ int, _ bool) *MetalWeight {
 }
 
 func metalWeightUsesDirect(_ *MetalWeight) bool { return false }
+
+func matvecMetalPackedInto(_ *MetalWeight, _ []float32, _, _ int, _ *[]float32) bool { return false }
+
+func matvecMetalPackedBatch(_ *MetalWeight, _, _ []float32, _ int) bool { return false }
+
+func matvecMetalPackedGroup(_, _, _ *MetalWeight, _ []float32, _, _, _ *[]float32) bool {
+	return false
+}
+
+func matvecMetalPackedGroupBatch(_, _, _ *MetalWeight, _, _, _, _ []float32, _ int) bool {
+	return false
+}
+
+func argmaxMetalPackedPenalized(_ *MetalWeight, _ []float32, _ []uint32, _ float32) (uint32, bool) {
+	return 0, false
+}
 
 func qwen35OverlapDeltaInputs(Qwen35DeltaNetWeights, []float32, *DecodeBuffer) bool {
 	return false

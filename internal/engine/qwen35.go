@@ -79,6 +79,8 @@ type Qwen35DeltaNetWeights struct {
 	DTBias     []float32
 	Norm       []float32
 	Out        Weight
+	// Prism leaves this rotated matrix's input columns in key-group order.
+	groupedOutput bool
 }
 
 type Qwen35FFNWeights struct {
@@ -374,6 +376,19 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 	if cfg.Arch != "qwen35" && cfg.Arch != "qwen35moe" {
 		return cfg, Qwen35Weights{}, fmt.Errorf("not a Qwen hybrid GGUF: %s", cfg.Arch)
 	}
+	rotations, err := parseWeightHadamard(gguf)
+	if err != nil {
+		return cfg, Qwen35Weights{}, err
+	}
+	groupedV := false
+	const groupedKey = prismHadamardPrefix + "gdn_v_grouped"
+	if v, present := gguf.Metadata[groupedKey]; present {
+		var valid bool
+		groupedV, valid = v.AsBool()
+		if !valid || groupedV && len(rotations) == 0 {
+			return cfg, Qwen35Weights{}, fmt.Errorf("invalid %s metadata", groupedKey)
+		}
+	}
 	tensors := indexTensors(gguf)
 	// Some Qwen3.6/3.8 exports append MTP (multi-token prediction) draft blocks
 	// to the decoder stack. Prefer the explicit metadata count, then retain a
@@ -429,8 +444,36 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 		return cfg, Qwen35Weights{}, fmt.Errorf("%s: dense graph declares %d experts; use qwen35moe for sparse-MoE checkpoints", cfg.Arch, cfg.ExpertCount)
 	}
 	inferred := inferTensorSizes(data, gguf)
+	// Legacy Prism files used type 42 for a smaller group-128 storage layout.
+	// Do not let loadWeight borrow bytes from the next tensor or pad a short
+	// payload while interpreting it as today's group-64 Q2_0.
+	for name := range rotations {
+		info := tensors[name]
+		if info.DType != GGMLTypeQ2_0 || len(info.Dims) != 2 || info.Dims[0] == 0 || info.Dims[1] == 0 ||
+			info.Dims[0]%uint64(info.DType.BlockSize()) != 0 || info.Dims[1] > uint64(math.MaxInt)/info.Dims[0] {
+			return cfg, Qwen35Weights{}, fmt.Errorf("Hadamard weight %s must have valid Q2_0 matrix dimensions", name)
+		}
+		size, _ := info.DType.DataSize(info.Numel())
+		container, offset := tensorContainer(data, gguf.DataOffset, info)
+		if info.Offset > math.MaxInt || offset < int(info.Offset) || offset > len(container) ||
+			size > len(container)-offset || size > inferred[name] {
+			return cfg, Qwen35Weights{}, fmt.Errorf("Hadamard weight %s exceeds its Q2_0 byte range (expected 64 weights per block)", name)
+		}
+	}
 	lazyScalarWeights := len(outOfCore) > 0 && outOfCore[0]
 	cpuOnly := qwen35CPUOnlyWeights(cfg, tensors)
+	loadWithOptions := func(name string, prepare, metal bool) (Weight, error) {
+		rotation := rotations[name]
+		w, err := loadWeight(data, gguf.DataOffset, name, tensors, inferred, false, borrow, prepare && rotation == nil, metal, lazyScalarWeights)
+		if err != nil || rotation == nil {
+			return w, err
+		}
+		// Weight applies the rotation before dispatching to the packed Q2_0
+		// backend. Fused paths that bypass Weight still require plain matrices.
+		w.hadamard = rotation
+		delete(rotations, name)
+		return w, nil
+	}
 	load := func(name string) (Weight, error) {
 		prepare, metal := prepareQuantized, useMetal
 		// Explicit prepared-CPU loading retains its original fusion choices.
@@ -438,7 +481,7 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 		if cpuOnly[name] && (!prepareQuantized || name == "token_embd.weight") {
 			prepare, metal = false, false
 		}
-		return loadWeight(data, gguf.DataOffset, name, tensors, inferred, false, borrow, prepare, metal, lazyScalarWeights)
+		return loadWithOptions(name, prepare, metal)
 	}
 	// The depthwise DeltaNet convolution is tiny relative to the checkpoint but
 	// runs once per channel for every recurrent layer and generated token. Keep
@@ -546,6 +589,7 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 			if err != nil {
 				return cfg, Qwen35Weights{}, fmt.Errorf("layer %d Gated DeltaNet: %w", i, err)
 			}
+			layer.DeltaNet.groupedOutput = groupedV && layer.DeltaNet.Out.hadamard != nil
 		}
 		if _, isMoE := tensors[prefix+"ffn_gate_inp.weight"]; isMoE {
 			layer.FFN.MoE, err = loadSparseMoEWeights(data, gguf.DataOffset, prefix, cfg, tensors, inferred, borrow, prepareQuantized, useMetal, lazyScalarWeights)
@@ -593,7 +637,7 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 			// Metal until a request actually enables MTP.
 			mtp.lazyMetal = &qwen35MTPLazyMetal{mapping: data}
 			loadMTP = func(name string) (Weight, error) {
-				return loadWeight(data, gguf.DataOffset, name, tensors, inferred, false, borrow, false, false, lazyScalarWeights)
+				return loadWithOptions(name, false, false)
 			}
 		}
 		if _, ok := tensors[prefix+"nextn.embed_tokens.weight"]; ok {
@@ -665,6 +709,15 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 		}
 		weights.MTP = mtp
 		fmt.Fprintf(logw, "  Loaded Qwen MTP draft layer %d (separate NextN cache)\n", cfg.NLayers+1)
+	}
+	for name := range rotations {
+		releaseQwen35MetalWeights(&weights)
+		return cfg, Qwen35Weights{}, fmt.Errorf("Hadamard transform names a weight outside the Qwen projection graph: %s", name)
+	}
+	if useMetal {
+		for i := range weights.Layers {
+			prepareMetalQwen35HadamardFFN(weights.Layers[i].FFN)
+		}
 	}
 	return cfg, weights, nil
 }
@@ -944,20 +997,11 @@ func qwen35DeltaNetForward(cfg Config, w Qwen35DeltaNetWeights, state *Qwen35Cac
 // its gated output in MambaY. Independent output projections can then share
 // their CPU weight reads across several positions.
 func qwen35DeltaNetMix(cfg Config, w Qwen35DeltaNetWeights, state *Qwen35Cache, x []float32, layer int, buf *DecodeBuffer) {
-	if qwen35OverlapDeltaInputs(w, x, buf) {
+	if w.QKVConv.hadamard == nil && qwen35OverlapDeltaInputs(w, x, buf) {
 		qwen35DeltaNetStep(cfg, w, state, buf.MambaIn, buf.MambaZ, buf.MambaDT, buf.MambaBeta, layer, buf)
 		return
 	}
-	// QKV and the output gate share the same input. For CPU-resident Q4_K
-	// layers, compute them in one quantized worker-pool dispatch (and reuse
-	// x-sums) instead of launching the gate projection after the recurrent
-	// update. The gate is not data-dependent on that update, so moving its
-	// projection here is exactly equivalent. Keep a large QKV projection on its
-	// direct-Metal path: pairing it with the smaller CPU-favorable gate would
-	// otherwise demote both projections to the CPU.
-	qkvGateFused := !metalWeightUsesDirect(w.QKVConv.Metal) &&
-		tryMatvec2Into(w.QKVConv, w.Gate, x, &buf.Q4KXSums, &buf.MambaIn, &buf.MambaZ)
-	if !qkvGateFused {
+	if !tryQwen35DeltaQKVGate(w, x, buf) {
 		w.QKVConv.MatvecInto(x, &buf.MambaIn)
 		w.Gate.MatvecInto(x, &buf.MambaZ)
 	}
@@ -966,6 +1010,18 @@ func qwen35DeltaNetMix(cfg Config, w Qwen35DeltaNetWeights, state *Qwen35Cache, 
 		w.BetaProj.MatvecInto(x, &buf.MambaBeta)
 	}
 	qwen35DeltaNetStep(cfg, w, state, buf.MambaIn, buf.MambaZ, buf.MambaDT, buf.MambaBeta, layer, buf)
+}
+
+// CPU QKV and gate can share a worker dispatch. Keep direct Metal QKV on its
+// device path unless both projections have packed Q2_0 handles that can share
+// one submission. tryMatvec2Into also checks for a common Hadamard basis.
+func tryQwen35DeltaQKVGate(w Qwen35DeltaNetWeights, x []float32, buf *DecodeBuffer) bool {
+	qkv, gate := w.QKVConv, w.Gate
+	if metalWeightUsesDirect(qkv.Metal) &&
+		(qkv.Type != GGMLTypeQ2_0 || gate.Type != GGMLTypeQ2_0 || !metalWeightUsesDirect(gate.Metal)) {
+		return false
+	}
+	return tryMatvec2Into(qkv, gate, x, &buf.Q4KXSums, &buf.MambaIn, &buf.MambaZ)
 }
 
 // qwen35DeltaNetStep advances one token's convolution and recurrent state
@@ -1057,6 +1113,17 @@ func qwen35DeltaNetStep(cfg Config, w Qwen35DeltaNetWeights, state *Qwen35Cache,
 		task.runRows(0, nHeads)
 	}
 	*task = qwen35DeltaTask{}
+	if w.groupedOutput && nGroups > 1 && nHeads > nGroups {
+		// Other recurrent projections use GGUF's tiled V-head order. Convert
+		// the result to the original contiguous groups before ssm_out rotates
+		// its activation. The recurrence no longer needs MambaX at this point.
+		perGroup := nHeads / nGroups
+		for head := range nHeads {
+			grouped := (head%nGroups)*perGroup + head/nGroups
+			copy(buf.MambaX[grouped*headDim:(grouped+1)*headDim], buf.MambaY[head*headDim:(head+1)*headDim])
+		}
+		buf.MambaX, buf.MambaY = buf.MambaY, buf.MambaX
+	}
 }
 
 // qwen35L2NormalizeInPlace applies the Qwen/FLA L2 normalization used by the
@@ -1071,11 +1138,15 @@ func qwen35L2NormalizeInPlace(v []float32, eps, postScale float32) {
 }
 
 func qwen35FFNForward(w Qwen35FFNWeights, x []float32, buf *DecodeBuffer) {
+	if w.Gate.hadamard != nil && matvecMetalQwen35HadamardFFN(w, x, 1, &buf.Proj) {
+		return
+	}
 	// Qwen3.8-27B-Q4_K_M stores every dense FFN as Q4_K gate/up and Q6_K
 	// down. Keep those three stages inside the existing Metal command buffer
 	// when it is available; otherwise the fused CPU gate/up kernel below is
 	// still used. This is intentionally checked before allocating Hidden.
-	if matvecMetalQwen35SwiGLUInto(w.Gate.Metal, w.Up.Metal, w.Down.Metal, x, &buf.Proj) {
+	if w.Gate.hadamard == nil && w.Up.hadamard == nil && w.Down.hadamard == nil &&
+		matvecMetalQwen35SwiGLUInto(w.Gate.Metal, w.Up.Metal, w.Down.Metal, x, &buf.Proj) {
 		return
 	}
 	if !tryMatvec2Into(w.Gate, w.Up, x, &buf.Q4KXSums, &buf.Gate, &buf.Up) {

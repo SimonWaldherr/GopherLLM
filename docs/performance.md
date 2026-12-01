@@ -337,6 +337,10 @@ For complete recent experiments with raw data and reproduction commands, see
   `GOPHERLLM_MINISTRAL_DECODE_SWEEP=1` interleaves 4/2/8/8/2/4 SIMD-group counts
   in one loaded model and requires identical output bits across all schedules.
 
+The Qwen Metal measurements cover the aligned Q4_K FFN header loader at
+Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
+[Qwen inference measurements](../benchmarks/metal/qwen-inference.md)
+
 ## CPU kernels
 
 - **x86-64 K-quant and Q8_0 row dots no longer mix legacy SSE with AVX2.** The

@@ -177,7 +177,7 @@ func forwardQwen35Batch(ctx context.Context, cfg Config, weights Qwen35Weights, 
 		if err != nil {
 			return nil, err
 		}
-		if !coreMLHandled {
+		if !coreMLHandled && (layer.FFN.Gate.hadamard == nil || !matvecMetalQwen35HadamardFFN(layer.FFN, b.XNFlat, p, &b.ProjFlat)) {
 			hiddenDim := layer.FFN.Gate.Rows
 			if layer.FFN.Gate.F32 != nil {
 				hiddenDim = len(layer.FFN.Gate.F32) / cfg.Dim

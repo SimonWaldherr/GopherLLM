@@ -25,8 +25,8 @@ func TestMetalVerifierStatesParity(t *testing.T) {
 					ck, cb := metalPrefillBuffer(t, c, 64)
 					gk, gb := metalPrefillBuffer(t, c, 64)
 					tokens := metalPrefillTokens(n)
-					// Ministral's short generation path has its own test.
-					if arch != "ministral" {
+					// Llama exercises the verifier without short generation prefill.
+					if arch == "llama" {
 						ForwardBatchInto(c, gpu, gk, gb, tokens, 0, false, nil)
 						if gb.metalDense != nil && gb.metalDense.decoder.PrefillScratchBytes() != 0 {
 							t.Fatal("ordinary short prefill unexpectedly used the resident graph")

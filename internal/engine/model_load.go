@@ -15,6 +15,9 @@ import (
 // path). Models without a separate output.weight tie the output projection to
 // the token embeddings.
 func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, useMetal bool, logw io.Writer, outOfCore ...bool) (Config, ModelWeights, error) {
+	if hasWeightHadamard(gguf) {
+		return Config{}, ModelWeights{}, fmt.Errorf("Prism Hadamard weights require the hybrid Qwen3.5 text loader")
+	}
 	if logw == nil {
 		logw = io.Discard
 	}
@@ -66,6 +69,19 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 		fmt.Fprintf(logw, "LittleBit variant %v: %d factorized projections\n", gguf.Metadata[littleBitNamespace+"variant"].Value, len(projections))
 	} else {
 		inferAttentionShape(&config, tensorIdx)
+	}
+	var apertusActivations []xieluActivation
+	if config.Arch == "apertus" {
+		if config.NLayers > len(gguf.Tensors) || config.HiddenDim <= 0 || config.HeadDim <= 0 || config.HeadDim != config.ValueDim ||
+			config.NKVHeads <= 0 || config.NHeads%config.NKVHeads != 0 ||
+			config.RopeDimensionCount != config.HeadDim || config.ParallelResidual || config.ExpertCount != 0 {
+			return config, ModelWeights{}, fmt.Errorf("apertus: unsupported decoder geometry")
+		}
+		var err error
+		apertusActivations, err = loadApertusActivations(gguf, config.NLayers)
+		if err != nil {
+			return config, ModelWeights{}, err
+		}
 	}
 	// A LittleBit model may still have a large ordinary vocabulary matrix.
 	// Widen BF16 in the dot kernel so the mmap survives as the only copy on
@@ -132,7 +148,7 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 			return config, ModelWeights{}, err
 		}
 	} else {
-		if config.Arch == "olmo2" || config.Arch == "phi2" {
+		if config.Arch == "olmo2" || config.Arch == "phi2" || config.Arch == "apertus" {
 			return config, ModelWeights{}, fmt.Errorf("%s requires output.weight", config.Arch)
 		}
 		fmt.Fprintln(logw, "Note: output tied to embeddings")
@@ -157,6 +173,9 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 		layer, err := loadLayer(data, gguf.DataOffset, l, config, tensorIdx, inferred, borrowQuantized, prepareQuantized, useMetal, lazyScalarWeights, qRows, kRows, vRows, loadProjection, littleBit)
 		if err != nil {
 			return config, ModelWeights{}, err
+		}
+		if apertusActivations != nil {
+			layer.xielu = &apertusActivations[l]
 		}
 		layers = append(layers, layer)
 		if l == 0 || (l+1)%8 == 0 || l+1 == config.NLayers {
@@ -290,6 +309,25 @@ func loadFalconNorms(data []byte, dataOffset int, prefix string, tensors map[str
 
 func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string]TensorInfo, inferred map[string]int, borrow, prepareQuantized, useMetal, lazyScalarWeights bool, qRows, kRows, vRows int, loadProjection func(string) (Weight, error), littleBit bool) (LayerWeights, error) {
 	prefix := fmt.Sprintf("blk.%d.", l)
+	if config.Arch == "apertus" {
+		for _, suffix := range [...]string{"ffn_gate.weight", "ffn_gate_inp.weight", "post_attention_norm.weight", "post_ffw_norm.weight"} {
+			if _, present := tensors[prefix+suffix]; present {
+				return LayerWeights{}, fmt.Errorf("apertus: unsupported tensor %s", prefix+suffix)
+			}
+		}
+		for _, spec := range [...]struct {
+			suffix     string
+			cols, rows uint64
+		}{
+			{"ffn_up.weight", uint64(config.Dim), uint64(config.HiddenDim)},
+			{"ffn_down.weight", uint64(config.HiddenDim), uint64(config.Dim)},
+		} {
+			dims := tensors[prefix+spec.suffix].Dims
+			if len(dims) != 2 || dims[0] != spec.cols || dims[1] != spec.rows {
+				return LayerWeights{}, fmt.Errorf("apertus: %s requires dimensions [%d,%d]", prefix+spec.suffix, spec.cols, spec.rows)
+			}
+		}
+	}
 	var attnNorm, falconFFNNorm []float32
 	var err error
 	if config.Arch == "falcon" {
@@ -392,7 +430,7 @@ func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string
 	if bo == nil {
 		bo = make([]float32, config.Dim)
 	}
-	if (config.Arch == "qwen3" || config.Arch == "qwen3moe") && (len(attnQNorm) != config.HeadDim || len(attnKNorm) != config.HeadDim) {
+	if (config.Arch == "qwen3" || config.Arch == "qwen3moe" || config.Arch == "apertus") && (len(attnQNorm) != config.HeadDim || len(attnKNorm) != config.HeadDim) {
 		return LayerWeights{}, fmt.Errorf("%s requires %d-element attn_q_norm and attn_k_norm tensors", config.Arch, config.HeadDim)
 	}
 	if config.Arch == "exaone4" {

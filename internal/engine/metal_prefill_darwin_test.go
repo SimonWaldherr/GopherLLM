@@ -159,36 +159,40 @@ func TestMetalWholePrefillParity(t *testing.T) {
 	}
 }
 
-func TestMetalMinistralShortPrefill(t *testing.T) {
+func TestMetalDenseShortPrefill(t *testing.T) {
 	if !MetalAvailable() {
 		t.Skip(MetalError())
 	}
 	forceExactMetalReference(t)
 	t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
 	t.Setenv("GOPHERLLM_METAL_CONCURRENT_PREFILL", "1")
-	c, cpu, gpu := metalPrefillFixture(t, "ministral")
-	ck, cb := metalPrefillBuffer(t, c, 32)
-	gk, gb := metalPrefillBuffer(t, c, 32)
-	var want, got []float32
-	for _, step := range []struct {
-		start, n int
-		last     bool
-	}{{0, 1, false}, {1, 2, true}, {3, 8, false}, {11, 15, true}, {11, 16, true}, {8, 1, true}} {
-		tokens := metalPrefillTokens(step.n)
-		ForwardBatchInto(c, cpu, ck, cb, tokens, step.start, step.last, &want)
-		ForwardBatchInto(c, gpu, gk, gb, tokens, step.start, step.last, &got)
-		if gb.metalDense == nil || gb.metalDense.decoder.PrefillScratchBytes() == 0 {
-			t.Fatal("short GPU prefill did not execute")
-		}
-		checkMetalPrefillKV(t, gk, ck, step.start+step.n)
-		if step.last {
-			assertMetalFiniteClose(t, got, want)
-			assertMetalFiniteClose(t, gb.XN, cb.XN)
-		}
-		// Leave the cache in place but require the next step to allocate
-		// resident prefill scratch itself.
-		gb.metalDense.close()
-		gb.metalDense = nil
+	for _, arch := range []string{"ministral", "qwen3"} {
+		t.Run(arch, func(t *testing.T) {
+			c, cpu, gpu := metalPrefillFixture(t, arch)
+			ck, cb := metalPrefillBuffer(t, c, 32)
+			gk, gb := metalPrefillBuffer(t, c, 32)
+			var want, got []float32
+			for _, step := range []struct {
+				start, n int
+				last     bool
+			}{{0, 1, false}, {1, 2, true}, {3, 8, false}, {11, 15, true}, {11, 16, true}, {8, 1, true}} {
+				tokens := metalPrefillTokens(step.n)
+				ForwardBatchInto(c, cpu, ck, cb, tokens, step.start, step.last, &want)
+				ForwardBatchInto(c, gpu, gk, gb, tokens, step.start, step.last, &got)
+				if gb.metalDense == nil || gb.metalDense.decoder.PrefillScratchBytes() == 0 {
+					t.Fatal("short GPU prefill did not execute")
+				}
+				checkMetalPrefillKV(t, gk, ck, step.start+step.n)
+				if step.last {
+					assertMetalFiniteClose(t, got, want)
+					assertMetalFiniteClose(t, gb.XN, cb.XN)
+				}
+				// Leave the cache in place but require the next step to allocate
+				// resident prefill scratch itself.
+				gb.metalDense.close()
+				gb.metalDense = nil
+			}
+		})
 	}
 }
 

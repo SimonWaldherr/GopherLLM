@@ -135,6 +135,8 @@ and optionally runs Ministral for task suggestions and row explanations.
   safetensors checkpoints. [CLI and Go usage](docs/timestral.md).
 - Mistral Small 4 CPU text inference, local Shieldstral policy classification
   and Codestral fill-in-the-middle completion. [Mistral model commands](docs/mistral.md).
+- Native text inference and chat for Apertus, EuroLLM, and Teuken.
+  [European model commands and validation](docs/european-models.md).
 - [Gopher Voice demo](examples/voice-assistant/README.md) for local spoken
   conversations with Ministral and Phonon, Voxtral or Whisper.
 - Native German MMS/VITS speech synthesis to WAV, Qwen-Image-2.1/Turbo and
@@ -1110,6 +1112,12 @@ The same features are available in the library as `AnalyzeGGUF`,
 
 ## Model Compression
 
+To import a local MLX-LM checkpoint, use the Go
+[`gopherllm-convert-mlx` importer](docs/mlx.md). It repacks supported
+affine 4-bit Qwen3 and Llama models into GGUF `Q4_1` and imports the text
+decoder of Ternary Bonsai 2.5 27B as rotated `Q2_0`. Both formats support
+packed Metal projections on Apple Silicon.
+
 Quantize a local GGUF with positional arguments, like `llama-quantize`:
 
 ```sh
@@ -1491,7 +1499,7 @@ before ever calling `Open`, e.g. to grey it out in a picker):
 llama, llama2, llama3, mistral, mistral3, mistral4, ministral, mixtral, qwen2, qwen2moe, qwen3, qwen3moe,
 qwen35, qwen35moe,
 deepseek2, kimi_k2,
-phi2, phi3, granite (dense), granitemoe, exaone, exaone4, smollm3, internlm2, stablelm,
+phi2, phi3, granite (dense), granitemoe, exaone, exaone4, smollm3, apertus, internlm2, stablelm,
 olmo2, gpt-oss, gemma, gemma2, gemma3, gemma4,
 nemotron_h, nemotron_h_moe, mamba2, bert, nomic-bert,
 inkling2_loop,
@@ -1536,6 +1544,7 @@ The main coverage is:
 |---|---|
 | Llama-style | Llama 2/3 text models, compatible `llama` exports, SmolLM3 3B (including its every-fourth-layer no-RoPE schedule) |
 | Mistral | Mistral, Mistral Small/Devstral exports, Mistral 3, Mistral Small 4 (CPU text), Ministral, and Mixtral |
+| European text models | Apertus, EuroLLM, and Teuken |
 | Qwen | Qwen2/2.5, QwQ, dense/sparse Qwen3 and Qwen3 Coder, plus experimental text-only Qwen3.5/3.6/3.8 hybrid exports |
 | DeepSeek / Kimi | Modern DeepSeek-V2/V3 and Kimi K2 MLA layouts |
 | Gemma | Gemma 1–3 and native dense/MoE/E2B Gemma 4 text graphs |

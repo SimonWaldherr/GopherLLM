@@ -371,6 +371,10 @@ func TestQwen35ChunkedPrefillCapabilityFallbacks(t *testing.T) {
 	if r.canBatchQwen35() {
 		t.Fatal("selective Metal hybrid was demoted to CPU batching")
 	}
+	r.qwen35.Layers[0].DeltaNet.QKVConv.Type = GGMLTypeQ2_0
+	if !r.canBatchQwen35() {
+		t.Fatal("packed Q2_0 Metal projection rejected the hybrid batch path")
+	}
 	r.qwen35.Layers[0].DeltaNet.QKVConv.Metal = nil
 	t.Setenv("GOPHERLLM_NO_BATCH_PREFILL", "1")
 	if r.canBatchQwen35() {

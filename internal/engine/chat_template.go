@@ -13,6 +13,19 @@ func (r *Runner) isStopToken(token uint32) bool {
 	if slices.Contains(r.tok.EOGIDs, token) {
 		return true
 	}
+	if r.arch == "apertus" {
+		if token == r.tok.EOSID {
+			return true
+		}
+		if uint64(token) < uint64(len(r.tok.Vocab)) {
+			switch r.tok.Vocab[token] {
+			case "<|assistant_end|>", "<SPECIAL_68>":
+				markers, ok := r.apertusChatProtocol()
+				return ok && token == markers.assistant[1]
+			}
+		}
+		return false
+	}
 	if r.arch == "gpt-oss" {
 		return token == r.tok.EOSID || token == 200002 || token == 200007
 	}
@@ -98,6 +111,12 @@ func (r *Runner) chatTemplateKind() string {
 	if r.arch == inklingArch {
 		return "inkling"
 	}
+	if r.arch == "apertus" {
+		if _, ok := r.apertusChatProtocol(); ok {
+			return "apertus-chat"
+		}
+		return ""
+	}
 	if r.gguf != nil {
 		if v, ok := r.gguf.Metadata["tokenizer.chat_template"]; ok {
 			if s, ok := v.AsString(); ok {
@@ -142,6 +161,9 @@ func (r *Runner) chatTemplateKind() string {
 				}
 			}
 		}
+	}
+	if r.tok.Pre == "teuken" {
+		return "teuken-chat"
 	}
 	if _, ok := r.tok.SpecialID("<|im_user|>"); ok {
 		if _, ok := r.tok.SpecialID("<|im_assistant|>"); ok {

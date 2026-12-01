@@ -100,6 +100,7 @@ func (r *Runner) renderChatMLMessages(messages []ChatMessage, systemPrompt strin
 	if !(ok1 && ok2) {
 		return nil, false
 	}
+	fixedSystem := r.chatMLHasFixedSystemTurn()
 	tokens := make([]uint32, 0, 16+min(len(messages), 4096)*8)
 	// Only the already separate newline encoding is shared. Role headers and
 	// content stay in one tokenizer call so BPE merge boundaries do not change.
@@ -112,29 +113,40 @@ func (r *Runner) renderChatMLMessages(messages []ChatMessage, systemPrompt strin
 		}
 		tokens = append(tokens, newline...)
 	}
-	appendTurn := func(role, content string, close bool) {
-		tokens = append(tokens, imStart)
-		tokens = append(tokens, r.tok.EncodeWithoutBOS(role+"\n"+strings.TrimSpace(content))...)
-		if close {
-			tokens = append(tokens, imEnd)
-			appendNewline()
+	appendTurn := func(role, content string) {
+		if !fixedSystem {
+			content = strings.TrimSpace(content)
 		}
+		tokens = append(tokens, imStart)
+		tokens = append(tokens, r.tok.EncodeWithoutBOS(role+"\n"+content)...)
+		tokens = append(tokens, imEnd)
+		appendNewline()
 	}
-	hasSystem := false
-	for _, m := range messages {
-		hasSystem = hasSystem || m.Role == ChatRoleSystem
-	}
-	if strings.TrimSpace(systemPrompt) != "" && !hasSystem {
-		appendTurn("system", systemPrompt, true)
+	if fixedSystem {
+		if len(messages) > 0 && messages[0].Role == ChatRoleSystem {
+			systemPrompt = messages[0].Content
+		}
+		appendTurn("system", systemPrompt)
+	} else if strings.TrimSpace(systemPrompt) != "" {
+		hasSystem := false
+		for _, m := range messages {
+			hasSystem = hasSystem || m.Role == ChatRoleSystem
+		}
+		if !hasSystem {
+			appendTurn("system", systemPrompt)
+		}
 	}
 	for _, m := range messages {
 		role := "user"
 		if m.Role == ChatRoleSystem {
+			if fixedSystem {
+				continue
+			}
 			role = "system"
 		} else if m.Role == ChatRoleAssistant {
 			role = "assistant"
 		}
-		appendTurn(role, m.Content, true)
+		appendTurn(role, m.Content)
 	}
 	tokens = append(tokens, imStart)
 	tokens = append(tokens, r.tok.EncodeWithoutBOS("assistant\n")...)
@@ -149,6 +161,25 @@ func (r *Runner) renderChatMLMessages(messages []ChatMessage, systemPrompt strin
 		appendNewline()
 	}
 	return tokens, true
+}
+
+// EuroLLM-1.7B-Instruct's template always writes one system turn, populated
+// from a leading system message, and preserves each message's whitespace.
+func (r *Runner) chatMLHasFixedSystemTurn() bool {
+	if r.tok.Mode != TokenizerSentencePiece || r.gguf == nil {
+		return false
+	}
+	template, _ := r.gguf.GetString("tokenizer.chat_template")
+	if !strings.Contains(template, "messages[0]['role'] == 'system'") ||
+		!strings.Contains(template, "message['role'] != 'system'") ||
+		!strings.Contains(template, "{{ message['content'] }}") {
+		return false
+	}
+	// Some GGUF conversions render the same turn through a Jinja namespace.
+	return strings.Contains(template, "<|im_start|>system\n{% if messages[0]['role'] == 'system' %}{{ messages[0]['content'] }}") ||
+		(strings.Contains(template, "<|im_start|>system\n{{ system_message.content }}") &&
+			strings.Contains(template, "system_message = namespace(content='')") &&
+			strings.Contains(template, "system_message.content = messages[0]['content']"))
 }
 
 // chatMLOpensThinkTagByDefault reports whether this checkpoint's own

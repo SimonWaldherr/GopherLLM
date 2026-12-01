@@ -24,7 +24,15 @@ func matvecBatchSlabs(w Weight, xs, outs [][]float32, input, output []float32) {
 }
 
 func matvecBatch2Slabs(a, b Weight, xs, aOut, bOut [][]float32, input, aFlat, bFlat []float32) {
-	if matvecBatchQ8Fused2(a, b, xs, aOut, bOut) {
+	if a.hadamard != nil && a.hadamard == b.hadamard {
+		scratch := a.hadamard.rotateBatch(xs)
+		defer hadamardBatchPool.Put(scratch)
+		a.hadamard, b.hadamard = nil, nil
+		xs, input = scratch.rows, scratch.flat
+	} else if matvecBatchQ8Fused2(a, b, xs, aOut, bOut) {
+		return
+	}
+	if a.Metal != nil && tryMatvecMetalPackedBatchGroup([]Weight{a, b}, xs, [][][]float32{aOut, bOut}, input, [][]float32{aFlat, bFlat}) {
 		return
 	}
 	matvecBatchSlabs(a, xs, aOut, input, aFlat)
@@ -32,10 +40,38 @@ func matvecBatch2Slabs(a, b Weight, xs, aOut, bOut [][]float32, input, aFlat, bF
 }
 
 func matvecBatch3Slabs(a, b, c Weight, xs, aOut, bOut, cOut [][]float32, input, aFlat, bFlat, cFlat []float32) {
-	if matvecBatchQ8Fused3(a, b, c, xs, aOut, bOut, cOut) {
+	if a.hadamard != nil && a.hadamard == b.hadamard && a.hadamard == c.hadamard {
+		scratch := a.hadamard.rotateBatch(xs)
+		defer hadamardBatchPool.Put(scratch)
+		a.hadamard, b.hadamard, c.hadamard = nil, nil, nil
+		xs, input = scratch.rows, scratch.flat
+	} else if matvecBatchQ8Fused3(a, b, c, xs, aOut, bOut, cOut) {
+		return
+	}
+	if a.Metal != nil && tryMatvecMetalPackedBatchGroup([]Weight{a, b, c}, xs, [][][]float32{aOut, bOut, cOut}, input, [][]float32{aFlat, bFlat, cFlat}) {
 		return
 	}
 	matvecBatchSlabs(a, xs, aOut, input, aFlat)
 	matvecBatchSlabs(b, xs, bOut, input, bFlat)
 	matvecBatchSlabs(c, xs, cOut, input, cFlat)
+}
+
+// Every projection shares one explicit input slab. If a matrix or row view
+// cannot use it, let the individual batch dispatches choose their backends.
+func tryMatvecMetalPackedBatchGroup(weights []Weight, xs [][]float32, outs [][][]float32, input []float32, slabs [][]float32) bool {
+	var handles [3]*MetalWeight
+	var output [3][]float32
+	cols := weights[0].Cols
+	for i, w := range weights {
+		if !usesMetalPacked(w) || w.Cols != cols || len(outs[i]) != len(xs) {
+			return false
+		}
+		flat, ok := batchRowsInSlab(outs[i], w.Rows, slabs[i])
+		if !ok {
+			return false
+		}
+		handles[i], output[i] = w.Metal, flat
+	}
+	x, ok := batchRowsInSlab(xs, cols, input)
+	return ok && matvecMetalPackedGroupBatch(handles[0], handles[1], handles[2], x, output[0], output[1], output[2], len(xs))
 }

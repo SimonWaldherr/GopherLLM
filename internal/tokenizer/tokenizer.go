@@ -64,6 +64,7 @@ type Tokenizer struct {
 	RawWordPieceVocab bool
 	NormalizeNFC      bool
 	EOGIDs            []uint32
+	unigram           *sentencePieceUnigram
 }
 
 // TokenizerFromMetadata builds a Tokenizer from a GGUF's tokenizer.* keys:
@@ -119,6 +120,10 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 	}
 	mode := TokenizerSentencePiece
 	preLower := strings.ToLower(pre)
+	if arch, _ := metadata["general.architecture"].AsString(); preLower == "qwen2" && arch == "qwen3" {
+		// Qwen3 GGUFs use the qwen2 label for their byte-level split grammar.
+		preLower = "qwen3"
+	}
 	// Several GPT-2 BPE families do not set tokenizer.ggml.model to the literal
 	// "gpt2". In particular, Kimi K2 GGUFs identify their tiktoken vocabulary
 	// through tokenizer.ggml.pre = "kimi-k2". Classify the pre-tokenizer rather
@@ -128,10 +133,13 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 	} else if strings.EqualFold(model, "bert") {
 		mode = TokenizerWordPiece
 	}
+	if mode == TokenizerSentencePiece && isTeukenTokenizer(metadata, tokenToID) {
+		preLower = "teuken"
+	}
 	enc, dec := buildByteMaps()
 	bosID, eosID, unkID, sepID := uint32(1), uint32(2), uint32(0), uint32(2)
 	addBOS, addEOS, addSEP := true, false, false
-	if preLower == "inkling2" {
+	if preLower == "inkling2" || preLower == "teuken" {
 		addBOS = false
 	}
 	sepFromVocab := false
@@ -219,7 +227,7 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 			rawWordPieceVocab = !hasPhantomSpace
 		}
 	}
-	return &Tokenizer{
+	t := &Tokenizer{
 		Vocab: vocab, Scores: scores, TokenToID: tokenToID, MergeRanks: mergeRanks,
 		ByteEncoder: enc, ByteDecoder: dec, Mode: mode, Pre: preLower,
 		AddBOS: addBOS, AddEOS: addEOS, AddSEP: addSEP,
@@ -228,7 +236,12 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 		RawWordPieceVocab: rawWordPieceVocab,
 		NormalizeNFC:      readBool(false, "tokenizer.ggml.normalizer.nfc"),
 		EOGIDs:            eogIDs,
-	}, nil
+	}
+	if preLower == "teuken" {
+		types, _ := metadata["tokenizer.ggml.token_type"].AsU32Array()
+		t.unigram = newSentencePieceUnigram(t, types)
+	}
+	return t, nil
 }
 
 func (t *Tokenizer) Encode(text string) []uint32 {
@@ -258,6 +271,9 @@ func (t *Tokenizer) EncodeWithoutBOS(text string) []uint32 {
 	if t.Mode == TokenizerWordPiece {
 		return t.encodeWordPiece(text)
 	}
+	if t.unigram != nil {
+		return t.encodeUnigram(text, true)
+	}
 	return t.encodeSentencePiece(text)
 }
 
@@ -266,6 +282,9 @@ func (t *Tokenizer) EncodeWithoutBOS(text string) []uint32 {
 func (t *Tokenizer) EncodeContinuation(text string) []uint32 {
 	if t.Mode != TokenizerSentencePiece || text == "" {
 		return t.EncodeWithoutBOS(text)
+	}
+	if t.unigram != nil {
+		return t.encodeUnigram(text, false)
 	}
 	return t.encodeSentencePieceText(text)
 }

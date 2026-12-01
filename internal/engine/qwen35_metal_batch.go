@@ -34,6 +34,7 @@ func qwen35MetalBatchEligible(cfg Config, weights Qwen35Weights, cache *KVCache)
 				return false
 			}
 		} else if w.MoE != nil || w.Gate.GPU != nil || w.Up.GPU != nil || w.Down.GPU != nil ||
+			w.Gate.hadamard != nil || w.Up.hadamard != nil || w.Down.hadamard != nil ||
 			w.Gate.Cols != cfg.Dim || w.Up.Cols != cfg.Dim || w.Down.Rows != cfg.Dim ||
 			!metalQwen35FFNBatchReady(w.Gate.Metal, w.Up.Metal, w.Down.Metal) {
 			return false
@@ -185,7 +186,7 @@ func forwardQwen35MetalBatchStatesInto(ctx context.Context, cfg Config, weights 
 }
 
 func qwen35MetalBatchCPUOut(w Weight) bool {
-	if !useQ8Activations.Load() || w.F32 != nil || len(w.Raw) == 0 || w.Rows <= 0 || w.Cols <= 0 || w.Cols%256 != 0 ||
+	if w.hadamard != nil || !useQ8Activations.Load() || w.F32 != nil || len(w.Raw) == 0 || w.Rows <= 0 || w.Cols <= 0 || w.Cols%256 != 0 ||
 		w.GPU != nil || metalWeightUsesDirect(w.Metal) {
 		return false
 	}

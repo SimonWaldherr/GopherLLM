@@ -3,18 +3,13 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/gguf"
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/safetensors"
-	"github.com/SimonWaldherr/GopherLLM/internal/mmapfile"
 	"github.com/SimonWaldherr/GopherLLM/internal/outputfile"
 )
 
@@ -38,104 +33,15 @@ func readJSON(dir, name string, dest any) error {
 type tensorIndex map[string]hfTensor
 
 func openCheckpoint(dir string) (tensorIndex, func(), error) {
-	var idx struct {
-		WeightMap map[string]string `json:"weight_map"`
-	}
-	shards := map[string]bool{}
-	switch err := readJSON(dir, "model.safetensors.index.json", &idx); {
-	case errors.Is(err, os.ErrNotExist):
-		shards["model.safetensors"] = true
-	case err != nil:
+	source, closeAll, err := safetensors.OpenCheckpoint(dir)
+	if err != nil {
 		return nil, nil, err
-	default:
-		if len(idx.WeightMap) == 0 {
-			return nil, nil, fmt.Errorf("empty safetensors weight_map")
-		}
-		for _, shard := range idx.WeightMap {
-			if !filepath.IsLocal(shard) || filepath.Base(shard) != shard || !strings.HasSuffix(shard, ".safetensors") {
-				return nil, nil, fmt.Errorf("invalid safetensors shard name %q", shard)
-			}
-			shards[shard] = true
-		}
 	}
-	var files []*mmapfile.File
-	closeAll := func() {
-		for _, f := range files {
-			_ = f.Close()
-		}
-	}
-	tensors := make(tensorIndex)
-	for shard := range shards {
-		f, err := mmapfile.Open(filepath.Join(dir, shard))
-		if err != nil {
-			closeAll()
-			return nil, nil, err
-		}
-		files = append(files, f)
-		st, err := safetensors.Parse(f.Bytes())
-		if err == nil {
-			err = indexShard(tensors, st, shard, idx.WeightMap)
-		}
-		if err != nil {
-			closeAll()
-			return nil, nil, fmt.Errorf("%s: %w", shard, err)
-		}
-	}
-	if idx.WeightMap != nil && len(tensors) != len(idx.WeightMap) {
-		closeAll()
-		return nil, nil, fmt.Errorf("safetensors weight_map lists missing tensors")
+	tensors := make(tensorIndex, len(source))
+	for name, tensor := range source {
+		tensors[name] = hfTensor{tensor.DType, tensor.Shape, tensor.Raw}
 	}
 	return tensors, closeAll, nil
-}
-
-func indexShard(dst tensorIndex, st *safetensors.SafetensorsFile, shard string, weightMap map[string]string) error {
-	data := st.Data[st.DataOffset:]
-	type span struct{ begin, end int }
-	spans := make([]span, 0, len(st.Tensors))
-	for name, info := range st.Tensors {
-		if weightMap != nil && weightMap[name] != shard {
-			return fmt.Errorf("tensor %s disagrees with safetensors weight_map", name)
-		}
-		if _, ok := dst[name]; ok {
-			return fmt.Errorf("duplicate tensor %s", name)
-		}
-		size := 0
-		switch info.DType {
-		case safetensors.F32, "I32":
-			size = 4
-		case safetensors.F16, safetensors.BF16:
-			size = 2
-		case "I64":
-			size = 8
-		case "I8":
-			size = 1
-		default:
-			return fmt.Errorf("tensor %s: unsupported dtype %s", name, info.DType)
-		}
-		for _, dim := range info.Shape {
-			if dim <= 0 || size > math.MaxInt/dim {
-				return fmt.Errorf("tensor %s: invalid dimensions %v", name, info.Shape)
-			}
-			size *= dim
-		}
-		if info.Begin < 0 || info.End < info.Begin || info.End > len(data) || info.End-info.Begin != size {
-			return fmt.Errorf("tensor %s: invalid byte range", name)
-		}
-		dst[name] = hfTensor{info.DType, info.Shape, data[info.Begin:info.End]}
-		spans = append(spans, span{info.Begin, info.End})
-	}
-	slices.SortFunc(spans, func(a, b span) int { return a.begin - b.begin })
-	end := 0
-	for _, region := range spans {
-		if region.begin != end {
-			return fmt.Errorf("safetensors data ranges overlap or contain gaps")
-		}
-		end = region.end
-	}
-	if end != len(data) {
-		return fmt.Errorf("unexpected data after last safetensors tensor")
-	}
-	return nil
 }
 
 type exportTensor struct {

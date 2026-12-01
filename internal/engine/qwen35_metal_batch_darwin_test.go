@@ -9,6 +9,8 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+
+	metalbackend "github.com/SimonWaldherr/GopherLLM/internal/metal"
 )
 
 // Real offload thresholds are retained: 3K model width and 8K FFNs. Reusing
@@ -282,6 +284,35 @@ func TestQwen35MetalFFNDecodeOrder(t *testing.T) {
 func TestQwen35MetalVectorFFNDecodeOrder(t *testing.T) {
 	t.Setenv("GOPHERLLM_METAL_QWEN_FFN_VECTOR", "1")
 	testQwen35MetalFFNDecodeOrder(t)
+}
+
+func TestQwen35MetalQ4WordHeaderMatchesScalarHeader(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip(MetalError())
+	}
+	if !metalbackend.QwenQ4WordHeaderAvailable() {
+		t.Skip("aligned Q4_K verifiers unavailable")
+	}
+	t.Setenv("GOPHERLLM_METAL_QWEN_FFN_VECTOR", "1")
+	cfg, weights := qwen35MetalBatchFixture(t, [3]GGMLType{GGMLTypeQ4_K, GGMLTypeQ4_K, GGMLTypeQ4_K})
+	w := weights.Layers[0].FFN
+	input := randomExpertInput(17*cfg.Dim, 4544)
+	for _, batch := range []int{1, 2, 4, 8, 17} {
+		var reference, optimized []float32
+		t.Setenv("GOPHERLLM_METAL_QWEN_Q4_WORD_HEADER", "0")
+		if !matvecMetalSwiGLUDecodeBatchInto(w.Gate.Metal, w.Up.Metal, w.Down.Metal, input, batch, &reference) {
+			t.Fatal("scalar-header FFN declined")
+		}
+		t.Setenv("GOPHERLLM_METAL_QWEN_Q4_WORD_HEADER", "1")
+		if !matvecMetalSwiGLUDecodeBatchInto(w.Gate.Metal, w.Up.Metal, w.Down.Metal, input, batch, &optimized) {
+			t.Fatal("aligned-header FFN declined")
+		}
+		for i, value := range reference {
+			if !finite32(value) || math.Float32bits(value) != math.Float32bits(optimized[i]) {
+				t.Fatalf("batch %d element %d: scalar=%g aligned=%g", batch, i, value, optimized[i])
+			}
+		}
+	}
 }
 
 func testQwen35MetalFFNDecodeOrder(t *testing.T) {

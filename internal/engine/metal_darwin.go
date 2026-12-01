@@ -15,14 +15,15 @@ const metalBatchFFNMaxTokens = 256
 var metalFusedFFNEnabled = os.Getenv("GOPHERLLM_METAL_FUSED_FFN") != "0"
 
 type MetalWeight struct {
-	bf16 *metalbackend.Weight
-	q4   *metalbackend.Weight
-	q5   *metalbackend.Weight
-	q6   *metalbackend.Weight
-	q8   *metalbackend.Weight
-	typ  GGMLType
-	rows int
-	cols int
+	bf16   *metalbackend.Weight
+	packed *metalbackend.Weight
+	q4     *metalbackend.Weight
+	q5     *metalbackend.Weight
+	q6     *metalbackend.Weight
+	q8     *metalbackend.Weight
+	typ    GGMLType
+	rows   int
+	cols   int
 }
 
 func MetalAvailable() bool {
@@ -61,6 +62,22 @@ func metalDenseTuningReady(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer
 }
 
 func prepareMetalWeight(data []byte, typ GGMLType, rows, cols int, borrow bool) *MetalWeight {
+	if typ == GGMLTypeQ4_1 || typ == GGMLTypeQ2_0 {
+		// Small projections do not amortize a separate GPU submission.
+		if rows < 1024 || cols < 1024 || cols%32 != 0 {
+			return nil
+		}
+		var packed *metalbackend.Weight
+		if typ == GGMLTypeQ2_0 {
+			packed = metalbackend.PrepareQ2_0(data, rows, cols, borrow)
+		} else {
+			packed = metalbackend.PrepareQ4_1(data, rows, cols, borrow)
+		}
+		if packed == nil {
+			return nil
+		}
+		return &MetalWeight{typ: typ, rows: rows, cols: cols, packed: packed}
+	}
 	// Contracting Q4_K/Q6_K FFN weights are prepared for fusion only;
 	// standalone matvecs retain their established CPU crossover.
 	fusedDown := (typ == GGMLTypeQ4_K || typ == GGMLTypeQ6_K) && rows >= 2048 && cols/2 >= rows
@@ -92,7 +109,59 @@ func prepareMetalWeight(data []byte, typ GGMLType, rows, cols int, borrow bool) 
 }
 
 func metalWeightUsesDirect(w *MetalWeight) bool {
-	return w != nil && metalWeightMayUseDirect(w.typ, w.rows)
+	return w != nil && (w.packed != nil || metalWeightMayUseDirect(w.typ, w.rows))
+}
+
+func matvecMetalPackedInto(w *MetalWeight, x []float32, rows, cols int, out *[]float32) bool {
+	if w == nil || w.packed == nil || w.rows != rows || w.cols != cols || len(x) < cols {
+		return false
+	}
+	ensureLenNoClear(out, rows)
+	return metalbackend.MatvecPacked(w.packed, x, *out, 1)
+}
+
+func matvecMetalPackedBatch(w *MetalWeight, x, out []float32, batch int) bool {
+	return w != nil && w.packed != nil && metalbackend.MatvecPacked(w.packed, x, out, batch)
+}
+
+func matvecMetalPackedGroup(a, b, c *MetalWeight, x []float32, aOut, bOut, cOut *[]float32) bool {
+	if a == nil || b == nil || a.packed == nil || b.packed == nil || a.cols != b.cols || len(x) < a.cols ||
+		aOut == nil || bOut == nil || (c == nil) != (cOut == nil) {
+		return false
+	}
+	var thirdOut []float32
+	if cOut != nil {
+		if c == nil || c.packed == nil || c.cols != a.cols {
+			return false
+		}
+		ensureLenNoClear(cOut, c.rows)
+		thirdOut = *cOut
+	}
+	ensureLenNoClear(aOut, a.rows)
+	ensureLenNoClear(bOut, b.rows)
+	return matvecMetalPackedGroupBatch(a, b, c, x[:a.cols], *aOut, *bOut, thirdOut, 1)
+}
+
+func matvecMetalPackedGroupBatch(a, b, c *MetalWeight, x, aOut, bOut, cOut []float32, batch int) bool {
+	if batch <= 0 || a == nil || b == nil || a.packed == nil || b.packed == nil ||
+		a.cols != len(x)/batch || a.rows != len(aOut)/batch || b.rows != len(bOut)/batch {
+		return false
+	}
+	var third *metalbackend.Weight
+	if c != nil {
+		if c.packed == nil || c.rows != len(cOut)/batch {
+			return false
+		}
+		third = c.packed
+	}
+	return metalbackend.MatvecPackedGroup(a.packed, b.packed, third, x, aOut, bOut, cOut, batch)
+}
+
+func argmaxMetalPackedPenalized(w *MetalWeight, x []float32, recent []uint32, penalty float32) (uint32, bool) {
+	if w == nil || w.packed == nil {
+		return 0, false
+	}
+	return metalbackend.ArgmaxPackedPenalized(w.packed, x, recent, penalty)
 }
 
 func matvecMetalQ4KInto(w *MetalWeight, x []float32, rows, cols int, out *[]float32) bool {
@@ -198,6 +267,9 @@ func matvecMetalQ4K2Q6KInto(qWeight, kWeight, vWeight *MetalWeight, x []float32,
 }
 
 func matvecMetalSwiGLUInto(gate, up, down *MetalWeight, x []float32, out *[]float32) bool {
+	if metalFusedFFNEnabled && metalQ4_1SwiGLUWeightsReady(gate, up, down) {
+		return matvecMetalQ4_1SwiGLUInto(gate, up, down, x, 1, out)
+	}
 	if metalFusedFFNEnabled && metalQ4DownSwiGLUWeightsReady(gate, up, down) {
 		if len(x) < gate.cols {
 			return false
@@ -242,6 +314,9 @@ func matvecMetalSwiGLUBatchModeInto(gate, up, down *MetalWeight, x []float32, ba
 	minBatch := 2
 	if decodeOrder {
 		minBatch = 1
+	}
+	if metalFusedFFNEnabled && batch >= minBatch && metalQ4_1SwiGLUWeightsReady(gate, up, down) {
+		return matvecMetalQ4_1SwiGLUInto(gate, up, down, x, batch, out)
 	}
 	if metalFusedFFNEnabled && metalQ4DownSwiGLUWeightsReady(gate, up, down) {
 		if batch < minBatch || batch > metalBatchFFNMaxTokens || batch > len(x)/gate.cols || batch > int(^uint(0)>>1)/down.rows {
@@ -318,8 +393,25 @@ func (r *Runner) metalBatchFFNPrefillChunk() int {
 // this is a load-time/default decision, while the dispatcher keeps validating
 // every call before submitting work to Metal.
 func metalSwiGLUBatchWeightsReady(gate, up, down *MetalWeight) bool {
-	return metalQ8SwiGLUWeightsReady(gate, up, down) || metalQ4DownSwiGLUWeightsReady(gate, up, down) ||
+	return metalQ4_1SwiGLUWeightsReady(gate, up, down) ||
+		metalQ8SwiGLUWeightsReady(gate, up, down) || metalQ4DownSwiGLUWeightsReady(gate, up, down) ||
 		metalQ6DownSwiGLUWeightsReady(gate, up, down)
+}
+
+func metalQ4_1SwiGLUWeightsReady(gate, up, down *MetalWeight) bool {
+	return gate != nil && up != nil && down != nil &&
+		gate.typ == GGMLTypeQ4_1 && up.typ == GGMLTypeQ4_1 && down.typ == GGMLTypeQ4_1 &&
+		gate.packed != nil && up.packed != nil && down.packed != nil &&
+		gate.cols > 0 && gate.rows > 0 && down.rows > 0 &&
+		gate.cols == up.cols && gate.rows == up.rows && down.cols == gate.rows
+}
+
+func matvecMetalQ4_1SwiGLUInto(gate, up, down *MetalWeight, x []float32, batch int, out *[]float32) bool {
+	if batch <= 0 || batch > metalBatchFFNMaxTokens || batch > len(x)/gate.cols || batch > int(^uint(0)>>1)/down.rows {
+		return false
+	}
+	ensureLenNoClear(out, batch*down.rows)
+	return metalbackend.MatvecQ4_1SwiGLU(gate.packed, up.packed, down.packed, x, *out, batch)
 }
 
 // Contracting Q6_K weights below the standalone crossover are usable only
@@ -344,6 +436,10 @@ func releaseMetalWeight(w *MetalWeight) {
 	if w.bf16 != nil {
 		metalbackend.Release(w.bf16)
 		w.bf16 = nil
+	}
+	if w.packed != nil {
+		metalbackend.Release(w.packed)
+		w.packed = nil
 	}
 	if w.q4 != nil {
 		metalbackend.Release(w.q4)

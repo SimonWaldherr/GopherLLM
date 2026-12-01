@@ -84,6 +84,9 @@ func argmaxOutputTokenPenalizedInto(config Config, weights ModelWeights, buf *De
 	if token, ok := argmaxMetalQ8_0Penalized(weights.Output.Metal, buf.XN, recent, repeatPenalty); ok {
 		return token, true
 	}
+	if token, ok := argmaxMetalPackedWeight(weights.Output, buf.XN, recent, repeatPenalty); ok {
+		return token, true
+	}
 	if weights.Output.Metal != nil && logits != nil {
 		ProjectLogitsInto(config, weights, buf, logits)
 		if len(*logits) == 0 {
@@ -96,6 +99,19 @@ func argmaxOutputTokenPenalizedInto(config Config, weights ModelWeights, buf *De
 		return 0, false
 	}
 	return weights.Output.ArgmaxMatvec(buf.XN)
+}
+
+func argmaxMetalPackedWeight(w Weight, x []float32, recent []uint32, penalty float32) (uint32, bool) {
+	if w.Type == GGMLTypeQ2_0 && w.hadamard != nil && metalWeightUsesDirect(w.Metal) {
+		xr := w.hadamard.rotate(x)
+		x = *xr
+		w.hadamard = nil
+		defer hadamardScratchPool.Put(xr)
+	}
+	if !usesMetalPacked(w) {
+		return 0, false
+	}
+	return argmaxMetalPackedPenalized(w.Metal, x, recent, penalty)
 }
 
 // ForwardBodyInto is the transformer body shared by logits, prefill, and
@@ -256,7 +272,9 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 					layer.W3.MatvecInto(buf.XN2, &buf.Up)
 					addInPlace(buf.Up, layer.FFNUpBias)
 					ensureLenNoClear(&buf.Hidden, config.HiddenDim)
-					if config.UseExactGELU {
+					if layer.xielu != nil {
+						layer.xielu.apply(buf.Hidden, buf.Up)
+					} else if config.UseExactGELU {
 						for i := range config.HiddenDim {
 							buf.Hidden[i] = geluExact(buf.Up[i])
 						}

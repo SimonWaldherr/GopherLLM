@@ -27,6 +27,10 @@ func (r *weightResourceReleaser) release(w *Weight) {
 		releaseMetalLittleBitWeight(w.LittleBit.Metal)
 		w.LittleBit.Metal = nil
 	}
+	if w.hadamard != nil && w.hadamard.metal != nil {
+		releaseMetalHadamardSigns(w.hadamard.metal)
+		w.hadamard.metal = nil
+	}
 	if w.GPU != nil {
 		if r.gpu == nil {
 			r.gpu = make(map[*GPUWeight]bool)
@@ -104,6 +108,7 @@ type LayerWeights struct {
 	W3           Weight
 	FFNUpBias    []float32
 	FFNDownBias  []float32
+	xielu        *xieluActivation
 	WGateUp      Weight
 	HasGateUp    bool
 	// MLA is set for DeepSeek-V2/V3 and Kimi-K2 attention blocks.  Those
