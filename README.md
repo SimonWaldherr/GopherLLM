@@ -194,7 +194,7 @@ are included; its downloaded weights remain outside Git.
 | Qwen3-VL-4B-Instruct | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [First 32 text layers and eight intermediate states exercised inside pretrained FLUX generation](benchmarks/generative/flux3.md); no standalone vision-language evaluation |
 | Qwen-Image-2.1 base | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Shared component references and base scheduler checks](benchmarks/generative/qwen-image21.md#independent-numerical-tests); no pretrained base image run recorded |
 | FLUX 3 Image Klein Base | Black Forest Labs · [@black-forest-labs](https://github.com/black-forest-labs) | [Synthetic official-reference DiT and complete CFG pipelines](benchmarks/generative/flux3.md#checks-completed); no pretrained base generation recorded |
-| YOLOv8 / YOLO11 | Ultralytics · [@ultralytics](https://github.com/ultralytics) | [Synthetic checkpoint loading, forward/detection and numerical-reference tests](internal/vision/yolo/yolo_model_test.go); [`.pt` loading tests](internal/vision/yolo/torch_checkpoint_test.go) cover the supported tensor layouts |
+| YOLOv8 / YOLO11 | Ultralytics · [@ultralytics](https://github.com/ultralytics) | [Trained checkpoint detection comparisons and YOLO11n timing](benchmarks/encoders/yolo11.md). [Synthetic numerical references](internal/vision/yolo/yolo_model_test.go) and [`.pt` loading tests](internal/vision/yolo/torch_checkpoint_test.go) cover the supported tensor layouts. |
 
 ## Requirements
 
@@ -447,10 +447,10 @@ stock one, and a `.pt` file brings its own class names. For safetensors
 files, pass `--labels` with one name per line; 80-class models default to the
 COCO names.
 
-Images are letterboxed with the same bilinear resize and 114-grey padding
-Ultralytics uses, so confidences match the reference implementation. On an
-M-series Mac, one 640×640 image takes about 60 ms with `yolov8n` or `yolo11n`
-using Accelerate, and about 150 ms in pure Go (`CGO_ENABLED=0`).
+Images are letterboxed with bilinear resizing and Ultralytics' 114-grey
+padding. Warm YOLO11n inference took 34–35 ms per 640×640 input on the
+M2 Max, including preprocessing and detection.
+[Benchmark and comparison setup](benchmarks/encoders/yolo11.md).
 
 **`.pt` safety.** A `.pt` file is a Python pickle, and `pickle.load` on an
 untrusted file is remote code execution. GopherLLM never runs pickle code. It
@@ -1913,6 +1913,7 @@ carrying `general.architecture = nomic-bert`.
 GGUF tokenizers declaring `tokenizer.ggml.model = bert` use native WordPiece
 normalization and greedy segmentation, including CLS/SEP boundaries and both
 llama.cpp's phantom-space vocabulary layout and raw `##` continuation pieces.
+[BERT and Nomic-BERT benchmark and parity checks](benchmarks/encoders/bert.md).
 
 ## Development
 

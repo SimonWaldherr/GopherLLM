@@ -51,7 +51,7 @@ residual paths, spatial attention and asymmetric downsampling padding.
 
 ## Memory and latency
 
-The fixed graph uses 51.55 MiB of reusable inference buffers, including one
+The 2026-10-25 build used 51.55 MiB of reusable inference buffers, including one
 im2col workspace shared by all convolutions. These buffers are scoped to one
 generation and reused across its denoising steps. Requests on the same model
 are serialized. Weight loading briefly holds both the mapped file and decoded
@@ -96,6 +96,41 @@ the measured final test binary is
 `3f1b03d71e97defadbf04596bce8493bfda746aba9e5a0abf723aacbebd3ff5f`.
 This comparison isolates scheduling changes within GopherLLM; it does not
 compare performance with another inference engine.
+
+## Flat convolution patches and workspace reuse, 2026-12-02
+
+The stride-one 3×3 convolution packs each kernel offset with a contiguous
+copy of the channel plane and restores the zero-padded edge column. The
+stride-two downsampler retains the checkpoint's right/bottom padding.
+A residual block reuses its consumed normalization buffer for its second
+convolution. The up-blocks share one buffer for skip concatenation.
+
+The M2 Max ran the original Google checkpoint with Go 1.27.4, Accelerate
+and eight workers. The warm-step result is the median of three serial
+samples per variant, with 30 timed steps per sample. The CLI result is
+the median of six processes per variant (three runs per seed, 17 and 42).
+It includes model loading and 50 DDIM steps. PNG encoding is outside
+that timer.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Warm UNet step | 47.76 ms | 42.14 ms |
+| CLI generation, including load | 2.462 s | 2.140 s |
+| Live step workspace | 51.55 MiB | 43.66 MiB |
+| Allocations per warm step | 0 | 0 |
+
+Workspace size counts the capacity of the step's reusable float buffers.
+It excludes model weights, process RSS and allocator overhead. Both seeds
+produce byte-identical PNGs across all tested runs and variants. The
+independent PyTorch reference reports the same maximum errors and RMSE
+as before for the three noise predictions and four DDIM trajectories.
+
+Workspace reuse by itself did not yield a clear timing improvement in the
+paired warm-step runs. A local Winograd F(2×2, 3×3) prototype passed the
+reference tests but took about 79 ms per warm step against about 45 ms
+for direct convolution in a serial before/after/after/before run. The
+shipping path uses contiguous patch copies and the existing GEMM.
+[Winograd method](https://openaccess.thecvf.com/content_cvpr_2016/html/Lavin_Fast_Algorithms_for_CVPR_2016_paper.html).
 
 ## Reproduction
 

@@ -138,6 +138,7 @@ type qi21VAEWorkspace struct {
 	patch, product []float32
 	upsampleRow    []float32
 	matmul         denseGemmScratch
+	norm           qi21VAENormTask
 	err            error
 }
 
@@ -246,16 +247,34 @@ func (c qi21VAEConv) forwardSpatial(s *qi21VAEWorkspace, x diffusionTensor, upsa
 	return y
 }
 
-// The reference uses F.normalize(x, dim=channels) * sqrt(channels), with a
-// clamp on the L2 norm, not an epsilon added to the mean square.
-func qi21VAENorm(x diffusionTensor, gamma []float32, activate bool) {
+const qi21VAENormTile = 256
+
+type qi21VAENormTask struct {
+	x        diffusionTensor
+	gamma    []float32
+	activate bool
+}
+
+func (s *qi21VAEWorkspace) normalize(x diffusionTensor, gamma []float32, activate bool) {
+	s.norm = qi21VAENormTask{x, gamma, activate}
+	tiles := (x.h*x.w + qi21VAENormTile - 1) / qi21VAENormTile
+	if len(x.data) >= 1<<18 {
+		parallelChunksTask(tiles, &s.norm)
+	} else {
+		s.norm.runRows(0, tiles)
+	}
+	s.norm = qi21VAENormTask{}
+}
+
+// Each worker owns disjoint spatial positions in every channel. Preserve
+// the reference's float32 channel reduction and clamp on the L2 norm.
+func (t *qi21VAENormTask) runRows(first, end int) {
+	x := t.x
 	n := x.h * x.w
 	scale := float32(math.Sqrt(float64(x.c)))
-	// Reduce a small spatial tile in channel order. Contiguous channel windows
-	// avoid repeatedly walking a large CHW map with a full-plane stride, while
-	// retaining the original float32 reduction and output arithmetic order.
-	var norms [256]float32
-	for start := 0; start < n; start += len(norms) {
+	var norms [qi21VAENormTile]float32
+	for tile := first; tile < end; tile++ {
+		start := tile * qi21VAENormTile
 		width := min(len(norms), n-start)
 		denom := norms[:width]
 		clear(denom)
@@ -271,8 +290,8 @@ func qi21VAENorm(x diffusionTensor, gamma []float32, activate bool) {
 		for ch := range x.c {
 			values := x.data[ch*n+start : ch*n+start+width]
 			for i, input := range values {
-				value := input / denom[i] * scale * gamma[ch]
-				if activate {
+				value := input / denom[i] * scale * t.gamma[ch]
+				if t.activate {
 					value = siluExact(value)
 				}
 				values[i] = value
@@ -293,12 +312,12 @@ func (r qi21VAEResidual) forward(s *qi21VAEWorkspace, x diffusionTensor) diffusi
 		return x
 	}
 	normalized := diffusionTensor{slices.Clone(x.data), x.c, x.h, x.w}
-	qi21VAENorm(normalized, r.norm1, true)
+	s.normalize(normalized, r.norm1, true)
 	y := r.conv1.forward(s, normalized)
 	if s.err != nil {
 		return x
 	}
-	qi21VAENorm(y, r.norm2, true)
+	s.normalize(y, r.norm2, true)
 	y = r.conv2.forwardInto(s, y, normalized.data)
 	if s.err != nil {
 		return x
@@ -337,7 +356,7 @@ func (v *qwenImage21VAE) attention(s *qi21VAEWorkspace, x diffusionTensor) diffu
 
 	n := x.h * x.w
 	normalized := diffusionTensor{slices.Clone(x.data), x.c, x.h, x.w}
-	qi21VAENorm(normalized, v.attentionNorm, false)
+	s.normalize(normalized, v.attentionNorm, false)
 	qkv := v.qkv.forward(s, normalized)
 	if s.err != nil {
 		return x
@@ -437,7 +456,7 @@ func (v *qwenImage21VAE) decodeTile(s *qi21VAEWorkspace, x diffusionTensor) diff
 			qi21VAEAddUpShortcut(x, shortcut, up.temporal)
 		}
 	}
-	qi21VAENorm(x, v.outputNorm, true)
+	s.normalize(x, v.outputNorm, true)
 	return v.output.forward(s, x)
 }
 

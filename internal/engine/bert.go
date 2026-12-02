@@ -44,7 +44,7 @@ type BERTLayerWeights struct {
 // The exported EmbedBERT function supplies a short-lived instance instead.
 type bertEmbeddingScratch struct {
 	XFlat, QFlat, KFlat, VFlat, QKVFlat, HiddenFlat, GateFlat []float32
-	X, Q, K, V, QKV, Hidden, Gate                             [][]float32
+	X, Q, K, V, QKV, Hidden, Gate, Attention                  [][]float32
 	Position, RopeSinFlat, RopeCosFlat, Scores                []float32
 	AttentionScoresFlat                                       []float32
 	attentionScoreNext                                        int64
@@ -73,7 +73,14 @@ func (s *bertEmbeddingScratch) activateFFNRange(start, end int) {
 	}
 }
 
-const maxReusableBERTScratchBytes int64 = 128 << 20
+const (
+	maxReusableBERTScratchBytes  int64 = 128 << 20
+	bertAttentionBLASScoreFloats       = 1 << 20
+)
+
+func bertCanAccelerateAttention(n int) bool {
+	return hasBERTAttentionBLAS && n >= 128 && n <= 8192
+}
 
 func bertAttentionScoreWidth() int {
 	if hasFastDotF32x4 {
@@ -108,7 +115,11 @@ func reusableBERTScratch(n, dim, hidden int, useGate, hasFusedQKV, allFusedQKV b
 	if oversubscribeDispatch.Load() && n >= scoreSlots*128 {
 		scoreSlots *= 8
 	}
-	values += int64(scoreSlots) * int64(n) * int64(bertAttentionScoreWidth())
+	scores := int64(scoreSlots) * int64(n) * int64(bertAttentionScoreWidth())
+	if bertCanAccelerateAttention(n) {
+		scores = max(scores, bertAttentionBLASScoreFloats)
+	}
+	values += scores
 	return values*4 <= maxReusableBERTScratchBytes
 }
 
@@ -270,7 +281,7 @@ func (r *Runner) embedBERT(text string) (EmbeddingResult, error) {
 		matvec = matvecBERTSequential
 		matvec2 = nil
 	}
-	return embedBERTWithScratchWithPair(r.config, r.bert, tokens, matvec, matvec2, scratch)
+	return embedBERTGraph(r.config, r.bert, tokens, matvec, matvec2, scratch, !r.outOfCore)
 }
 
 // bertPreferFloatBatch selects the faster local BERT projection backend on
@@ -330,6 +341,7 @@ func reuseBERTViews(views *[][]float32, n int) [][]float32 {
 		*views = make([][]float32, n)
 	} else {
 		*views = (*views)[:n]
+		clear((*views)[n:cap(*views)])
 	}
 	return *views
 }
@@ -484,14 +496,14 @@ func attendBERTQuad(q, k, v [][]float32, i0, n, nHeads, headDim int, scale float
 // bertBatchMatvec lets the BERT graph use one batched matrix traversal per
 // projection while retaining a serial reference implementation for numerical
 // regression tests and Metal-only fallbacks.
-type bertBatchMatvec func(Weight, [][]float32, [][]float32)
+type bertBatchMatvec func(Weight, [][]float32, [][]float32, []float32, []float32)
 
 // bertBatchMatvec2 handles two independent projections sharing the same input
 // batch. Nomic's gated FFN uses it to quantize X once and execute one combined
 // worker dispatch on supported CPU weights.
 type bertBatchMatvec2 func(Weight, Weight, [][]float32, [][]float32, [][]float32)
 
-func matvecBERTSequential(w Weight, xs, outs [][]float32) {
+func matvecBERTSequential(w Weight, xs, outs [][]float32, _, _ []float32) {
 	for i := range xs {
 		w.MatvecInto(xs[i], &outs[i])
 	}
@@ -501,28 +513,28 @@ func matvecBERTSequential(w Weight, xs, outs [][]float32) {
 // single-token route because the Metal backend currently exposes matvec, not
 // matmul. CPU quantized and F32 weights use the batched prefill kernel, which
 // dequantizes/streams every row once for the whole embedding sequence.
-func matvecBERTBatch(w Weight, xs, outs [][]float32) {
+func matvecBERTBatch(w Weight, xs, outs [][]float32, input, output []float32) {
 	if len(xs) < 2 || metalWeightUsesDirect(w.Metal) {
-		matvecBERTSequential(w, xs, outs)
+		matvecBERTSequential(w, xs, outs, nil, nil)
 		return
 	}
-	matvecBatch(w, xs, outs)
+	matvecBatchSlabs(w, xs, outs, input, output)
 }
 
 // matvecBERTBatchNoQ8 has the same batched traversal as matvecBERTBatch but
 // keeps quantized rows in the float/NEON path selected by bertPreferFloatBatch.
-func matvecBERTBatchNoQ8(w Weight, xs, outs [][]float32) {
+func matvecBERTBatchNoQ8(w Weight, xs, outs [][]float32, input, output []float32) {
 	if len(xs) < 2 || metalWeightUsesDirect(w.Metal) {
-		matvecBERTSequential(w, xs, outs)
+		matvecBERTSequential(w, xs, outs, nil, nil)
 		return
 	}
-	matvecBatchNoQ8(w, xs, outs)
+	matvecBatchWithQ8AndSlabs(w, xs, outs, false, input, output)
 }
 
 func matvecBERTBatch2(a, b Weight, xs, aOut, bOut [][]float32) {
 	if len(xs) < 2 || metalWeightUsesDirect(a.Metal) || metalWeightUsesDirect(b.Metal) {
-		matvecBERTSequential(a, xs, aOut)
-		matvecBERTSequential(b, xs, bOut)
+		matvecBERTSequential(a, xs, aOut, nil, nil)
+		matvecBERTSequential(b, xs, bOut, nil, nil)
 		return
 	}
 	matvecBatch2(a, b, xs, aOut, bOut)
@@ -530,8 +542,8 @@ func matvecBERTBatch2(a, b Weight, xs, aOut, bOut [][]float32) {
 
 func matvecBERTBatch2NoQ8(a, b Weight, xs, aOut, bOut [][]float32) {
 	if len(xs) < 2 || metalWeightUsesDirect(a.Metal) || metalWeightUsesDirect(b.Metal) {
-		matvecBERTSequential(a, xs, aOut)
-		matvecBERTSequential(b, xs, bOut)
+		matvecBERTSequential(a, xs, aOut, nil, nil)
+		matvecBERTSequential(b, xs, bOut, nil, nil)
 		return
 	}
 	matvecBatch2NoQ8(a, b, xs, aOut, bOut)
@@ -547,7 +559,7 @@ func EmbedBERT(config Config, weights BERTWeights, tokens []uint32) (EmbeddingRe
 		matvec = matvecBERTBatchNoQ8
 		matvec2 = matvecBERTBatch2NoQ8
 	}
-	return embedBERTWithScratchWithPair(config, weights, tokens, matvec, matvec2, nil)
+	return embedBERTGraph(config, weights, tokens, matvec, matvec2, nil, true)
 }
 
 // embedBERTWithMatvec keeps the encoder graph independent from its projection
@@ -562,6 +574,10 @@ func embedBERTWithScratch(config Config, weights BERTWeights, tokens []uint32, m
 }
 
 func embedBERTWithScratchWithPair(config Config, weights BERTWeights, tokens []uint32, matvec bertBatchMatvec, matvec2 bertBatchMatvec2, scratch *bertEmbeddingScratch) (EmbeddingResult, error) {
+	return embedBERTGraph(config, weights, tokens, matvec, matvec2, scratch, false)
+}
+
+func embedBERTGraph(config Config, weights BERTWeights, tokens []uint32, matvec bertBatchMatvec, matvec2 bertBatchMatvec2, scratch *bertEmbeddingScratch, allowAttentionBLAS bool) (EmbeddingResult, error) {
 	n := len(tokens)
 	if n == 0 {
 		return EmbeddingResult{}, fmt.Errorf("embed: no tokens")
@@ -620,13 +636,35 @@ func embedBERTWithScratchWithPair(config Config, weights BERTWeights, tokens []u
 		qkv = reuseBatchViews(&scratch.QKVFlat, &scratch.QKV, n, 3*dim)
 	}
 	hidden := reuseBatchViews(&scratch.HiddenFlat, &scratch.Hidden, n, config.HiddenDim)
+	var attention [][]float32
+	var attentionFlat []float32
+	if allowAttentionBLAS && bertCanAccelerateAttention(n) && config.NHeads > 1 &&
+		headDim > 0 && dim%config.NHeads == 0 && dim/config.NHeads == headDim && config.HiddenDim >= dim {
+		// The FFN does not consume its output slab until attention and
+		// the residual projection are complete. Reuse it for a disjoint
+		// attention output even when Q/K/V share a backing allocation.
+		attention = reuseBERTViews(&scratch.Attention, n)
+		attentionFlat = scratch.HiddenFlat[:n*dim]
+		for i := range n {
+			attention[i] = attentionFlat[i*dim : (i+1)*dim : (i+1)*dim]
+		}
+		if cap(scratch.AttentionScoresFlat) > bertAttentionBLASScoreFloats {
+			// A previous long request may have used larger Go score scratch.
+			// Drop that slab before retaining the bounded Accelerate tile.
+			scratch.AttentionScoresFlat = nil
+		}
+	} else {
+		clear(scratch.Attention)
+	}
 	var gate [][]float32
 	if weights.UseRoPE {
 		gate = reuseBatchViews(&scratch.GateFlat, &scratch.Gate, n, config.HiddenDim)
 	}
-	for _, layer := range weights.Layers {
+	for l, layer := range weights.Layers {
+		var fusedFlat, qFlat, kFlat, vFlat []float32
 		if layer.HasQKV {
-			matvec(layer.QKV, x, qkv)
+			fusedFlat = scratch.QKVFlat
+			matvec(layer.QKV, x, qkv, scratch.XFlat, fusedFlat)
 			for i := range n {
 				// Q/K/V are consumed in-place below. Reusing the three contiguous
 				// QKV output regions avoids copying 3*Dim values per token and
@@ -636,9 +674,17 @@ func embedBERTWithScratchWithPair(config Config, weights BERTWeights, tokens []u
 				v[i] = qkv[i][2*dim : 3*dim : 3*dim]
 			}
 		} else {
-			matvec(layer.Q, x, q)
-			matvec(layer.K, x, k)
-			matvec(layer.V, x, v)
+			if l > 0 && weights.Layers[l-1].HasQKV {
+				// Switch back to the split backing slabs after a fused
+				// layer rewired the per-token row views.
+				q = reuseBatchViews(&scratch.QFlat, &scratch.Q, n, dim)
+				k = reuseBatchViews(&scratch.KFlat, &scratch.K, n, dim)
+				v = reuseBatchViews(&scratch.VFlat, &scratch.V, n, dim)
+			}
+			qFlat, kFlat, vFlat = scratch.QFlat, scratch.KFlat, scratch.VFlat
+			matvec(layer.Q, x, q, scratch.XFlat, qFlat)
+			matvec(layer.K, x, k, scratch.XFlat, kFlat)
+			matvec(layer.V, x, v, scratch.XFlat, vFlat)
 		}
 		for i := range n {
 			if layer.HasQKV {
@@ -660,31 +706,45 @@ func embedBERTWithScratchWithPair(config Config, weights BERTWeights, tokens []u
 				applyPreparedRope(k[i], headDim, config.NHeads, ropeHalf, ropePairs, sin, cos, false)
 			}
 		}
-		attend := func(start, end int) {
-			scores := scratch.nextParallelAttentionScores(n)
-			for i := start; i < end; {
-				if hasFastDotF32x4 && i+4 <= end {
-					attendBERTQuad(q, k, v, i, n, config.NHeads, headDim, scale, scores)
-					i += 4
-					continue
-				}
-				attendBERTOne(q, k, v, i, n, config.NHeads, headDim, scale, scores)
-				i++
+		attentionRows, attentionSlab := q, qFlat
+		var contiguous bool
+		if attentionFlat != nil {
+			// A projection may replace a row when its output shape differs
+			// from the supplied view. Accelerate reads the backing slabs.
+			if layer.HasQKV {
+				_, contiguous = batchRowsInSlab(qkv, 3*dim, fusedFlat)
+			} else {
+				_, qOK := batchRowsInSlab(q, dim, qFlat)
+				_, kOK := batchRowsInSlab(k, dim, kFlat)
+				_, vOK := batchRowsInSlab(v, dim, vFlat)
+				contiguous = qOK && kOK && vOK
 			}
 		}
-		if n >= 64 && config.NHeads > 1 {
+		if contiguous && attendBERTBLAS(n, config.NHeads, headDim, qFlat, kFlat, vFlat, fusedFlat, attentionFlat, &scratch.AttentionScoresFlat) {
+			attentionRows, attentionSlab = attention, attentionFlat
+		} else if n >= 64 && config.NHeads > 1 {
 			scratch.prepareParallelAttentionScores(n)
-			parallelChunks(n, attend)
+			parallelChunks(n, func(start, end int) {
+				scores := scratch.nextParallelAttentionScores(n)
+				for i := start; i < end; {
+					if hasFastDotF32x4 && i+4 <= end {
+						attendBERTQuad(q, k, v, i, n, config.NHeads, headDim, scale, scores)
+						i += 4
+						continue
+					}
+					attendBERTOne(q, k, v, i, n, config.NHeads, headDim, scale, scores)
+					i++
+				}
+			})
 		} else {
 			ensureLenNoClear(&scratch.Scores, n)
 			for i := range n {
 				attendBERTOne(q, k, v, i, n, config.NHeads, headDim, scale, scratch.Scores)
 			}
 		}
-		// q now holds attention output. k is no longer needed, and v can
-		// safely receive the projected residual because all attention rows
-		// have consumed it.
-		matvec(layer.Output, q, v)
+		// All attention rows have consumed V, so its scratch can now
+		// receive the projected residual.
+		matvec(layer.Output, attentionRows, v, attentionSlab, vFlat)
 		for i := range n {
 			addInPlace(v[i], layer.OutputB)
 			addInPlace(v[i], x[i])
@@ -696,9 +756,9 @@ func embedBERTWithScratchWithPair(config Config, weights BERTWeights, tokens []u
 			// unsupported formats retain the two established projections.
 			matvec2(layer.FFNUp, layer.FFNGate, x, hidden, gate)
 		} else {
-			matvec(layer.FFNUp, x, hidden)
+			matvec(layer.FFNUp, x, hidden, scratch.XFlat, scratch.HiddenFlat)
 			if weights.UseRoPE {
-				matvec(layer.FFNGate, x, gate)
+				matvec(layer.FFNGate, x, gate, scratch.XFlat, scratch.GateFlat)
 			}
 		}
 		// FFN rows are independent once their batched projections have
@@ -718,7 +778,7 @@ func embedBERTWithScratchWithPair(config Config, weights BERTWeights, tokens []u
 		} else {
 			scratch.activateFFNRange(0, n)
 		}
-		matvec(layer.FFNDown, hidden, v)
+		matvec(layer.FFNDown, hidden, v, scratch.HiddenFlat, vFlat)
 		for i := range n {
 			addInPlace(v[i], layer.FFNDownB)
 			addInPlace(v[i], x[i])

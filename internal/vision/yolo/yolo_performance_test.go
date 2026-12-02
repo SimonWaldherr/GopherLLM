@@ -2,6 +2,9 @@ package yolo
 
 import (
 	"fmt"
+	"image/jpeg"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/SimonWaldherr/GopherLLM/internal/yolotest"
@@ -29,6 +32,16 @@ func BenchmarkYOLOIm2col(b *testing.B) {
 				yoloBenchmarkResult.data = yoloIm2col(x, 3, stride, 1, oh, ow)
 			}
 		})
+	}
+}
+
+func BenchmarkYOLOIm2colInto(b *testing.B) {
+	x := benchmarkYOLOTensor(32, 80, 80)
+	cols := make([]float32, x.c*9*x.plane())
+	b.SetBytes(int64(len(cols) * 4))
+	b.ReportAllocs()
+	for b.Loop() {
+		yoloIm2colInto(cols, x, 3, 1, 1, x.h, x.w)
 	}
 }
 
@@ -68,7 +81,7 @@ func BenchmarkYOLOAttention(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		var err error
-		yoloBenchmarkResult, err = a.forward(x)
+		yoloBenchmarkResult, err = a.forward(x, nil)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -96,6 +109,42 @@ func BenchmarkYOLOForward(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				if _, _, _, err := m.Forward(input); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Use a trained checkpoint and public photos for the complete Detect path.
+// Checkpoint loading, JPEG decoding and warmup stay outside the timer.
+func BenchmarkYOLO11Detect(b *testing.B) {
+	modelPath, imageDir := os.Getenv("GOPHERLLM_YOLO11_MODEL"), os.Getenv("GOPHERLLM_YOLO11_IMAGES")
+	if modelPath == "" || imageDir == "" {
+		b.Skip("set GOPHERLLM_YOLO11_MODEL and GOPHERLLM_YOLO11_IMAGES")
+	}
+	model, err := LoadYOLO(modelPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, sample := range []string{"bus", "zidane"} {
+		b.Run(sample, func(b *testing.B) {
+			f, err := os.Open(filepath.Join(imageDir, sample+".jpg"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			img, err := jpeg.Decode(f)
+			f.Close()
+			if err != nil {
+				b.Fatal(err)
+			}
+			cfg := DefaultYOLOConfig()
+			if _, err := model.Detect(img, cfg); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := model.Detect(img, cfg); err != nil {
 					b.Fatal(err)
 				}
 			}

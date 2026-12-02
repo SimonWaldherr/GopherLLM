@@ -119,9 +119,10 @@ Macs need separate performance measurements.
 
 ## Memory boundaries
 
-Large transformer matrices remain mmap-backed. Projection and feed-forward
-work use at most 256 token rows per slab, with an 8 MiB projection-input
-budget. The DiT retains only the prompt's
+Large transformer matrices remain mmap-backed. Feed-forward work slabs hold
+at most 256 token rows. On Apple Silicon with Accelerate, eligible Q8_0
+projections group up to 512 rows, within the 8 MiB projection-input budget.
+Other projection paths use at most 256 rows. The DiT retains only the prompt's
 prefix K/V between steps. Its estimated state is limited to 2 GiB per guidance
 branch before allocation. The text encoder uses 32-token prefill chunks and
 bounds its prompt KV allocation at 2 GiB. The VAE expands its used decoder
@@ -198,6 +199,7 @@ Tests additionally compare masks, cached-prefix queries, cancellation and
 large-key score bounds against the online path and existing reference fixtures.
 
 Raw measurements and image hashes: [attention results](qwen-image21-attention-m2-max.json).
+
 Reproduce the kernel comparison with:
 
 ```sh
@@ -205,6 +207,61 @@ GOMAXPROCS=12 CGO_ENABLED=1 go test -run '^$' \
   -bench '^BenchmarkQwenImage21Attention$' -benchtime=10x -count=3 ./internal/engine
 ```
 
+## ARM64 Q8_0 row expansion, 2026-12-02
+
+The shared projection path now expands 32 signed Q8_0 bytes at a time
+with NEON before the FP32 matrix multiplication. The per-block binary16
+scale still comes from the same FP32 lookup table. The packed weights and
+the bounded temporary tile keep their existing layouts.
+
+On M2 Max with Go 1.27.4, Accelerate and `GOMAXPROCS=8`, the synthetic
+4096×4096 projection with 256 token rows took 9.07 and 9.64 ms before,
+and 8.12 and 8.11 ms after (9.36 → 8.11 ms median, 13.3% lower).
+The four runs were serial in before/after/after/before order
+with `-benchtime=1200ms`. The Qwen numerical reference fixtures pass.
+The installed pretrained checkpoint used for this change is FLUX.
+[Full FLUX validation](flux3.md#arm64-q8_0-row-expansion-2026-12-02).
+
+```sh
+CGO_ENABLED=1 GOMAXPROCS=8 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkQwenImage21Projection/4096x4096/tokens=256$' -benchtime=1200ms
+```
+
+The subsequent packed batching change shares the same dispatch with FLUX.
+The numerical Qwen fixtures and projection-boundary checks cover the new
+implementation. The pretrained image comparison for this change uses FLUX.
+[Packed image projection batching](flux3.md#packed-image-projection-batching-2026-12-02).
+
+## Parallel VAE normalization, 2026-12-02
+
+On the M2 Max, a profile of the trained Turbo VAE attributed 7.27 of
+17.38 sampled CPU seconds to channel normalization and its SiLU activation.
+The decoder now splits large feature maps into disjoint spatial tiles across
+the existing worker pool. Each worker keeps the same FP32 channel reduction,
+clamp and SiLU arithmetic. The workspace releases the task's tensor views
+after the barrier.
+
+The pinned Turbo decoder processed the same fixed latent input in both
+variants. Each median is from two sequential benchmark samples per variant
+in before/after/after/before order, with two timed decodes per sample.
+The M2 Max used Go 1.27.4, Accelerate and eight workers. Loading and the
+warm-up decode were outside the timer.
+
+| Output | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| 128×128 RGBA | 674.21 ms | 421.92 ms | 37.4% less time |
+| 256×256 RGBA | 2.575 s | 1.471 s | 42.9% less time |
+
+The 128×128, 256×256 and tiled 288×128 PNGs are each byte-identical
+before and after. The test uses fixed Gaussian latents and the trained
+VAE. It measures decoding time and output parity. The full pipeline
+continues to pass the independent synthetic image reference.
+
+```sh
+CGO_ENABLED=1 GOPHERLLM_QWEN_IMAGE_VAE="$PWD/.cache/image-models/qwen-image21-turbo/vae" \
+  GOMAXPROCS=8 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkQwenImage21VAEDecode/(128x128|256x256)$' -benchtime=2x
+```
 ## Shared decoder and projection changes, 2026-10-27
 
 Qwen now shares pooled projection row views and fused nearest-neighbor

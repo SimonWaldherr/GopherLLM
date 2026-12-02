@@ -311,6 +311,10 @@ func matvecBatchWithQ8(w Weight, xs, outs [][]float32, useQ8 bool) {
 }
 
 func matvecBatchWithQ8AndSlabs(w Weight, xs, outs [][]float32, useQ8 bool, input, output []float32) {
+	matvecBatchDispatch(w, xs, outs, useQ8, input, output, prefillBLASPackedMinTokens)
+}
+
+func matvecBatchDispatch(w Weight, xs, outs [][]float32, useQ8 bool, input, output []float32, packedMinTokens int) {
 	p := len(xs)
 	if p == 0 {
 		return
@@ -346,7 +350,7 @@ func matvecBatchWithQ8AndSlabs(w Weight, xs, outs [][]float32, useQ8 bool, input
 			return
 		}
 	}
-	if matvecBatchBLASWithSlabs(w, xs, outs, useQ8, input, output) {
+	if matvecBatchBLASMinPacked(w, xs, outs, useQ8, input, output, packedMinTokens) {
 		return
 	}
 

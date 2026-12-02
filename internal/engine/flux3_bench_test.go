@@ -3,9 +3,58 @@ package engine
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
+
+// Time the complete distilled pipeline, excluding model loading and PNG encoding.
+func BenchmarkFlux3Generate(b *testing.B) {
+	path := os.Getenv("GOPHERLLM_FLUX3_MODEL")
+	if path == "" {
+		b.Skip("set GOPHERLLM_FLUX3_MODEL to the local distilled FLUX directory")
+	}
+	ctx := b.Context()
+	model, err := OpenFlux3ImageKlein(ctx, path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { model.Close() })
+	opts := ImageGenerationOptions{
+		Prompt: "A studio photograph of a red ceramic teapot on a pale blue table. The teapot is centered in the frame, with a curved handle on the left and a short spout pointing right. Soft light from a large window reveals the glossy glaze. The background is plain cream, with a gentle shadow beneath the teapot.",
+		Width:  256,
+		Height: 256,
+		Steps:  16,
+		Seed:   42,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := model.Generate(ctx, opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// FLUX uses an 80-row text stream and 336 combined rows for a 256×256 image
+// and a prompt that fits in one text block.
+func BenchmarkFlux3Projection(b *testing.B) {
+	for _, tokens := range []int{32, 48, 80, 96, 128, 256, 336, 513} {
+		b.Run(fmt.Sprintf("tokens=%d", tokens), func(b *testing.B) {
+			benchmarkImageQ8Projection(b, 3072, 3072, tokens, tokens)
+		})
+	}
+}
+
+// Compare the previous and wider FFN up-projection tiling for the same
+// 336-token input and production weight dimensions.
+func BenchmarkFlux3FFNUp(b *testing.B) {
+	for _, tile := range []int{168, 336} {
+		b.Run(fmt.Sprintf("rows=%d", tile), func(b *testing.B) {
+			benchmarkImageQ8Projection(b, 18432, 3072, 336, tile)
+		})
+	}
+}
 
 // These small graph benchmarks test integration and allocation changes, not
 // throughput of the pretrained checkpoint. Setup and loading are untimed.

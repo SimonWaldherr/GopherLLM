@@ -6,6 +6,6 @@ const hasApplePrefillBLAS = false
 
 func matvecBatchBLAS(_ Weight, _, _ [][]float32, _ bool) bool { return false }
 
-func matvecBatchBLASWithSlabs(_ Weight, _, _ [][]float32, _ bool, _, _ []float32) bool {
+func matvecBatchBLASMinPacked(_ Weight, _, _ [][]float32, _ bool, _, _ []float32, _ int) bool {
 	return false
 }

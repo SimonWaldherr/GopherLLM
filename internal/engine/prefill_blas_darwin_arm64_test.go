@@ -3,11 +3,45 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
 	"testing"
 )
+
+func TestImagePackedBLASCrossover(t *testing.T) {
+	const tokens, rows, cols = 80, 259, 256
+	w := prefillBLASTestWeight(GGMLTypeQ8_0, rows, cols)
+	input := benchFloatSlice(tokens * cols)
+	output := make([]float32, tokens*rows)
+	xs, outs := make([][]float32, tokens), make([][]float32, tokens)
+	for i := range xs {
+		xs[i] = input[i*cols : (i+1)*cols]
+		outs[i] = output[i*rows : (i+1)*rows]
+	}
+	if matvecBatchBLAS(w, xs, outs, false) {
+		t.Fatal("ordinary prefill should retain its packed crossover")
+	}
+	if matvecBatchBLASMinPacked(w, xs[:imageQ8BLASMinTokens-1], outs[:imageQ8BLASMinTokens-1], false, input, output, imageQ8BLASMinTokens) {
+		t.Fatal("batch below the image crossover entered BLAS")
+	}
+	want := prefillBLASReference(w, xs)
+	if !matvecBatchBLASMinPacked(w, xs, outs, false, input, output, imageQ8BLASMinTokens) {
+		t.Fatal("image batch should enter BLAS")
+	}
+	checkPrefillBLASOutput(t, outs, want)
+	result := append([]float32(nil), output...)
+	clear(output)
+	if err := qi21Project(context.Background(), w, input, output); err != nil {
+		t.Fatal(err)
+	}
+	for i, value := range output {
+		if value != result[i] {
+			t.Fatalf("image dispatch disagrees with BLAS at index %d", i)
+		}
+	}
+}
 
 func prefillBLASTestWeight(typ GGMLType, rows, cols int) Weight {
 	rng := rand.New(rand.NewSource(731))

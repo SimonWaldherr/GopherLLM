@@ -12,7 +12,7 @@ import (
 // yolo_model.go: CHW tensors, convolution (im2col + GEMM, plus a direct
 // depthwise path), and the Ultralytics modules the supported generations are
 // assembled from (Bottleneck, C2f/C3k2, C3k, SPPF, C2PSA). Every module is
-// immutable after loading; forward passes allocate their own activations.
+// immutable after loading. Each forward owns its activation workspace.
 
 // yoloTensor is a CHW activation map.
 type yoloTensor struct {
@@ -28,7 +28,7 @@ func (t yoloTensor) channels(from, to int) yoloTensor {
 	return yoloTensor{c: to - from, h: t.h, w: t.w, data: t.data[from*t.plane() : to*t.plane()]}
 }
 
-func yoloConcat(parts ...yoloTensor) (yoloTensor, error) {
+func yoloConcat(work *yoloWorkspace, parts ...yoloTensor) (yoloTensor, error) {
 	out := yoloTensor{h: parts[0].h, w: parts[0].w}
 	for _, p := range parts {
 		if p.h != out.h || p.w != out.w {
@@ -36,7 +36,7 @@ func yoloConcat(parts ...yoloTensor) (yoloTensor, error) {
 		}
 		out.c += p.c
 	}
-	out.data = make([]float32, 0, out.c*out.plane())
+	out.data = work.alloc(out.c * out.plane())[:0]
 	for _, p := range parts {
 		out.data = append(out.data, p.data...)
 	}
@@ -63,7 +63,7 @@ type yoloConv struct {
 
 type yoloConvScratch struct{ cols []float32 }
 
-func (cv *yoloConv) forward(x yoloTensor) (yoloTensor, error) {
+func (cv *yoloConv) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
 	if x.c != cv.in {
 		return yoloTensor{}, fmt.Errorf("convolution expects %d input channels, got %d", cv.in, x.c)
 	}
@@ -71,7 +71,7 @@ func (cv *yoloConv) forward(x yoloTensor) (yoloTensor, error) {
 	oh := (x.h+2*pad-cv.k)/cv.stride + 1
 	ow := (x.w+2*pad-cv.k)/cv.stride + 1
 	n := oh * ow
-	out := yoloTensor{c: cv.out, h: oh, w: ow, data: make([]float32, cv.out*n)}
+	out := yoloTensor{c: cv.out, h: oh, w: ow, data: work.alloc(cv.out * n)}
 	if cv.depthwise {
 		yoloDepthwise(x, cv, pad, out)
 	} else {
@@ -102,7 +102,11 @@ func (cv *yoloConv) forward(x yoloTensor) (yoloTensor, error) {
 			cv.scratch.Put(scratch)
 		}
 	}
+	vectorSiLU := cv.act && n >= 64 && len(out.data) >= 1<<15
 	parallelChunks(cv.out, func(start, end int) {
+		if vectorSiLU && yoloBiasSiLUAccelerate(n, cv.b[start:end], out.data[start*n:end*n]) {
+			return
+		}
 		for o := start; o < end; o++ {
 			row, bias := out.data[o*n:(o+1)*n], cv.b[o]
 			if cv.act {
@@ -153,21 +157,23 @@ func yoloDepthwise(x yoloTensor, cv *yoloConv, pad int, out yoloTensor) {
 // becomes a single weights × columns product.
 func yoloIm2col(x yoloTensor, k, stride, pad, oh, ow int) []float32 {
 	cols := make([]float32, x.c*k*k*oh*ow)
-	yoloFillIm2col(cols, x, k, stride, pad, oh, ow)
+	yoloFillIm2col(cols, x, k, stride, pad, oh, ow, false)
 	return cols
 }
 
 // yoloIm2colInto overwrites cols, including every padded value. This also
 // permits a forward pass to reuse a previous layer's transient matrix.
 func yoloIm2colInto(cols []float32, x yoloTensor, k, stride, pad, oh, ow int) {
-	clear(cols)
-	yoloFillIm2col(cols, x, k, stride, pad, oh, ow)
+	yoloFillIm2col(cols, x, k, stride, pad, oh, ow, true)
 }
 
-// cols must be zeroed before filling the non-padding positions. A single
-// bulk clear is cheaper than clearing short border slices on every row.
-func yoloFillIm2col(cols []float32, x yoloTensor, k, stride, pad, oh, ow int) {
+func yoloFillIm2col(cols []float32, x yoloTensor, k, stride, pad, oh, ow int, reuse bool) {
 	n := oh * ow
+	same3 := k == 3 && stride == 1 && pad == 1 && oh == x.h && ow == x.w && n > 0
+	if reuse && !same3 {
+		// The general path writes only valid positions.
+		clear(cols)
+	}
 	parallelChunks(x.c, func(start, end int) {
 		for c := start; c < end; c++ {
 			src := x.data[c*x.plane() : (c+1)*x.plane()]
@@ -176,6 +182,26 @@ func yoloFillIm2col(cols []float32, x yoloTensor, k, stride, pad, oh, ow int) {
 				oy1 := max(oy0, min(oh, (x.h+pad-ky+stride-1)/stride))
 				for kx := range k {
 					dst := cols[((c*k+ky)*k+kx)*n:][:n]
+					if same3 {
+						shift := kx - 1
+						offset := (ky-1)*ow + shift
+						to, from := min(n, max(0, -offset)), min(n, max(0, offset))
+						count := copy(dst[to:], src[from:])
+						clear(dst[:to])
+						clear(dst[to+count:])
+						// A flat shifted copy crosses row boundaries.
+						// Restore the padding before the GEMM reads it.
+						if shift != 0 {
+							edge := 0
+							if shift > 0 {
+								edge = ow - 1
+							}
+							for i := edge; i < n; i += ow {
+								dst[i] = 0
+							}
+						}
+						continue
+					}
 					// Each kernel offset has one contiguous interval of valid
 					// source columns. Resolve its padding once, not per pixel.
 					ox0 := min(ow, max(0, (pad-kx+stride-1)/stride))
@@ -241,16 +267,16 @@ func yoloGEMMPortable(m, n, k int, a, b, c []float32) {
 
 // yoloBlock is one entry of a C2f/C3k2 or C3k inner module list.
 type yoloBlock interface {
-	forward(yoloTensor) (yoloTensor, error)
+	forward(yoloTensor, *yoloWorkspace) (yoloTensor, error)
 }
 
 // yoloChain runs convolutions back to back.
 type yoloChain []yoloConv
 
-func (ch yoloChain) forward(x yoloTensor) (yoloTensor, error) {
+func (ch yoloChain) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
 	var err error
 	for i := range ch {
-		if x, err = ch[i].forward(x); err != nil {
+		if x, err = ch[i].forward(x, work); err != nil {
 			return x, err
 		}
 	}
@@ -262,8 +288,8 @@ type yoloBottleneck struct {
 	residual bool
 }
 
-func (b *yoloBottleneck) forward(x yoloTensor) (yoloTensor, error) {
-	y, err := yoloChain{b.cv1, b.cv2}.forward(x)
+func (b *yoloBottleneck) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
+	y, err := yoloChain{b.cv1, b.cv2}.forward(x, work)
 	if err == nil && b.residual {
 		yoloAddInPlace(y.data, x.data)
 	}
@@ -277,23 +303,23 @@ type yoloC3k struct {
 	m             []yoloBottleneck
 }
 
-func (c *yoloC3k) forward(x yoloTensor) (yoloTensor, error) {
-	a, err := c.cv1.forward(x)
+func (c *yoloC3k) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
+	a, err := c.cv1.forward(x, work)
 	for i := 0; err == nil && i < len(c.m); i++ {
-		a, err = c.m[i].forward(a)
+		a, err = c.m[i].forward(a, work)
 	}
 	if err != nil {
 		return a, err
 	}
-	b, err := c.cv2.forward(x)
+	b, err := c.cv2.forward(x, work)
 	if err != nil {
 		return b, err
 	}
-	cat, err := yoloConcat(a, b)
+	cat, err := yoloConcat(work, a, b)
 	if err != nil {
 		return cat, err
 	}
-	return c.cv3.forward(cat)
+	return c.cv3.forward(cat, work)
 }
 
 // yoloC2f is YOLOv8's C2f and, with C3k or bottleneck inner blocks, YOLO11's
@@ -303,25 +329,25 @@ type yoloC2f struct {
 	m        []yoloBlock
 }
 
-func (c *yoloC2f) forward(x yoloTensor) (yoloTensor, error) {
-	y, err := c.cv1.forward(x)
+func (c *yoloC2f) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
+	y, err := c.cv1.forward(x, work)
 	if err != nil {
 		return y, err
 	}
 	half := y.c / 2
 	parts := []yoloTensor{y.channels(0, half), y.channels(half, y.c)}
 	for _, m := range c.m {
-		next, err := m.forward(parts[len(parts)-1])
+		next, err := m.forward(parts[len(parts)-1], work)
 		if err != nil {
 			return next, err
 		}
 		parts = append(parts, next)
 	}
-	cat, err := yoloConcat(parts...)
+	cat, err := yoloConcat(work, parts...)
 	if err != nil {
 		return cat, err
 	}
-	return c.cv2.forward(cat)
+	return c.cv2.forward(cat, work)
 }
 
 type yoloSPPF struct {
@@ -329,25 +355,25 @@ type yoloSPPF struct {
 	k        int
 }
 
-func (s *yoloSPPF) forward(x yoloTensor) (yoloTensor, error) {
-	y, err := s.cv1.forward(x)
+func (s *yoloSPPF) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
+	y, err := s.cv1.forward(x, work)
 	if err != nil {
 		return y, err
 	}
-	p1 := yoloMaxPool(y, s.k)
-	p2 := yoloMaxPool(p1, s.k)
-	p3 := yoloMaxPool(p2, s.k)
-	cat, err := yoloConcat(y, p1, p2, p3)
+	p1 := yoloMaxPool(y, s.k, work)
+	p2 := yoloMaxPool(p1, s.k, work)
+	p3 := yoloMaxPool(p2, s.k, work)
+	cat, err := yoloConcat(work, y, p1, p2, p3)
 	if err != nil {
 		return cat, err
 	}
-	return s.cv2.forward(cat)
+	return s.cv2.forward(cat, work)
 }
 
 // yoloMaxPool is a stride-1, "same"-padded k×k max pool. Max is separable,
 // so it runs as a horizontal then a vertical 1-D pass per channel.
-func yoloMaxPool(x yoloTensor, k int) yoloTensor {
-	out := yoloTensor{c: x.c, h: x.h, w: x.w, data: make([]float32, len(x.data))}
+func yoloMaxPool(x yoloTensor, k int, work *yoloWorkspace) yoloTensor {
+	out := yoloTensor{c: x.c, h: x.h, w: x.w, data: work.alloc(len(x.data))}
 	r := k / 2
 	parallelChunks(x.c, func(start, end int) {
 		tmp := make([]float32, x.plane())
@@ -377,9 +403,9 @@ func yoloMaxPool(x yoloTensor, k int) yoloTensor {
 	return out
 }
 
-func yoloUpsample2x(x yoloTensor) yoloTensor {
+func yoloUpsample2x(x yoloTensor, work *yoloWorkspace) yoloTensor {
 	out := yoloTensor{c: x.c, h: 2 * x.h, w: 2 * x.w}
-	out.data = make([]float32, out.c*out.plane())
+	out.data = work.alloc(out.c * out.plane())
 	parallelChunks(x.c, func(start, end int) {
 		for c := start; c < end; c++ {
 			src, dst := x.data[c*x.plane():], out.data[c*out.plane():]
@@ -404,19 +430,32 @@ type yoloAttention struct {
 	heads, keyDim, headDim int
 }
 
-func (a *yoloAttention) forward(x yoloTensor) (yoloTensor, error) {
-	qkv, err := a.qkv.forward(x)
+func (a *yoloAttention) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
+	qkv, err := a.qkv.forward(x, work)
 	if err != nil {
 		return qkv, err
 	}
 	n := x.plane()
 	per := 2*a.keyDim + a.headDim
 	scale := float32(1 / math.Sqrt(float64(a.keyDim)))
-	values := yoloTensor{c: a.heads * a.headDim, h: x.h, w: x.w, data: make([]float32, a.heads*a.headDim*n)}
-	attended := yoloTensor{c: values.c, h: x.h, w: x.w, data: make([]float32, len(values.data))}
+	values := yoloTensor{c: a.heads * a.headDim, h: x.h, w: x.w, data: work.alloc(a.heads * a.headDim * n)}
+	attended := yoloTensor{c: values.c, h: x.h, w: x.w, data: work.alloc(len(values.data))}
 	for h := range a.heads {
 		copy(values.data[h*a.headDim*n:(h+1)*a.headDim*n], qkv.data[(h*per+2*a.keyDim)*n:(h+1)*per*n])
 	}
+	if !a.attendAccelerate(qkv.data, values.data, attended.data, n, scale) {
+		a.attendGo(qkv.data, values.data, attended.data, n, scale)
+	}
+	pe, err := a.pe.forward(values, work)
+	if err != nil {
+		return pe, err
+	}
+	yoloAddInPlace(attended.data, pe.data)
+	return a.proj.forward(attended, work)
+}
+
+func (a *yoloAttention) attendGo(qkv, values, attended []float32, n int, scale float32) {
+	per := 2*a.keyDim + a.headDim
 	// One (head, query) row per work item: scores over all n keys, softmax,
 	// then the value-weighted sum. At YOLO11's P5 resolution n is 400 for a
 	// 640 input, so the n×n score matrix never needs to exist in full.
@@ -424,9 +463,9 @@ func (a *yoloAttention) forward(x yoloTensor) (yoloTensor, error) {
 		scores := make([]float32, n)
 		for item := start; item < end; item++ {
 			h, i := item/n, item%n
-			q := qkv.data[h*per*n:]
-			k := qkv.data[(h*per+a.keyDim)*n:]
-			v := values.data[h*a.headDim*n:]
+			q := qkv[h*per*n:]
+			k := qkv[(h*per+a.keyDim)*n:]
+			v := values[h*a.headDim*n:]
 			largest := yoloAttentionScores(scores, q, k, a.keyDim, n, i, scale)
 			var sum float32
 			for j, s := range scores {
@@ -434,7 +473,7 @@ func (a *yoloAttention) forward(x yoloTensor) (yoloTensor, error) {
 				sum += scores[j]
 			}
 			inv := 1 / sum
-			out := attended.data[h*a.headDim*n:]
+			out := attended[h*a.headDim*n:]
 			for d := range a.headDim {
 				row := v[d*n : (d+1)*n]
 				var acc float32
@@ -445,12 +484,6 @@ func (a *yoloAttention) forward(x yoloTensor) (yoloTensor, error) {
 			}
 		}
 	})
-	pe, err := a.pe.forward(values)
-	if err != nil {
-		return pe, err
-	}
-	yoloAddInPlace(attended.data, pe.data)
-	return a.proj.forward(attended)
 }
 
 // Accumulate each query's scores along contiguous key rows. Every score
@@ -474,13 +507,13 @@ type yoloPSABlock struct {
 	ffn  yoloChain
 }
 
-func (b *yoloPSABlock) forward(x yoloTensor) (yoloTensor, error) {
-	a, err := b.attn.forward(x)
+func (b *yoloPSABlock) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
+	a, err := b.attn.forward(x, work)
 	if err != nil {
 		return a, err
 	}
 	yoloAddInPlace(a.data, x.data)
-	f, err := b.ffn.forward(a)
+	f, err := b.ffn.forward(a, work)
 	if err != nil {
 		return f, err
 	}
@@ -495,21 +528,21 @@ type yoloC2PSA struct {
 	m        []yoloPSABlock
 }
 
-func (c *yoloC2PSA) forward(x yoloTensor) (yoloTensor, error) {
-	y, err := c.cv1.forward(x)
+func (c *yoloC2PSA) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, error) {
+	y, err := c.cv1.forward(x, work)
 	if err != nil {
 		return y, err
 	}
 	half := y.c / 2
 	b := y.channels(half, y.c)
 	for i := range c.m {
-		if b, err = c.m[i].forward(b); err != nil {
+		if b, err = c.m[i].forward(b, work); err != nil {
 			return b, err
 		}
 	}
-	cat, err := yoloConcat(y.channels(0, half), b)
+	cat, err := yoloConcat(work, y.channels(0, half), b)
 	if err != nil {
 		return cat, err
 	}
-	return c.cv2.forward(cat)
+	return c.cv2.forward(cat, work)
 }

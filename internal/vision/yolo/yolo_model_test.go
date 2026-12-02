@@ -127,7 +127,7 @@ func TestYOLOConvMatchesDirectConvolution(t *testing.T) {
 		for i := range x.data {
 			x.data[i] = float32(rng.NormFloat64())
 		}
-		got, err := cv.forward(x)
+		got, err := cv.forward(x, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +208,7 @@ func TestYOLOMaxPoolSame(t *testing.T) {
 		5, 0, 0, 0,
 		0, 0, 9, 0,
 	}}
-	got := yoloMaxPool(x, 3)
+	got := yoloMaxPool(x, 3, nil)
 	want := []float32{5, 5, 4, 4, 5, 9, 9, 9, 5, 9, 9, 9}
 	for i := range want {
 		if got.data[i] != want[i] {
@@ -327,7 +327,7 @@ func TestYOLOAttentionMatchesReference(t *testing.T) {
 	for i := range x.data {
 		x.data[i] = float32(rng.NormFloat64())
 	}
-	got, err := a.forward(x)
+	got, err := a.forward(x, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

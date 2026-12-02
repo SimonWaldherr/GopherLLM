@@ -13,7 +13,7 @@ import (
 func qwenVAEAttentionBeforeReuse(v *qwenImage21VAE, s *qi21VAEWorkspace, x diffusionTensor) diffusionTensor {
 	n := x.h * x.w
 	normalized := diffusionTensor{slices.Clone(x.data), x.c, x.h, x.w}
-	qi21VAENorm(normalized, v.attentionNorm, false)
+	s.normalize(normalized, v.attentionNorm, false)
 	qkv := v.qkv.forward(s, normalized)
 	q, k, values := qkv.data[:x.c*n], qkv.data[x.c*n:2*x.c*n], qkv.data[2*x.c*n:]
 	queries := make([]float32, n*x.c)

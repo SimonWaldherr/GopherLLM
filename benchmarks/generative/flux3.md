@@ -193,6 +193,138 @@ CGO_ENABLED=1 GOMAXPROCS=8 go test ./internal/engine \
   -bench '^BenchmarkVAEAttention' -benchtime=7x -count=1 -benchmem
 ```
 
+## ARM64 Q8_0 row expansion, 2026-12-02
+
+BFL's distilled sampler uses 16 steps without classifier-free guidance. Qwen
+Turbo already uses eight. The CPU profile of the trained FLUX checkpoint
+at 256×256 attributed 30.78 seconds of sampled CPU time (13.1%, across all
+threads) directly to Q8_0 row expansion. FLUX and Qwen use the same FP32
+projection path, so this is a shared hotspot that can be improved at the
+existing step count. [BFL sampler](https://github.com/black-forest-labs/flux-3-image-klein/blob/bfc8889a4497f846416f253a3972a1941ac698b9/src/flux3/pipeline.py)
+· [Qwen implementation](https://github.com/QwenLM/Qwen-Image-2.1).
+
+On ARM64, NEON now widens the 32 signed bytes of each complete Q8_0 block,
+converts them to floats and multiplies by the same binary16 scale in FP32.
+The BLAS calls and workspace sizes remain the same. The unit test covers
+unaligned rows, incomplete blocks, signed zero, nonfinite scales and the
+full signed-byte range. The scalar implementation remains available on
+other architectures.
+
+The distilled Q8_0 checkpoint ran on a 32 GiB M2 Max with Go 1.27.4,
+Accelerate and `GOMAXPROCS=8`. Four fresh processes generated the same
+256×256 teapot at 16 steps with seed 42, in after/before/before/after order.
+The timer covers text encoding, denoising and VAE decoding. It excludes
+opening the model and encoding the PNG. The baseline was `bd59d0a`.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Generation, individual runs | 83.52 s, 83.09 s | 72.14 s, 70.58 s |
+| Generation, median | 83.30 s | 71.36 s |
+| Denoising steps 2–16, median per run | 5.02 s, 4.95 s | 4.16 s, 4.18 s |
+
+Median generation time fell 14.3% in this workload. The runs were serial,
+with two samples per variant and no control of system cache residency or
+background load. The initial CPU profile is separate from this timing
+comparison. All four PNGs have SHA-256
+`fc1724807162f4813cebe3fb80d912d1daed74eebfa31b92696a7dafa67b4b0e`.
+[Qwen projection benchmark](qwen-image21.md#arm64-q8_0-row-expansion-2026-12-02).
+
+## Packed image projection batching, 2026-12-02
+
+The Q8_0 image path on Apple Silicon now uses Accelerate for eligible batches
+from 48 rows. FLUX's 80-row text stream and 96-row image stream at 192×128
+can now share each expanded weight tile across a matrix multiplication.
+An eligible 336-row joint stream at 256×256 also fits into one call. The
+projection limit is 512 rows, subject to the existing 8 MiB input budget.
+The FFN workspace in this comparison stays at 256 rows. Packed weights expand in
+tiles of at most 4 MiB. The sampler, step count and activation precision
+stay the same.
+
+For a synthetic 3072×3072 Q8_0 projection, enabling Accelerate at 80 rows
+reduced the median from 6.31 to 2.48 ms. After this change, increasing the
+projection limit from 256 to 512 rows reduced the 336-row median from
+8.05 to 5.56 ms and the 513-row median from 12.24 to 9.73 ms. Each
+comparison has two serial samples per version and uses Go 1.27.4,
+Accelerate and eight workers on the M2 Max.
+
+The before/after image comparison uses the [teapot prompt](../../docs/generation.md#flux-3-image-klein)
+at 256×256 with seed 42, and a 192×128 lighthouse with seed 1729.
+Both use the same trained distilled Q8_0 checkpoint and 16 steps on the
+32 GiB M2 Max. Each fresh process generated the teapot and then the lighthouse.
+The timer covers generation from text encoding through VAE decoding. Model
+loading and PNG encoding are outside the timer.
+
+| Image | Previous path, samples | Short batches enabled | Short and wide batches enabled | Median time reduction |
+| --- | ---: | ---: | ---: | ---: |
+| Teapot | 76.93 s, 71.76 s | 69.24 s, 69.32 s | 64.02 s, 63.77 s | 14.1% |
+| Lighthouse | 44.63 s, 44.82 s | 36.99 s, 37.77 s | 37.34 s, 36.79 s | 17.1% |
+
+The previous path includes the NEON row expansion above. The previous and
+short-batch runs were interleaved before the two wide-batch runs. All runs
+were serial. Cache residency and system background load were uncontrolled.
+
+The PNGs were byte-identical across repeats of each configuration. Enabling
+wide batches produced the same PNGs as enabling short batches alone. The
+images are opaque. A changed pixel has at least one different RGB channel on
+the 0–255 scale.
+
+| Image | Changed pixels | Maximum RGB channel difference |
+| --- | ---: | ---: |
+| Teapot | 16 / 65,536 | 1 |
+| Lighthouse | 414 / 24,576 | 1 |
+
+![Before and after images with the absolute RGB difference enlarged 64×](flux3-projection-comparison.png)
+
+```sh
+CGO_ENABLED=1 GOMAXPROCS=8 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkFlux3Projection/tokens=(80|336|513)$'
+
+CGO_ENABLED=1 go run ./cmd/image-generate \
+  -model .cache/flux3/klein -width 192 -height 128 -seed 1729 -steps 16 -threads 8 \
+  -prompt 'A linocut print of a white lighthouse on a rocky coast at dusk, navy blue water, burnt orange sky, bold paper texture.' \
+  -out /tmp/flux3-lighthouse.png
+```
+
+## Wider packed FFN slabs, 2026-12-02
+
+The FFN can now process a complete stream in one slab when the Q8_0 up
+projection fits within the existing Apple BLAS input budget and the down
+projection fits into at most two batches. At 256×256 with an 80-token text
+stream, the joint blocks use 336 rows. Each up projection expands its weights
+once per block instead of once for each 168-row tile. The down projection for
+this shape still uses two 168-row batches.
+
+The FFN workspace grows from 18 to 23.625 MiB for this shape. The 2 GiB
+transformer-state guard includes the wider slab. The sampler, token ordering,
+and FP32 activations stay the same.
+
+A synthetic 18,432×3,072 Q8_0 up projection processed 336 rows in
+49.91 ms with two 168-row tiles and 33.67 ms with one 336-row tile
+(32.5% lower median latency). Three samples per variant ran serially on
+the M2 Max with eight workers and 16 iterations per sample.
+
+```sh
+CGO_ENABLED=1 GOMAXPROCS=8 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkFlux3FFNUp$' -benchtime=16x
+```
+
+The trained distilled Q8_0 checkpoint generated the 256×256 teapot at 16
+steps with seed 42. Four fresh processes ran serially in before/after/after/
+before order on the M2 Max with Go 1.27.4 and eight workers. The generation
+timer excludes checkpoint loading and PNG encoding.
+
+| Run | Generation | Median of steps 2–16 |
+| --- | ---: | ---: |
+| Before | 75.03 s | 3.93 s |
+| Wider slab | 59.96 s | 3.37 s |
+| Wider slab | 64.85 s | 3.77 s |
+| Before, background load spike | 140.52 s | 4.00 s |
+
+System load rose sharply during the final baseline, whose first step took
+46.17 seconds. The wall times retain that sample without using it to
+estimate an overall speedup. All four PNGs have SHA-256
+`4ecf6a44743d1e31e09133335869c43261b2dda329b1d69986369c2500d070b5`.
+
 ## Reproduction
 
 Place `dit.py`, `autoencoder.py`, `text_encoder.py` and `sampling.py` from the
@@ -207,6 +339,14 @@ CGO_ENABLED=0 go test ./internal/engine -run 'TestFlux3|TestOpenImageModel' -cou
 go test -race ./internal/engine ./server -run 'TestFlux3|TestOpenImageModel|TestQwenImage21|TestImage' -count=1
 python -m unittest discover -s scripts -p 'test_download_*.py'
 node --test server/web_ui/images_test.cjs
+```
+
+For a complete image benchmark with loading and PNG encoding outside the timer,
+use the distilled Q8_0 directory:
+
+```sh
+CGO_ENABLED=1 GOPHERLLM_FLUX3_MODEL="$PWD/.cache/flux3/klein" GOMAXPROCS=8 \
+  go test ./internal/engine -run '^$' -bench '^BenchmarkFlux3Generate$' -benchtime=1x
 ```
 
 To reproduce the pretrained test, obtain model access and authenticate locally,

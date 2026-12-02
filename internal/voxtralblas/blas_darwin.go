@@ -36,6 +36,35 @@ static void voxtral_softmax(float *row, int count) {
  for(int j=0;j<count;j++)row[j]/=sum;
 }
 
+static void channel_bias_silu(int rows, int n, const float *bias, float *out) {
+ float temp[1024], one = 1;
+ for (int r = 0; r < rows; r++) {
+  float *row = out + (size_t)r * n;
+  for (int first = 0; first < n; first += 1024) {
+   int count = n - first < 1024 ? n - first : 1024;
+   float *chunk = row + first;
+   vDSP_vsadd(chunk, 1, bias + r, chunk, 1, count);
+   vDSP_vneg(chunk, 1, temp, 1, count);
+   vvexpf(temp, temp, &count);
+   vDSP_vsadd(temp, 1, &one, temp, 1, count);
+   vDSP_svdiv(&one, temp, 1, temp, 1, count);
+   vDSP_vmul(chunk, 1, temp, 1, chunk, 1, count);
+  }
+ }
+}
+
+static void spatial_attention_chw(int n, int keys, int values, int tile, float scale,
+ const float *q, const float *k, const float *v, float *scores, float *out) {
+ for (int first = 0; first < n; first += tile) {
+  int rows = n - first < tile ? n - first : tile;
+  cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, rows, n, keys,
+   scale, q + first, n, k, n, 0, scores, n);
+  for (int r = 0; r < rows; r++) voxtral_softmax(scores + (size_t)r * n, n);
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, values, rows, n,
+   1, v, n, scores, n, 0, out + first, n);
+ }
+}
+
 static void voxtral_attention_worker(void *context, size_t worker) {
  voxtral_attention_job *job=(voxtral_attention_job *)context;
  int n=job->n,total=job->total,heads=job->heads,dim=job->dim;
@@ -80,6 +109,21 @@ func Mul(n, rows, cols int, w, x, out []float32) {
 // patch columns), as opposed to Mul's weight-transposed layout.
 func GemmNN(m, n, k int, a, b, c []float32) {
 	C.voxtral_gemm_nn(C.int(m), C.int(n), C.int(k), (*C.float)(unsafe.Pointer(&a[0])), (*C.float)(unsafe.Pointer(&b[0])), (*C.float)(unsafe.Pointer(&c[0])))
+}
+
+// BiasSiLUCHW applies a bias per channel plane and SiLU in place. The caller
+// supplies len(bias) contiguous planes of n values each.
+func BiasSiLUCHW(n int, bias, out []float32) {
+	C.channel_bias_silu(C.int(len(bias)), C.int(n), (*C.float)(unsafe.Pointer(&bias[0])), (*C.float)(unsafe.Pointer(&out[0])))
+}
+
+// SpatialAttentionCHW computes one unmasked head over channel-major maps
+// Q[keyDim,n], K[keyDim,n], V[valueDim,n] and out[valueDim,n]. Caller
+// supplies disjoint output and tile*n floats for the temporary score rows.
+func SpatialAttentionCHW(n, keyDim, valueDim, tile int, scale float32, q, k, v, scores, out []float32) {
+	C.spatial_attention_chw(C.int(n), C.int(keyDim), C.int(valueDim), C.int(tile), C.float(scale),
+		(*C.float)(unsafe.Pointer(&q[0])), (*C.float)(unsafe.Pointer(&k[0])), (*C.float)(unsafe.Pointer(&v[0])),
+		(*C.float)(unsafe.Pointer(&scores[0])), (*C.float)(unsafe.Pointer(&out[0])))
 }
 
 // stride is the per-head element stride within k/v (>= total); it lets a

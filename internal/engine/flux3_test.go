@@ -137,6 +137,41 @@ func TestFlux3CompactSwiGLU(t *testing.T) {
 	}
 }
 
+func TestFlux3WideFFNScratch(t *testing.T) {
+	packed := flux3Block{mlpIn: Weight{Type: GGMLTypeQ8_0}, mlpOut: Weight{Type: GGMLTypeQ8_0}}
+	for _, tc := range []struct {
+		name       string
+		imageWidth int
+		textRows   int
+		image      []flux3Block
+		text       []flux3Block
+		joint      []flux3Block
+		wantWide   int
+	}{
+		{name: "joint", imageWidth: 16, textRows: 80, joint: []flux3Block{packed}, wantWide: 336},
+		{name: "image stream", imageWidth: 22, textRows: 160, image: []flux3Block{packed}, wantWide: 352},
+		{name: "text stream", imageWidth: 16, textRows: 320, text: []flux3Block{packed}, wantWide: 320},
+		{name: "third down projection", imageWidth: 25, textRows: 80, joint: []flux3Block{packed}},
+		{name: "nonpacked", imageWidth: 16, textRows: 80, joint: []flux3Block{{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := flux3Transformer{dim: 3072, hidden: 9216, headDim: 128, contextDim: 1,
+				early: [2][]flux3Block{tc.image, tc.text}, single: tc.joint}
+			s, err := m.newState(make([]float32, tc.textRows), 16, tc.imageWidth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := qi21TokenTile
+			if hasApplePrefillBLAS && tc.wantWide != 0 {
+				want = tc.wantWide
+			}
+			if s.ffnRows != want {
+				t.Fatalf("FFN scratch covers %d rows, want %d", s.ffnRows, want)
+			}
+		})
+	}
+}
+
 func TestFlux3Reference(t *testing.T) {
 	m, source, ref, _ := flux3Fixture(t)
 	read := func(name string, shape ...int) []float32 {

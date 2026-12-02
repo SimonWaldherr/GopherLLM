@@ -131,10 +131,22 @@ func newFlux3Transformer(ctx context.Context, s *qi21Weights) (*flux3Transformer
 type flux3State struct {
 	model                               *flux3Transformer
 	imageTokens, textTokens             int
+	ffnRows                             int
 	text, cosine, sine                  []float32
 	textProjection                      []float32
 	x, norm, q, k, v, attn, mlp, scores []float32
 	velocity                            []float32
+}
+
+// A wider FFN slab lets the packed up projection expand its weights once.
+// The down projection can still split the slab within its input budget.
+func (m *flux3Transformer) wideFFN(rows int) bool {
+	return hasApplePrefillBLAS && rows > qi21TokenTile && rows <= imageQ8ProjectionTile &&
+		rows <= prefillBLASInputElements/m.dim && (rows+1)/2 <= prefillBLASInputElements/m.hidden
+}
+
+func (b *flux3Block) packedFFN() bool {
+	return b.mlpIn.Type == GGMLTypeQ8_0 && b.mlpOut.Type == GGMLTypeQ8_0
 }
 
 func (m *flux3Transformer) newState(text []float32, h, w int) (*flux3State, error) {
@@ -143,8 +155,23 @@ func (m *flux3Transformer) newState(text []float32, h, w int) (*flux3State, erro
 	}
 	tokens := len(text) / m.contextDim
 	n := h*w + tokens
+	ffnRows := min(n, qi21TokenTile)
+	for _, stream := range []struct {
+		rows   int
+		blocks []flux3Block
+	}{{h * w, m.early[0]}, {tokens, m.early[1]}, {n, m.single}} {
+		if stream.rows <= ffnRows || !m.wideFFN(stream.rows) {
+			continue
+		}
+		for i := range stream.blocks {
+			if stream.blocks[i].packedFFN() {
+				ffnRows = stream.rows
+				break
+			}
+		}
+	}
 	// Six full-width slabs, RoPE, prompt projection and a tiled FFN.
-	bytes := uint64(6*n*m.dim+n*m.headDim+tokens*m.dim+len(text)+2*min(n, qi21TokenTile)*m.hidden+h*w*128)*4 + 32<<20
+	bytes := uint64(6*n*m.dim+n*m.headDim+tokens*m.dim+len(text)+2*ffnRows*m.hidden+h*w*128)*4 + 32<<20
 	if bytes > 2<<30 {
 		return nil, errors.New("flux3: transformer workspace exceeds 2 GiB; reduce dimensions or prompt length")
 	}
@@ -153,7 +180,7 @@ func (m *flux3Transformer) newState(text []float32, h, w int) (*flux3State, erro
 			return nil, errors.New("flux3: non-finite conditioning")
 		}
 	}
-	s := &flux3State{model: m, imageTokens: h * w, textTokens: tokens, text: text}
+	s := &flux3State{model: m, imageTokens: h * w, textTokens: tokens, ffnRows: ffnRows, text: text}
 	s.cosine, s.sine = flux3RoPE(h, w, tokens, m.headDim)
 	return s, nil
 }
@@ -275,8 +302,12 @@ func (s *flux3State) block(ctx context.Context, b *flux3Block, begin, end int, m
 	if err := qi21Project(ctx, b.out, attn, projected); err != nil {
 		return err
 	}
+	wideFFN := b.packedFFN() && m.wideFFN(n)
 	for first := 0; first < n; {
 		count := qi21BatchRows(n-first, d)
+		if wideFFN {
+			count = n
+		}
 		combined := s.mlp[:count*2*m.hidden]
 		if err := qi21Project(ctx, b.mlpIn, norm[first*d:(first+count)*d], combined); err != nil {
 			return err
@@ -315,7 +346,7 @@ func (s *flux3State) predict(ctx context.Context, latents []float32, t, next flo
 	for _, p := range []*[]float32{&s.x, &s.norm, &s.q, &s.k, &s.v, &s.attn} {
 		ensureLenNoClear(p, n*d)
 	}
-	ensureLenNoClear(&s.mlp, min(n, qi21TokenTile)*2*m.hidden)
+	ensureLenNoClear(&s.mlp, s.ffnRows*2*m.hidden)
 	ensureLenNoClear(&s.velocity, len(latents))
 	if err := qi21Project(ctx, m.image, latents, s.x[:s.imageTokens*d]); err != nil {
 		return nil, err

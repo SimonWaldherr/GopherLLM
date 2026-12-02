@@ -107,24 +107,30 @@ func qi21NewTransformer(ctx context.Context, source qi21WeightSource, cfg qi21Tr
 }
 
 const qi21TokenTile = 256
+const imageQ8ProjectionTile = 512
+const imageQ8BLASMinTokens = 48
 
 // Balance the remaining rows when every block can stay on the packed BLAS
 // path. For example, 288 rows become 144+144 instead of 256+32. If the input
 // budget cannot accommodate that, preserve full blocks and a small tail.
 func qi21BatchRows(rows, cols int) int {
-	limit := min(qi21TokenTile, max(1, prefillBLASInputElements/cols))
+	return imageBatchRows(rows, cols, qi21TokenTile, prefillBLASPackedMinTokens)
+}
+
+func imageBatchRows(rows, cols, tile, packedMinTokens int) int {
+	limit := min(tile, max(1, prefillBLASInputElements/cols))
 	if rows <= limit {
 		return rows
 	}
 	blocks := (rows-1)/limit + 1
-	if rows/blocks >= prefillBLASPackedMinTokens {
+	if rows/blocks >= packedMinTokens {
 		return (rows-1)/blocks + 1
 	}
 	return limit
 }
 
 type imageProjectionRows struct {
-	in, out [qi21TokenTile][]float32
+	in, out [imageQ8ProjectionTile][]float32
 }
 
 var imageProjectionRowsPool = sync.Pool{New: func() any { return new(imageProjectionRows) }}
@@ -136,26 +142,36 @@ func qi21Project(ctx context.Context, w Weight, input, output []float32) error {
 		return errors.New("qwen image: invalid projection shape")
 	}
 	views := imageProjectionRowsPool.Get().(*imageProjectionRows)
+	used := 0
 	defer func() {
 		// Parallel GEMM workers finish before returning. Drop every view so
 		// the pool cannot keep a prompt or image workspace alive afterward.
-		clear(views.in[:])
-		clear(views.out[:])
+		clear(views.in[:used])
+		clear(views.out[:used])
 		imageProjectionRowsPool.Put(views)
 	}()
+	tile, packedMinTokens := qi21TokenTile, prefillBLASPackedMinTokens
+	if hasApplePrefillBLAS && w.Type == GGMLTypeQ8_0 && w.Rows >= 32 && w.Cols >= 64 {
+		// The NEON Q8_0 expansion can amortize a GEMM even on batches the
+		// size of one FLUX text stream (80 rows) or a short image tile.
+		// Larger batches reuse each expansion across more rows inside the
+		// same BLAS workspace bounds and feed-forward slab sizes.
+		tile, packedMinTokens = imageQ8ProjectionTile, imageQ8BLASMinTokens
+	}
 	rows := len(input) / w.Cols
 	for first := 0; first < rows; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		n := qi21BatchRows(rows-first, w.Cols)
+		n := imageBatchRows(rows-first, w.Cols, tile, packedMinTokens)
+		used = max(used, n)
 		in := input[first*w.Cols : (first+n)*w.Cols]
 		out := output[first*w.Rows : (first+n)*w.Rows]
 		for i := 0; i < n; i++ {
 			views.in[i] = in[i*w.Cols : (i+1)*w.Cols]
 			views.out[i] = out[i*w.Rows : (i+1)*w.Rows]
 		}
-		matvecBatchWithQ8AndSlabs(w, views.in[:n], views.out[:n], false, in, out)
+		matvecBatchDispatch(w, views.in[:n], views.out[:n], false, in, out, packedMinTokens)
 		first += n
 	}
 	return nil

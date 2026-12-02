@@ -2,6 +2,9 @@ package engine
 
 import (
 	"math"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -415,6 +418,192 @@ func TestEmbedBERTParallelAttentionMatchesSequential(t *testing.T) {
 		if d := math.Abs(float64(got.Embedding[i] - want.Embedding[i])); d > 1e-5 {
 			t.Fatalf("value %d: batched=%v sequential=%v", i, got.Embedding[i], want.Embedding[i])
 		}
+	}
+}
+
+func TestBERTAttentionBLASMatchesGo(t *testing.T) {
+	if !hasBERTAttentionBLAS {
+		t.Skip("Accelerate unavailable")
+	}
+	setPerformanceThreads(t, 3)
+	split, err := RunnerFromGGUFBytes(buildTinyBERTGGUFWithArch("nomic-bert"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer split.Close()
+	fused, err := RunnerFromGGUFBytes(buildTinyBERTGGUFWithFusedQKV("nomic-bert"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fused.Close()
+	const n = 257 // Exercise a partial score tile after crossing the threshold.
+	tokens := make([]uint32, n)
+	for i := range tokens {
+		tokens[i] = uint32(3 + i%6)
+	}
+	mixed := split.bert
+	mixed.Layers = []BERTLayerWeights{fused.bert.Layers[0], split.bert.Layers[0]}
+	twoSplit := split.bert
+	twoSplit.Layers = []BERTLayerWeights{split.bert.Layers[0], split.bert.Layers[0]}
+	for _, shape := range []struct {
+		name        string
+		model, pure BERTWeights
+	}{
+		{"split", split.bert, split.bert},
+		{"fused", fused.bert, split.bert},
+		{"mixed", mixed, twoSplit},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			config := split.config
+			config.NLayers = len(shape.model.Layers)
+			want, err := embedBERTWithMatvec(config, shape.pure, tokens, matvecBERTSequential)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scratch := bertEmbeddingScratch{AttentionScoresFlat: make([]float32, 0, bertAttentionBLASScoreFloats+1)}
+			got, err := embedBERTGraph(config, shape.model, tokens, matvecBERTBatch, matvecBERTBatch2, &scratch, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(scratch.Attention) != n || len(scratch.AttentionScoresFlat) < 128*n ||
+				cap(scratch.AttentionScoresFlat) > bertAttentionBLASScoreFloats {
+				t.Fatal("missing or oversized Accelerate attention scratch")
+			}
+			assertBERTEmbeddingParity(t, got, want, 1e-5)
+			reused, err := embedBERTGraph(config, shape.model, tokens[:128], matvecBERTBatch, matvecBERTBatch2, &scratch, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cold, err := embedBERTWithMatvec(config, shape.pure, tokens[:128], matvecBERTSequential)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertBERTEmbeddingParity(t, reused, cold, 1e-5)
+		})
+	}
+}
+
+func TestBERTAttentionBLASDeclinesNonFiniteOutputs(t *testing.T) {
+	if !hasBERTAttentionBLAS {
+		t.Skip("Accelerate unavailable")
+	}
+	const n, heads, dim = 128, 2, 2
+	const width = heads * dim
+	q, k, v := make([]float32, n*width), make([]float32, n*width), make([]float32, n*width)
+	qkv, out := make([]float32, n*3*width), make([]float32, n*width)
+	for i := range n {
+		q[i*width], k[i*width], v[i*width] = math.MaxFloat32, math.MaxFloat32, 1
+		qkv[(3*i)*width], qkv[(3*i+1)*width], qkv[(3*i+2)*width] = math.MaxFloat32, math.MaxFloat32, 1
+	}
+	var scores []float32
+	if attendBERTBLAS(n, heads, dim, q, k, v, nil, out, &scores) {
+		t.Fatal("split attention accepted overflowed scores")
+	}
+	if attendBERTBLAS(n, heads, dim, nil, nil, nil, qkv, out, &scores) {
+		t.Fatal("fused attention accepted overflowed scores")
+	}
+	for i := range n {
+		if q[i*width] != math.MaxFloat32 || qkv[3*i*width] != math.MaxFloat32 {
+			t.Fatal("Accelerate modified the original query required by the Go fallback")
+		}
+	}
+}
+
+func TestBERTAttentionFallsBackWhenProjectionReplacesRows(t *testing.T) {
+	if !hasBERTAttentionBLAS {
+		t.Skip("Accelerate unavailable")
+	}
+	setPerformanceThreads(t, 3)
+	r, err := RunnerFromGGUFBytes(buildTinyBERTGGUFWithArch("nomic-bert"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	tokens := make([]uint32, 129)
+	for i := range tokens {
+		tokens[i] = uint32(3 + i%6)
+	}
+	want, err := embedBERTWithMatvec(r.config, r.bert, tokens, matvecBERTSequential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scratch bertEmbeddingScratch
+	detached := false
+	replaceQueries := func(w Weight, xs, outs [][]float32, input, output []float32) {
+		matvecBERTBatch(w, xs, outs, input, output)
+		if len(output) != 0 && &output[0] == &scratch.QFlat[0] {
+			detached = true
+			for i, row := range outs {
+				outs[i] = slices.Clone(row)
+				clear(row)
+			}
+		}
+	}
+	got, err := embedBERTGraph(r.config, r.bert, tokens, replaceQueries, nil, &scratch, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !detached || len(scratch.AttentionScoresFlat) == 0 || len(scratch.AttentionScoresFlat) >= 128*len(tokens) {
+		t.Fatal("expected per-worker Go score buffers after replacing query rows")
+	}
+	assertBERTEmbeddingParity(t, got, want, 1e-5)
+}
+
+func assertBERTEmbeddingParity(t *testing.T, got, want EmbeddingResult, tolerance float64) {
+	t.Helper()
+	if got.TokenCount != want.TokenCount || len(got.Embedding) != len(want.Embedding) {
+		t.Fatalf("embedding shape differs: got %d × %d, want %d × %d", got.TokenCount, len(got.Embedding), want.TokenCount, len(want.Embedding))
+	}
+	var delta, dot, aa, bb float64
+	for i, value := range got.Embedding {
+		a, b := float64(value), float64(want.Embedding[i])
+		delta = max(delta, math.Abs(a-b))
+		dot += a * b
+		aa += a * a
+		bb += b * b
+	}
+	cosine := dot / math.Sqrt(aa*bb)
+	if !(delta <= tolerance) || !(cosine >= 1-1e-8) {
+		t.Fatalf("embedding changed beyond tolerance: max delta %g, cosine %.12f", delta, cosine)
+	}
+	t.Logf("%d tokens: max delta %.8g, cosine %.12f", got.TokenCount, delta, cosine)
+}
+
+func TestBERTCheckpointAcceleratedParity(t *testing.T) {
+	path := os.Getenv("GOPHERLLM_BENCH_EMBED_MODEL")
+	if path == "" {
+		t.Skip("set GOPHERLLM_BENCH_EMBED_MODEL to a BERT or Nomic-BERT GGUF")
+	}
+	r, _, err := RunnerFromPath(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.kind != loadedBERT {
+		t.Fatalf("expected BERT, got architecture %q", r.config.Arch)
+	}
+	for _, units := range []int{1, 16, 44, 120} {
+		prompt := strings.Repeat("semantic retrieval benchmark ", units)
+		tokens := r.tok.Encode(prompt)
+		if r.config.MaxSeqLen > 0 && len(tokens) > r.config.MaxSeqLen {
+			continue
+		}
+		matvec, paired := bertBatchMatvec(matvecBERTBatch), bertBatchMatvec2(matvecBERTBatch2)
+		if bertPreferFloatBatch(r.config, r.bert, len(tokens)) {
+			matvec, paired = matvecBERTBatchNoQ8, matvecBERTBatch2NoQ8
+		}
+		previous := func(w Weight, xs, outs [][]float32, _, _ []float32) {
+			matvec(w, xs, outs, nil, nil)
+		}
+		want, err := embedBERTGraph(r.config, r.bert, tokens, previous, paired, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.Embed(prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertBERTEmbeddingParity(t, got, want, 1e-5)
 	}
 }
 

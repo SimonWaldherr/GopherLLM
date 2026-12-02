@@ -115,9 +115,8 @@ type yoloLayer struct {
 	block yoloBlock // C2f/C3k2, SPPF, C2PSA
 }
 
-// YOLOModel is a loaded YOLO detection network. It is immutable after
-// loading and safe for concurrent use: every forward pass allocates its own
-// activations.
+// YOLOModel is a loaded YOLO detection network. It is safe for concurrent
+// inference: each forward pass owns its activation workspace.
 type YOLOModel struct {
 	// Version is "yolov8" or "yolo11".
 	Version string
@@ -133,6 +132,7 @@ type YOLOModel struct {
 	layers         []yoloLayer
 	regMax         int
 	boxes, classes [3]yoloChain
+	workspace      chan *yoloWorkspace
 }
 
 // yoloStrides are the three detection levels' downsampling factors (P3-P5).
@@ -317,7 +317,7 @@ func yoloPickleClassNames(model *pickleObject, classes int) []string {
 }
 
 func loadYOLO(src yoloWeightSource) (*YOLOModel, error) {
-	m := &YOLOModel{}
+	m := &YOLOModel{workspace: make(chan *yoloWorkspace, 1)}
 	var specs []yoloLayerSpec
 	switch {
 	case src.has("10.m.0.attn.qkv.conv.weight"):
@@ -582,7 +582,22 @@ func (m *YOLOModel) Forward(input YOLOImage) (output []float32, rows, cols int, 
 	if len(input.Pixels) != 3*input.Width*input.Height {
 		return nil, 0, 0, fmt.Errorf("%s forward: %d pixels for a %dx%d RGB input", m.Version, len(input.Pixels), input.Width, input.Height)
 	}
-	levels, err := m.features(yoloTensor{c: 3, h: input.Height, w: input.Width, data: input.Pixels})
+	var work *yoloWorkspace
+	select {
+	case work = <-m.workspace:
+	default:
+		work = new(yoloWorkspace)
+	}
+	defer func() {
+		work.finishLayer(nil)
+		// Retain at most one idle workspace. Contending inference calls
+		// always have their own buffers and never wait for the cache.
+		select {
+		case m.workspace <- work:
+		default:
+		}
+	}()
+	levels, err := m.features(yoloTensor{c: 3, h: input.Height, w: input.Width, data: input.Pixels}, work)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("%s forward: %w", m.Version, err)
 	}
@@ -594,25 +609,25 @@ func (m *YOLOModel) Forward(input YOLOImage) (output []float32, rows, cols int, 
 	output = make([]float32, rows*cols)
 	offset := 0
 	for i, x := range levels {
-		box, err := m.boxes[i].forward(x)
+		box, err := m.boxes[i].forward(x, work)
 		if err != nil {
 			return nil, 0, 0, fmt.Errorf("%s forward: box head %d: %w", m.Version, i, err)
 		}
-		cls, err := m.classes[i].forward(x)
+		cls, err := m.classes[i].forward(x, work)
 		if err != nil {
 			return nil, 0, 0, fmt.Errorf("%s forward: class head %d: %w", m.Version, i, err)
 		}
 		m.decodeLevel(box, cls, yoloStrides[i], output, offset, cols)
+		work.finishLayer(nil)
+		work.recycle(x.data)
 		offset += x.plane()
 	}
 	return output, rows, cols, nil
 }
 
 // features runs every layer before Detect and returns the three feature
-// maps Detect reads. A layer's output is dropped as soon as nothing later
-// refers to it, which keeps peak memory near the largest few activations
-// instead of the sum of all of them.
-func (m *YOLOModel) features(x yoloTensor) ([3]yoloTensor, error) {
+// maps Detect reads. A layer's output can be recycled after its last consumer.
+func (m *YOLOModel) features(x yoloTensor, work *yoloWorkspace) ([3]yoloTensor, error) {
 	var levels [3]yoloTensor
 	lastUse := make([]int, len(m.layers))
 	maxInputs := 0
@@ -645,13 +660,13 @@ func (m *YOLOModel) features(x yoloTensor) ([3]yoloTensor, error) {
 		var err error
 		switch layer.spec.op {
 		case yoloOpConv:
-			out, err = layer.conv.forward(inputs[0])
+			out, err = layer.conv.forward(inputs[0], work)
 		case yoloOpC2f, yoloOpSPPF, yoloOpC2PSA:
-			out, err = layer.block.forward(inputs[0])
+			out, err = layer.block.forward(inputs[0], work)
 		case yoloOpUpsample:
-			out = yoloUpsample2x(inputs[0])
+			out = yoloUpsample2x(inputs[0], work)
 		case yoloOpConcat:
-			out, err = yoloConcat(inputs...)
+			out, err = yoloConcat(work, inputs...)
 		case yoloOpDetect:
 			copy(levels[:], inputs)
 			return levels, nil
@@ -660,9 +675,11 @@ func (m *YOLOModel) features(x yoloTensor) ([3]yoloTensor, error) {
 			return levels, fmt.Errorf("layer %d: %w", i, err)
 		}
 		clear(inputStorage)
+		work.finishLayer(out.data)
 		outputs[i] = out
 		for f := range i {
 			if lastUse[f] == i {
+				work.recycle(outputs[f].data)
 				outputs[f] = yoloTensor{}
 			}
 		}

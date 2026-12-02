@@ -4,14 +4,16 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"sync"
 	"testing"
 
+	"github.com/SimonWaldherr/GopherLLM/internal/numeric"
 	"github.com/SimonWaldherr/GopherLLM/internal/yolotest"
 )
 
 func TestYOLOIm2colOverwritesPadding(t *testing.T) {
-	for _, shape := range [][2]int{{1, 1}, {2, 3}, {7, 9}} {
+	for _, shape := range [][2]int{{1, 1}, {1, 9}, {7, 1}, {2, 3}, {7, 9}} {
 		for _, k := range []int{1, 3, 5} {
 			for _, stride := range []int{1, 2, 3} {
 				t.Run(fmt.Sprintf("%dx%d/k%d/s%d", shape[0], shape[1], k, stride), func(t *testing.T) {
@@ -117,9 +119,63 @@ func TestYOLOAttentionScoresPreserveAccumulationOrder(t *testing.T) {
 	}
 }
 
+func TestYOLOSpatialAttentionAccelerate(t *testing.T) {
+	for _, n := range []int{64, 129, 400, 1025} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			t.Parallel()
+			a := yoloAttention{heads: 2, keyDim: 17, headDim: 24}
+			qkv := make([]float32, a.heads*(2*a.keyDim+a.headDim)*n)
+			rng := rand.New(rand.NewSource(23))
+			for i := range qkv {
+				qkv[i] = rng.Float32()*4 - 2
+			}
+			values := make([]float32, a.heads*a.headDim*n)
+			for i := range values {
+				values[i] = rng.Float32()*4 - 2
+			}
+			scale := float32(1 / math.Sqrt(float64(a.keyDim)))
+			got, want := make([]float32, len(values)), make([]float32, len(values))
+			for i := range got {
+				got[i] = float32(math.NaN())
+			}
+			if !a.attendAccelerate(qkv, values, got, n, scale) {
+				t.Skip("Accelerate unavailable")
+			}
+			a.attendGo(qkv, values, want, n, scale)
+			for i, value := range got {
+				if delta := math.Abs(float64(value - want[i])); !(delta <= 2e-6) {
+					t.Fatalf("output %d = %g, want %g (error %g)", i, value, want[i], delta)
+				}
+			}
+		})
+	}
+}
+
+func TestYOLOBiasSiLUAccelerate(t *testing.T) {
+	const n = 2051
+	bias := []float32{0, -0.5, 1.25}
+	got, want := make([]float32, n*len(bias)), make([]float32, n*len(bias))
+	for row, b := range bias {
+		for i := range n {
+			x := float32((i*37)%1401-700) / 7
+			got[row*n+i] = x
+			x += b
+			want[row*n+i] = x * numeric.SigmoidF32(x)
+		}
+	}
+	if !yoloBiasSiLUAccelerate(n, bias, got) {
+		t.Skip("Accelerate unavailable")
+	}
+	for i, value := range got {
+		if delta := math.Abs(float64(value - want[i])); !(delta <= 2e-6*max(1, math.Abs(float64(want[i])))) {
+			t.Fatalf("output %d = %g, want %g (error %g)", i, value, want[i], delta)
+		}
+	}
+}
+
 func TestYOLOUpsampleDuplicatesPixels(t *testing.T) {
 	x := benchmarkYOLOTensor(3, 2, 5)
-	got := yoloUpsample2x(x)
+	got := yoloUpsample2x(x, nil)
 	for c := range got.c {
 		for y := range got.h {
 			for xx := range got.w {
@@ -132,6 +188,27 @@ func TestYOLOUpsampleDuplicatesPixels(t *testing.T) {
 	}
 }
 
+func TestYOLOWorkspaceRecyclesDeadActivations(t *testing.T) {
+	var work yoloWorkspace
+	dead := work.alloc(yoloMinReusableFloats)
+	kept := work.alloc(yoloMinReusableFloats)
+	kept[0] = 123
+	work.finishLayer(kept)
+	reused := work.alloc(yoloMinReusableFloats)
+	if &reused[0] != &dead[0] || &reused[0] == &kept[0] {
+		t.Fatal("recycled an activation with a live output")
+	}
+	reused[0] = 456
+	if kept[0] != 123 {
+		t.Fatal("overwrote the layer output")
+	}
+	work.finishLayer(nil)
+	work.recycle(kept)
+	if work.freeFloats != 2*yoloMinReusableFloats || len(work.current) != 0 {
+		t.Fatal("workspace did not account for both reusable buffers")
+	}
+}
+
 func TestYOLOSharedScratchConcurrentForward(t *testing.T) {
 	m, err := LoadYOLOSafetensors(yolotest.V8().Safetensors(yoloUltralyticsNames))
 	if err != nil {
@@ -139,15 +216,17 @@ func TestYOLOSharedScratchConcurrentForward(t *testing.T) {
 	}
 	inputs := make([]YOLOImage, 2)
 	want := make([][]float32, len(inputs))
+	results := make([][]float32, len(inputs))
 	for i, size := range []int{32, 64} {
 		inputs[i], err = PrepareYOLOImage(yoloSynthImage(), YOLOConfig{InputWidth: size, InputHeight: size})
 		if err != nil {
 			t.Fatal(err)
 		}
-		want[i], _, _, err = m.Forward(inputs[i])
+		results[i], _, _, err = m.Forward(inputs[i])
 		if err != nil {
 			t.Fatal(err)
 		}
+		want[i] = slices.Clone(results[i])
 	}
 	var wg sync.WaitGroup
 	for worker := range 4 {
@@ -171,4 +250,9 @@ func TestYOLOSharedScratchConcurrentForward(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	for i := range results {
+		if !slices.Equal(results[i], want[i]) {
+			t.Fatalf("later inference changed the output for input %d", i)
+		}
+	}
 }

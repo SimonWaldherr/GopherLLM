@@ -65,11 +65,12 @@ func DequantRowQ8_0(row []byte, cols int) []float32 {
 // DequantRowQ8_0Into is the allocation-free Q8_0 decoder used by batched
 // prefill, where one decoded weight row is shared across many prompt tokens.
 func DequantRowQ8_0Into(row []byte, cols int, out []float32) {
-	for b := range cols / 32 {
+	blocks := min(cols/32, len(row)/34)
+	if blocks > 0 && blocks <= len(out)/32 && dequantQ8_0SIMD(row, out, blocks) {
+		return
+	}
+	for b := range blocks {
 		base := b * 34
-		if base+34 > len(row) {
-			break
-		}
 		scale := F16ToF32(binaryLE16(row[base:]))
 		for i := range 32 {
 			out[b*32+i] = scale * float32(int8(row[base+2+i]))

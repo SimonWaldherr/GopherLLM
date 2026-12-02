@@ -29,7 +29,7 @@ func qi21VAENormReference(x diffusionTensor, gamma []float32, activate bool) {
 }
 
 func TestQwenImage21VAENormMatchesReference(t *testing.T) {
-	for _, shape := range [][3]int{{3, 2, 3}, {32, 1, 255}, {64, 1, 256}, {256, 17, 19}} {
+	for _, shape := range [][3]int{{3, 2, 3}, {32, 1, 255}, {64, 1, 256}, {256, 17, 19}, {256, 33, 33}} {
 		for _, activate := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%dx%dx%d/activate=%t", shape[0], shape[1], shape[2], activate), func(t *testing.T) {
 				c, h, w := shape[0], shape[1], shape[2]
@@ -42,7 +42,12 @@ func TestQwenImage21VAENormMatchesReference(t *testing.T) {
 				gamma := benchFloatSlice(c)
 				want := diffusionTensor{slices.Clone(x.data), c, h, w}
 				qi21VAENormReference(want, gamma, activate)
-				qi21VAENorm(x, gamma, activate)
+				setPerformanceThreads(t, 3)
+				var work qi21VAEWorkspace
+				work.normalize(x, gamma, activate)
+				if work.norm.x.data != nil || work.norm.gamma != nil {
+					t.Fatal("normalization retained tensor views")
+				}
 				for i, value := range x.data {
 					if math.Float32bits(value) != math.Float32bits(want.data[i]) {
 						t.Fatalf("element %d: %.9g, want %.9g", i, value, want.data[i])
@@ -66,7 +71,8 @@ func TestQwenImage21VAENormSpecialValues(t *testing.T) {
 			want := diffusionTensor{slices.Clone(input[:]), 2, 1, 1}
 			gamma := []float32{1, 1}
 			qi21VAENormReference(want, gamma, activate)
-			qi21VAENorm(x, gamma, activate)
+			var work qi21VAEWorkspace
+			work.normalize(x, gamma, activate)
 			for i, value := range x.data {
 				if math.IsNaN(float64(value)) && math.IsNaN(float64(want.data[i])) {
 					continue
@@ -90,6 +96,7 @@ func BenchmarkQwenImage21VAENorm(b *testing.B) {
 				source := benchFloatSlice(c * h * w)
 				x := diffusionTensor{make([]float32, len(source)), c, h, w}
 				gamma := benchFloatSlice(c)
+				var work qi21VAEWorkspace
 				reference, tiled := make([]int64, b.N), make([]int64, b.N)
 				measure := func(run func(diffusionTensor, []float32, bool)) int64 {
 					start := time.Now()
@@ -102,9 +109,9 @@ func BenchmarkQwenImage21VAENorm(b *testing.B) {
 				for i := range b.N {
 					if i%2 == 0 {
 						reference[i] = measure(qi21VAENormReference)
-						tiled[i] = measure(qi21VAENorm)
+						tiled[i] = measure(work.normalize)
 					} else {
-						tiled[i] = measure(qi21VAENorm)
+						tiled[i] = measure(work.normalize)
 						reference[i] = measure(qi21VAENormReference)
 					}
 				}

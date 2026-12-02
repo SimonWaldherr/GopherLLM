@@ -116,6 +116,46 @@ func TestDiffusionDownsamplePadding(t *testing.T) {
 	}
 }
 
+func TestDiffusionSamePadding(t *testing.T) {
+	const in, out = 2, 3
+	weights := make([]float32, out*in*9)
+	for i := range weights {
+		weights[i] = float32(i%7 - 3)
+	}
+	conv := diffusionConv{in: in, out: out, kernel: 3, weight: weights, bias: []float32{1, 2, 3}}
+	s := diffusionWorkspace{ctx: context.Background()}
+	for _, shape := range [][2]int{{3, 5}, {5, 3}, {1, 4}, {4, 1}, {1, 1}} {
+		h, w := shape[0], shape[1]
+		plane := h * w
+		input := make([]float32, in*plane)
+		for i := range input {
+			input[i] = float32(i + 1)
+		}
+		s.next = 0 // Reuse storage containing values from the previous shape.
+		got := conv.forward(&s, diffusionTensor{input, in, h, w}, 1, 1)
+		for oc := range out {
+			for y := range h {
+				for x := range w {
+					want := conv.bias[oc]
+					for ic := range in {
+						for ky := range 3 {
+							for kx := range 3 {
+								yy, xx := y+ky-1, x+kx-1
+								if yy >= 0 && yy < h && xx >= 0 && xx < w {
+									want += input[ic*plane+yy*w+xx] * weights[(oc*in+ic)*9+ky*3+kx]
+								}
+							}
+						}
+					}
+					if value := got.data[oc*plane+y*w+x]; value != want {
+						t.Fatalf("shape %v channel %d at (%d,%d) = %g, want %g", shape, oc, x, y, value, want)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestDiffusionDDIMClipsAndFinishesAtOriginalSample(t *testing.T) {
 	sample := []float32{2, -2, 0.25}
 	diffusionDDIMStep(sample, []float32{0, 0, 0}, 0.25, 1)
@@ -238,7 +278,7 @@ func TestDiffusionCIFARReference(t *testing.T) {
 				t.Fatal(err)
 			}
 			diffusionCompare(t, got, want, 3e-4)
-			bytes := len(workspace.columns) * 4
+			bytes := (cap(workspace.columns) + cap(workspace.combined)) * 4
 			for _, buffer := range workspace.buffers {
 				bytes += cap(buffer) * 4
 			}

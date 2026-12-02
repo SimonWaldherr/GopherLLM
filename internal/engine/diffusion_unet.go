@@ -52,13 +52,14 @@ type diffusionUNet struct {
 // on every step, so slots can be reused without a global pool retaining memory
 // after generation. im2col is one shared scratch buffer, not one per convolution.
 type diffusionWorkspace struct {
-	ctx     context.Context
-	buffers [][]float32
-	next    int
-	columns []float32
-	err     error
-	norm    diffusionNormTask
-	matmul  denseGemmScratch
+	ctx      context.Context
+	buffers  [][]float32
+	next     int
+	columns  []float32
+	combined []float32
+	err      error
+	norm     diffusionNormTask
+	matmul   denseGemmScratch
 }
 
 func (s *diffusionWorkspace) alloc(n int) []float32 {
@@ -90,6 +91,11 @@ func (s *diffusionWorkspace) gemm(m, n, k int, a, b, out []float32) {
 }
 
 func (c diffusionConv) forward(s *diffusionWorkspace, x diffusionTensor, stride, padding int) diffusionTensor {
+	return c.forwardInto(s, x, stride, padding, nil)
+}
+
+// dst, when supplied, belongs to the caller and is disjoint from x.
+func (c diffusionConv) forwardInto(s *diffusionWorkspace, x diffusionTensor, stride, padding int, dst []float32) diffusionTensor {
 	if s.canceled() {
 		return x
 	}
@@ -100,7 +106,10 @@ func (c diffusionConv) forward(s *diffusionWorkspace, x diffusionTensor, stride,
 		h, w = x.h/2, x.w/2
 	}
 	n := h * w
-	y := diffusionTensor{s.alloc(c.out * n), c.out, h, w}
+	if dst == nil {
+		dst = s.alloc(c.out * n)
+	}
+	y := diffusionTensor{dst[:c.out*n], c.out, h, w}
 	input := x.data
 	if c.kernel != 1 {
 		needed := c.in * c.kernel * c.kernel * n
@@ -108,10 +117,28 @@ func (c diffusionConv) forward(s *diffusionWorkspace, x diffusionTensor, stride,
 			s.columns = make([]float32, needed)
 		}
 		input = s.columns[:needed]
+		flatPatch := n > 0 && stride == 1 && c.kernel == 3 && padding == 1
 		for ch := range c.in {
+			plane := x.data[ch*x.h*x.w : (ch+1)*x.h*x.w]
 			for ky := range c.kernel {
 				for kx := range c.kernel {
 					row := input[((ch*c.kernel+ky)*c.kernel+kx)*n:][:n]
+					if flatPatch {
+						shift := kx - 1
+						copyPaddedWindow(row, plane, (ky-1)*w+shift)
+						// A flat copy can carry pixels across a row
+						// boundary. Restore the horizontal padding.
+						if shift != 0 {
+							edge := 0
+							if shift > 0 {
+								edge = w - 1
+							}
+							for i := edge; i < n; i += w {
+								row[i] = 0
+							}
+						}
+						continue
+					}
 					for oy := range h {
 						iy := oy*stride + ky - padding
 						dst := row[oy*w : (oy+1)*w]
@@ -119,7 +146,7 @@ func (c diffusionConv) forward(s *diffusionWorkspace, x diffusionTensor, stride,
 							clear(dst)
 							continue
 						}
-						src := x.data[(ch*x.h+iy)*x.w : (ch*x.h+iy+1)*x.w]
+						src := plane[iy*x.w : (iy+1)*x.w]
 						if stride == 1 {
 							copyPaddedWindow(dst, src, kx-padding)
 							continue
@@ -166,7 +193,8 @@ func (n diffusionNorm) apply(s *diffusionWorkspace, dst, src []float32, spatial 
 }
 
 func (t *diffusionNormTask) runRows(start, end int) {
-	groupSize := len(t.norm.weight) / 32 * t.spatial
+	channels := len(t.norm.weight) / 32
+	groupSize := channels * t.spatial
 	for group := start; group < end; group++ {
 		values := t.src[group*groupSize : (group+1)*groupSize]
 		mean := float64(0)
@@ -180,14 +208,19 @@ func (t *diffusionNormTask) runRows(start, end int) {
 			variance += diff * diff
 		}
 		invStd := float32(1 / math.Sqrt(variance/float64(groupSize)+1e-6))
-		for i, value := range values {
-			index := group*groupSize + i
-			channel := index / t.spatial
-			y := (value-float32(mean))*invStd*t.norm.weight[channel] + t.norm.bias[channel]
-			if t.activate {
-				y = siluExact(y)
+		offset := group * groupSize
+		for local := range channels {
+			channel := group*channels + local
+			scale, bias := t.norm.weight[channel], t.norm.bias[channel]
+			first := local * t.spatial
+			dst := t.dst[offset+first : offset+first+t.spatial]
+			for i, value := range values[first : first+t.spatial] {
+				y := (value-float32(mean))*invStd*scale + bias
+				if t.activate {
+					y = siluExact(y)
+				}
+				dst[i] = y
 			}
-			t.dst[index] = y
 		}
 	}
 }
@@ -196,8 +229,12 @@ func (r diffusionResnet) forward(s *diffusionWorkspace, x diffusionTensor, time 
 	if s.canceled() {
 		return x
 	}
-	normalized := diffusionTensor{s.alloc(len(x.data)), x.c, x.h, x.w}
-	r.norm1.apply(s, normalized.data, x.data, x.h*x.w, true)
+	spatial := x.h * x.w
+	// Once conv1 consumes the normalized input, conv2 can write into the
+	// same slab. The original residual/skip map stays separate.
+	scratch := s.alloc(max(len(x.data), r.conv2.out*spatial))
+	normalized := diffusionTensor{scratch[:len(x.data)], x.c, x.h, x.w}
+	r.norm1.apply(s, normalized.data, x.data, spatial, true)
 	y := r.conv1.forward(s, normalized, 1, 1)
 	if s.canceled() {
 		return x
@@ -210,7 +247,7 @@ func (r diffusionResnet) forward(s *diffusionWorkspace, x diffusionTensor, time 
 		}
 	}
 	r.norm2.apply(s, y.data, y.data, n, true)
-	y = r.conv2.forward(s, y, 1, 1)
+	y = r.conv2.forwardInto(s, y, 1, 1, scratch)
 	if s.canceled() {
 		return x
 	}
@@ -354,7 +391,10 @@ func (n *diffusionUNet) forward(s *diffusionWorkspace, sample []float32, timeste
 			}
 			skipCount--
 			skip := skips[skipCount]
-			combined := diffusionTensor{s.alloc(len(x.data) + len(skip.data)), x.c + skip.c, x.h, x.w}
+			// The up-block consumes this concatenation before advancing. Its
+			// output has its own residual workspace and never aliases it.
+			ensureLenNoClear(&s.combined, len(x.data)+len(skip.data))
+			combined := diffusionTensor{s.combined, x.c + skip.c, x.h, x.w}
 			copy(combined.data, x.data)
 			copy(combined.data[len(x.data):], skip.data)
 			x = resnet.forward(s, combined, time)

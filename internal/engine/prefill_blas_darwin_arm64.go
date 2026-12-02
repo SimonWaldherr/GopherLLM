@@ -25,7 +25,7 @@ var prefillBLASPool = sync.Pool{New: func() any { return new(prefillBLASScratch)
 func prefillBLASRowTiles(rows, cols, tokens int, expandWeights bool) (compute, scatter int) {
 	scatter = min(128, prefillBLASTileElements/cols, prefillBLASInputElements/tokens, rows)
 	compute = scatter
-	if expandWeights && tokens >= prefillBLASPackedMinTokens {
+	if expandWeights {
 		// Fill the existing four-MiB weight budget before waking the worker
 		// pool again. Scatter order remains unchanged for overlapping views.
 		compute = min(256, prefillBLASTileElements/cols, prefillBLASInputElements/tokens, rows)
@@ -65,6 +65,10 @@ func matvecBatchBLAS(w Weight, xs, outs [][]float32, useQ8 bool) bool {
 }
 
 func matvecBatchBLASWithSlabs(w Weight, xs, outs [][]float32, useQ8 bool, inputSlab, outputSlab []float32) bool {
+	return matvecBatchBLASMinPacked(w, xs, outs, useQ8, inputSlab, outputSlab, prefillBLASPackedMinTokens)
+}
+
+func matvecBatchBLASMinPacked(w Weight, xs, outs [][]float32, useQ8 bool, inputSlab, outputSlab []float32, packedMinTokens int) bool {
 	p := len(xs)
 	if p < 16 || len(outs) != p {
 		return false
@@ -81,9 +85,8 @@ func matvecBatchBLASWithSlabs(w Weight, xs, outs [][]float32, useQ8 bool, inputS
 		}
 		rows = len(w.F32) / cols
 	} else {
-		// Dequantization plus tile dispatch loses to NEON on short batches.
-		// Only long float batches amortize that work (e.g. Nomic embeddings).
-		if useQ8 || p < prefillBLASPackedMinTokens || rows <= 0 || w.Cols != cols {
+		// The batch needs enough rows to amortize weight expansion and dispatch.
+		if useQ8 || p < packedMinTokens || rows <= 0 || w.Cols != cols {
 			return false
 		}
 		dequant = dequantRowInto(w, cols)

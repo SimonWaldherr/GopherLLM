@@ -43,9 +43,18 @@ static void laya_attention_worker(void *context, size_t worker) {
    }
    float *row=scores+t*keys, largest=-INFINITY;
    double sum=0;
-   for (int j=first-lo; j<last-lo; j++) largest=fmaxf(largest,row[j]);
-   for (int j=first-lo; j<last-lo; j++) {
-    row[j]=(float)exp((double)(row[j]-largest)); sum+=(double)row[j];
+   float *visible = row + (first - lo);
+   int length = last - first;
+   for (int j=0; j<length; j++) largest=fmaxf(largest,visible[j]);
+   if (length >= 128) {
+    float shift = -largest;
+    vDSP_vsadd(visible, 1, &shift, visible, 1, length);
+    vvexpf(visible, visible, &length);
+    for (int j=0; j<length; j++) sum+=(double)visible[j];
+   } else {
+    for (int j=0; j<length; j++) {
+     visible[j]=(float)exp((double)(visible[j]-largest)); sum+=(double)visible[j];
+    }
    }
    for (int j=0; j<first-lo; j++) row[j]=0;
    for (int j=first-lo; j<last-lo; j++) row[j]/=(float)sum;

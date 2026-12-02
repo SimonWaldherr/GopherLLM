@@ -268,7 +268,7 @@ func TestQwenImage21ProjectionBoundaries(t *testing.T) {
 		}
 		w := Weight{Raw: raw, Type: GGMLTypeQ8_0, Rows: rows, Cols: cols}
 		decoded := make([]float32, cols)
-		for _, tokens := range []int{129, 257, 288, 385} {
+		for _, tokens := range []int{129, 257, 288, 385, 513} {
 			input, output := make([]float32, tokens*cols), make([]float32, tokens*rows)
 			for i := range input {
 				input[i] = float32(i%23-11) / 64
@@ -278,7 +278,7 @@ func TestQwenImage21ProjectionBoundaries(t *testing.T) {
 			}
 			// Sample every possible boundary of the old and balanced layouts
 			// against a scalar F64 oracle using the same decoded Q8 weights.
-			for _, token := range []int{0, 127, 128, 143, 144, 255, 256, tokens - 1} {
+			for _, token := range []int{0, 127, 128, 143, 144, 255, 256, 257, 511, tokens - 1} {
 				if token >= tokens {
 					continue
 				}
