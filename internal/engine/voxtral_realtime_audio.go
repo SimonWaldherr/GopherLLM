@@ -264,23 +264,14 @@ func EncodeAudioVoxtralRealtimeContext(ctx context.Context, cfg VoxtralRealtimeC
 	return projectAudioVoxtralRealtime(cfg, weights, x)
 }
 
-// A nil state evaluates an offline clip; a state retains only the causal
-// attention window, with absolute positions independent of cache eviction.
-//
-// kHead/vHead are per-layer, head-major K/V caches (each heads*stride*headDim
-// floats; only the first `total` positions per head are valid at any time).
-// stride is the currently allocated per-head capacity, grown -- with a
-// one-time per-head reshuffle via growVoxtralHeadBuffer -- only when a chunk
-// needs more room than it already has. A stable streaming chunk size (the
-// common case) settles the stride once and then only ever writes the new
-// rows for that push and, once the window is full, shifts each head's
-// region left in one bulk copy; it does not repack the whole window's worth
-// of already-cached positions on every push the way rebuilding a flat
-// buffer from a row-major history would.
+// Each head's live K/V rows are contiguous from cacheStart. Advancing
+// cacheStart evicts rows without moving the remaining history. pos remains
+// the absolute frame index for RoPE.
 type voxtralEncoderState struct {
 	pos          int
 	kHead, vHead [][]float32
 	stride       int
+	cacheStart   int
 	scratch      voxtralEncoderScratch
 }
 
@@ -327,36 +318,44 @@ func (b *voxtralAudioMatrix) resize(rows, cols int) [][]float32 {
 	return resizeMatrixRows(&b.data, &b.rows, rows, cols, false)
 }
 
-// growVoxtralHeadBuffer enlarges a per-layer head-major K/V buffer from
-// oldStride to newStride per-head capacity, preserving each head's first
-// validLen positions at their new offset. A plain slice append cannot do
-// this: growing the per-head stride moves where every head after the first
-// begins, since each head's region is stride*headDim floats apart.
-func growVoxtralHeadBuffer(buf *[]float32, heads, headDim, oldStride, newStride, validLen int) {
-	grown := make([]float32, heads*newStride*headDim)
-	if oldStride > 0 && validLen > 0 {
-		for hh := range heads {
-			src := (*buf)[hh*oldStride*headDim : hh*oldStride*headDim+validLen*headDim]
-			dst := grown[hh*newStride*headDim : hh*newStride*headDim+validLen*headDim]
-			copy(dst, src)
-		}
-	}
-	*buf = grown
-}
-
-// evictVoxtralHeadBuffer keeps only the most recent window positions per
-// head, shifting each head's region left by the evicted amount with one
-// bulk copy (Go's copy is memmove-safe for overlapping ranges) instead of
-// appendVoxtralHistory's per-row shift-and-recycle.
-func evictVoxtralHeadBuffer(buf []float32, heads, headDim, stride, total, window int) {
-	if window <= 0 || total <= window {
+// reserveKV preserves a contiguous view for attention. Small pushes can reuse
+// up to 32 spare frames after the live window before an in-place compaction.
+func (s *voxtralEncoderState) reserveKV(heads, dim, past, frames, window int) {
+	required := past + frames
+	if required <= s.stride-s.cacheStart {
 		return
 	}
-	evict := total - window
-	for hh := range heads {
-		base := hh * stride * headDim
-		copy(buf[base:base+window*headDim], buf[base+evict*headDim:base+total*headDim])
+	stride := max(required, s.stride)
+	if required > s.stride && window > 0 {
+		slack := min(window, 32)
+		if frames <= slack {
+			limit := window + slack
+			stride = max(required, min(s.stride*2, limit))
+			if required >= window {
+				stride = max(stride, limit)
+			}
+		}
 	}
+	for i := range s.kHead {
+		s.kHead[i] = moveVoxtralHistory(s.kHead[i], heads, dim, s.cacheStart, s.stride, stride, past)
+		s.vHead[i] = moveVoxtralHistory(s.vHead[i], heads, dim, s.cacheStart, s.stride, stride, past)
+	}
+	s.stride, s.cacheStart = stride, 0
+}
+
+func moveVoxtralHistory(src []float32, heads, dim, start, oldStride, newStride, frames int) []float32 {
+	dst := src
+	if newStride != oldStride {
+		dst = make([]float32, heads*newStride*dim)
+	}
+	if frames > 0 {
+		for h := range heads {
+			from := (h*oldStride + start) * dim
+			to := h * newStride * dim
+			copy(dst[to:to+frames*dim], src[from:from+frames*dim])
+		}
+	}
+	return dst
 }
 
 // audioMatrixRows stores an audio batch in one backing allocation. Keeping
@@ -468,16 +467,10 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 		}
 	}
 	total := past + n
-	if state != nil && total > state.stride {
-		for li := range state.kHead {
-			growVoxtralHeadBuffer(&state.kHead[li], heads, headDim, state.stride, total, past)
-			growVoxtralHeadBuffer(&state.vHead[li], heads, headDim, state.stride, total, past)
-		}
-		state.stride = total
-	}
-	stride := total
+	stride, cacheOffset := total, 0
 	if state != nil {
-		stride = state.stride
+		state.reserveKV(heads, headDim, past, n, window)
+		stride, cacheOffset = state.stride, state.cacheStart*headDim
 	}
 
 	for li := range weights.Encoder.Layers {
@@ -517,7 +510,7 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 
 		var kHead, vHead []float32
 		if state != nil {
-			kHead, vHead = state.kHead[li], state.vHead[li]
+			kHead, vHead = state.kHead[li][cacheOffset:], state.vHead[li][cacheOffset:]
 		} else {
 			ensureLenNoClear(&scratch.offlineKHead, heads*total*headDim)
 			ensureLenNoClear(&scratch.offlineVHead, heads*total*headDim)
@@ -574,10 +567,6 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 				}
 			}
 		}
-		if state != nil {
-			evictVoxtralHeadBuffer(kHead, heads, headDim, stride, total, window)
-			evictVoxtralHeadBuffer(vHead, heads, headDim, stride, total, window)
-		}
 		blasMatvecBatch(layer.Out, attnOut, outProj)
 		for t := range n {
 			if err := ctx.Err(); err != nil {
@@ -623,6 +612,9 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 
 	if state != nil {
 		state.pos += n
+		if window > 0 {
+			state.cacheStart += max(0, total-window)
+		}
 	}
 	return x, nil
 }

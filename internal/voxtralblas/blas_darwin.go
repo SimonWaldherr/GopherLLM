@@ -18,6 +18,24 @@ typedef struct {
  float *scores,*out;
 } voxtral_attention_job;
 
+// Normalize the visible span before zeroing the causal mask. The vector
+// operations share the existing score row and work with unaligned starts.
+static void voxtral_softmax(float *row, int count) {
+ float largest=-INFINITY,sum=0;
+ if(count>=128) {
+  vDSP_maxv(row,1,&largest,count);
+  float shift=-largest;
+  vDSP_vsadd(row,1,&shift,row,1,count);
+  vvexpf(row,row,&count);
+  vDSP_sve(row,1,&sum,count);
+  vDSP_vsdiv(row,1,&sum,row,1,count);
+  return;
+ }
+ for(int j=0;j<count;j++)largest=fmaxf(largest,row[j]);
+ for(int j=0;j<count;j++){row[j]=expf(row[j]-largest);sum+=row[j];}
+ for(int j=0;j<count;j++)row[j]/=sum;
+}
+
 static void voxtral_attention_worker(void *context, size_t worker) {
  voxtral_attention_job *job=(voxtral_attention_job *)context;
  int n=job->n,total=job->total,heads=job->heads,dim=job->dim;
@@ -31,11 +49,9 @@ static void voxtral_attention_worker(void *context, size_t worker) {
   cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasTrans,n,total,dim,scale,q+h*dim,width,kh,dim,0,scores,total);
   for(int t=0;t<n;t++) {
    int end=past+t,lo=window>0 && end-window+1>0?end-window+1:0;
-   float *row=scores+t*total,largest=-INFINITY,sum=0;
-   for(int j=lo;j<=end;j++)largest=fmaxf(largest,row[j]);
-   for(int j=lo;j<=end;j++){row[j]=expf(row[j]-largest);sum+=row[j];}
+   float *row=scores+t*total;
+   voxtral_softmax(row+lo,end-lo+1);
    for(int j=0;j<lo;j++)row[j]=0;
-   for(int j=lo;j<=end;j++)row[j]/=sum;
    for(int j=end+1;j<total;j++)row[j]=0;
   }
   cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,n,dim,total,1,scores,total,vh,dim,0,out+h*dim,width);

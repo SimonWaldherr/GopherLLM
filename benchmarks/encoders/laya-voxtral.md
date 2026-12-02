@@ -211,3 +211,67 @@ GOPHERLLM_REAL_MAC_MODEL=/path/to/Voxtral-Mini-4B-Realtime-2602-Q6_K.gguf \
   GOPHERLLM_REAL_MAC_KIND=voxtral-prefix GOPHERLLM_REAL_MAC_PAIRS=16 \
   /tmp/voxtral.test -test.run '^TestRealMacDecodeKernels$' -test.v
 ```
+
+## Streaming encoder KV cache growth (2026-12-01)
+
+The encoder advances the start of its head-major K/V history as frames expire.
+It compacts only when the next block would run past the backing buffer. Small
+blocks grow capacity in steps and can reserve up to 32 frames beyond the
+attention window. This allows up to 16 MiB of headroom on the measured model.
+Larger pushes can still reserve the space needed for the entire block.
+
+Voxtral Mini 4B Realtime Q6_K processed the same 21.57-second synthesized
+speech clip in 200 ms blocks on the 32 GiB M2 Max with Metal and eight
+workers. Both binaries emitted the same 335-byte transcript. Model loading
+and one warm session per benchmark invocation were outside the timed samples.
+
+| Per recording | Previous cache | Offset cache |
+| --- | ---: | ---: |
+| Cumulative Go heap allocations | 15.75 GB | 1.39 GB |
+| Go allocation count | 8,014 | 3,968 |
+| Streaming pushes and final flush | 29.70 s | 30.34 s |
+| Encoder K/V capacity after flush | 820 frames per head | 820 frames per head |
+
+Two timed reference samples and one candidate sample ran in separate
+processes under host memory pressure. The allocation result is a sum of
+allocated bytes over a session. The timing samples do not establish a
+latency improvement.
+
+```sh
+CGO_ENABLED=1 GOPHERLLM_VOXTRAL_MODEL=/path/to/voxtral.gguf \
+  GOPHERLLM_VOXTRAL_PCM=/path/to/speech.f32 \
+  go test -tags metal ./internal/engine -run '^$' \
+  -bench '^BenchmarkVoxtralStreamCheckpoint$' -benchtime=1x -benchmem -v
+```
+
+The PCM input is mono 16 kHz, float32 little-endian. The benchmark logs a
+transcript hash so the two versions can be compared without printing the text.
+
+## Vector softmax for Voxtral encoder attention (2026-12-01)
+
+The Accelerate backend normalizes visible spans of at least 128 scores with
+vDSP and vForce in the existing score buffer. Shorter spans use the scalar
+loop. Causal masking and the K/V layout are unchanged. The vector reductions
+can change floating-point rounding; tests check both paths against a
+float64 causal reference around the cutoff.
+
+On the M2 Max, the synthetic attention benchmark ran reference, candidate,
+candidate, reference with eight workers. Each value is the median of two
+550 ms runs. One, four and sixteen query rows use a populated 750-frame
+window. The 372-row case is a causal batch with no prior history.
+
+| Query rows | Scalar softmax | Vector softmax |
+| --- | ---: | ---: |
+| 1 | 315 µs | 260 µs |
+| 4 | 216 µs | 189 µs |
+| 16 | 338 µs | 262 µs |
+| 372 | 2.154 ms | 1.322 ms |
+
+Both timings include attention score and value projections. The four- and
+sixteen-row timing ranges overlap across the two runs.
+
+With the same Q6_K checkpoint and the same 11 seconds of synthesized speech
+in 200 ms blocks, one warmed session per binary took 16.73 s with scalar
+softmax and 15.34 s with vector softmax for the pushes and final flush.
+The transcripts were byte-identical (173 bytes), and both runs ended with
+782 encoder K/V frames per head. These are single end-to-end samples.

@@ -2,51 +2,57 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"testing"
 )
 
 func TestVoxtralBatchedAttentionMatchesCausalReference(t *testing.T) {
-	const n, past, heads, dim, window = 5, 7, 2, 8, 4
-	const total = n + past
-	q, out := make([][]float32, n), make([][]float32, n)
-	for i := range q {
-		q[i] = make([]float32, heads*dim)
-		out[i] = make([]float32, heads*dim)
-		for j := range q[i] {
-			q[i][j] = float32(math.Sin(float64(i*17+j) * .7))
-		}
-	}
-	k, v := make([]float32, heads*total*dim), make([]float32, heads*total*dim)
-	for i := range k {
-		k[i] = float32(math.Sin(float64(i) * .31))
-		v[i] = float32(math.Cos(float64(i) * .71))
-	}
-	scale := float32(1 / math.Sqrt(dim))
-	if !blasAttentionBatch(q, k, v, out, heads, dim, past, window, total, scale) {
-		t.Skip("accelerated attention unavailable")
-	}
-	for row := range n {
-		for h := range heads {
-			want := make([]float64, dim)
-			denom := 0.0
-			for j := past + row - window + 1; j <= past+row; j++ {
-				score := 0.0
-				for d := range dim {
-					score += float64(q[row][h*dim+d]) * float64(k[(h*total+j)*dim+d])
-				}
-				p := math.Exp(score * float64(scale))
-				denom += p
-				for d := range dim {
-					want[d] += p * float64(v[(h*total+j)*dim+d])
+	const n, heads, dim = 5, 2, 8
+	for _, shape := range [][2]int{{7, 4}, {159, 127}, {159, 128}, {159, 131}} {
+		past, window := shape[0], shape[1]
+		t.Run(fmt.Sprint(window), func(t *testing.T) {
+			total := n + past
+			q, out := make([][]float32, n), make([][]float32, n)
+			for i := range q {
+				q[i] = make([]float32, heads*dim)
+				out[i] = make([]float32, heads*dim)
+				for j := range q[i] {
+					q[i][j] = float32(math.Sin(float64(i*17+j) * .7))
 				}
 			}
-			for d := range dim {
-				if math.Abs(float64(out[row][h*dim+d])-want[d]/denom) > 1e-5 {
-					t.Fatalf("row %d head %d dim %d differs", row, h, d)
+			k, v := make([]float32, heads*total*dim), make([]float32, heads*total*dim)
+			for i := range k {
+				k[i] = float32(math.Sin(float64(i) * .31))
+				v[i] = float32(math.Cos(float64(i) * .71))
+			}
+			scale := float32(1 / math.Sqrt(dim))
+			if !blasAttentionBatch(q, k, v, out, heads, dim, past, window, total, scale) {
+				t.Skip("accelerated attention unavailable")
+			}
+			for row := range n {
+				for h := range heads {
+					want := make([]float64, dim)
+					denom := 0.0
+					for j := past + row - window + 1; j <= past+row; j++ {
+						score := 0.0
+						for d := range dim {
+							score += float64(q[row][h*dim+d]) * float64(k[(h*total+j)*dim+d])
+						}
+						p := math.Exp(score * float64(scale))
+						denom += p
+						for d := range dim {
+							want[d] += p * float64(v[(h*total+j)*dim+d])
+						}
+					}
+					for d := range dim {
+						if value := out[row][h*dim+d]; !finite32(value) || math.Abs(float64(value)-want[d]/denom) > 1e-5 {
+							t.Fatalf("row %d head %d dim %d differs", row, h, d)
+						}
+					}
 				}
 			}
-		}
+		})
 	}
 }
 
@@ -67,8 +73,10 @@ func TestVoxtralStreamingEncoderMatchesOfflineAcrossBoundaries(t *testing.T) {
 			t.Fatal(err)
 		}
 		var got [][]float32
+		largestPush := 0
 		for off := 0; off < len(samples); off += size {
 			end := min(off+size, len(samples))
+			startPos := s.encoder.pos
 			rows, err := s.push(context.Background(), w, samples[off:end], false)
 			if err != nil {
 				t.Fatal(err)
@@ -80,15 +88,11 @@ func TestVoxtralStreamingEncoderMatchesOfflineAcrossBoundaries(t *testing.T) {
 			if len(s.residual) >= cfg.Projector.DownsampleFactor {
 				t.Fatal("unbounded adapter residual")
 			}
-			// The persistent per-head K/V cache's allocated capacity only
-			// ever needs to cover window plus the single largest burst of
-			// new encoder frames any one push has produced so far -- it
-			// must not keep climbing with the total audio processed, which
-			// is what the pre-cache implementation's raw sample count (up
-			// to len(samples), two orders of magnitude bigger) would look
-			// like if this regressed.
-			if window := cfg.Encoder.SlidingWindow; window > 0 && s.encoder.stride > len(samples)/4 {
-				t.Fatalf("unbounded encoder cache: stride=%d window=%d", s.encoder.stride, window)
+			largestPush = max(largestPush, s.encoder.pos-startPos)
+			window := cfg.Encoder.SlidingWindow
+			limit := window + max(largestPush, min(window, 32))
+			if s.encoder.stride > limit || s.encoder.cacheStart+min(s.encoder.pos, window) > s.encoder.stride {
+				t.Fatalf("invalid encoder cache: start=%d stride=%d limit=%d", s.encoder.cacheStart, s.encoder.stride, limit)
 			}
 		}
 		rows, err := s.push(context.Background(), w, nil, true)
