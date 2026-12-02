@@ -161,6 +161,8 @@ type HandlerOptions struct {
 // convenience wrapper (used by the CLI). ChatHistoryLock remains for source
 // compatibility with older hosts; the handler serializes its own file access.
 type ServeOptions struct {
+	// ClipstralModel is borrowed for multimodal embeddings until Serve returns.
+	ClipstralModel  *gopherllm.ClipstralModel
 	DecisionModel   *gopherllm.LayaModel
 	DecisionModelID string
 	// ObserveRequest forwards transport observations to the embedding host.

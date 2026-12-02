@@ -91,7 +91,7 @@ func runLayaCommand(ctx context.Context, cfg cliConfig) error {
 		if cfg.layaSubfolder != "" {
 			id += "/" + cfg.layaSubfolder
 		}
-		return server.Serve(nil, server.ServeOptions{Context: ctx, Addr: cfg.serveAddr, DecisionModel: model, DecisionModelID: id, DeploymentMode: cfg.deploymentMode, AdminToken: cfg.adminToken, RequestTimeout: cfg.requestTimeout, MaxConcurrentConnections: cfg.maxConn, LogWriter: os.Stderr})
+		return cfg.serveWithClipstral(nil, server.ServeOptions{Context: ctx, Addr: cfg.serveAddr, DecisionModel: model, DecisionModelID: id, DeploymentMode: cfg.deploymentMode, AdminToken: cfg.adminToken, RequestTimeout: cfg.requestTimeout, MaxConcurrentConnections: cfg.maxConn, LogWriter: os.Stderr})
 	}
 	var in io.Reader = os.Stdin
 	if cfg.classifyPath != "-" {

@@ -84,6 +84,10 @@ func TestResumeLastModelAppliesToAnyCLIMode(t *testing.T) {
 	if resumeLastModel(&imageServer, &logs) || imageServer.modelSelector != nil {
 		t.Fatal("image server resumed an unrequested chat model")
 	}
+	clipstralServer := cliConfig{clipstralModel: "/models/clipstral"}
+	if resumeLastModel(&clipstralServer, &logs) || clipstralServer.modelSelector != nil {
+		t.Fatal("Clipstral server resumed an unrequested chat model")
+	}
 
 	explicit := "other.gguf"
 	cfg.modelSelector = &explicit

@@ -77,8 +77,8 @@ type Hit struct {
 	Path  string
 	Kind  string
 	Time  time.Time
-	// Vector is the cosine similarity in [-1,1], 0 when the Index has no
-	// Embedder configured.
+	// Vector is the cosine similarity in [-1,1], 0 for a hit without a
+	// vector comparison.
 	Vector float32
 	// Keyword is the BM25 score, batch-normalized into [0,1] for this query.
 	Keyword float32
@@ -92,8 +92,8 @@ type Hit struct {
 	LexicalOnly bool
 }
 
-// Embedder produces one vector per text, batched. *gopherllm.Model satisfies
-// it via Model.EmbedBatch.
+// Embedder produces one unit-length vector per text, batched.
+// *gopherllm.Model satisfies it via Model.EmbedBatch.
 type Embedder interface {
 	EmbedBatch(ctx context.Context, texts []string) ([]gopherllm.EmbeddingResult, error)
 }

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
@@ -452,5 +454,37 @@ func TestParseCLIImageServer(t *testing.T) {
 		if _, err := parseCLI(args); err == nil {
 			t.Fatalf("accepted %v", args)
 		}
+	}
+}
+
+func TestParseCLIClipstralServer(t *testing.T) {
+	cfg, err := parseCLI([]string{"--serve", "--minimal", "--metal", "--clipstral-model", "/models/clipstral.gguf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.clipstralModel != "/models/clipstral.gguf" || cfg.serveAddr != server.DefaultAddr || cfg.modelSelector != nil ||
+		!cfg.minimal || !cfg.useMetal || !cfg.metalExplicit {
+		t.Fatalf("Clipstral server configuration: %+v", cfg)
+	}
+	withChat, err := parseCLI([]string{"chat.gguf", "--serve", "--clipstral-model", "clipstral"})
+	if err != nil || withChat.modelSelector == nil || *withChat.modelSelector != "chat.gguf" || withChat.clipstralModel != "clipstral" {
+		t.Fatalf("chat and Clipstral configuration: %+v, %v", withChat, err)
+	}
+	for _, args := range [][]string{{"--clipstral-model"}, {"--clipstral-model", "x"}, {"--serve", "--deployment", "browser", "--clipstral-model", "x"}} {
+		if _, err := parseCLI(args); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+}
+
+func TestClipstralServeFailsOnMissingCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.gguf")
+	cfg, err := parseCLI([]string{"--serve", "--clipstral-model", path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cfg.serveWithClipstral(nil, server.ServeOptions{Context: t.Context(), Addr: "invalid listen address"})
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "load Clipstral model") {
+		t.Fatalf("server should validate the checkpoint before listening: %v", err)
 	}
 }

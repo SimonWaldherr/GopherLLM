@@ -18,14 +18,17 @@ type clipstralRequest struct {
 	Texts  []string `json:"texts"`
 	Text   *string  `json:"text"`
 	Image  []byte   `json:"image"`
+	Images [][]byte `json:"images"`
 	Frames [][]byte `json:"frames"`
 	Size   int      `json:"size"`
 }
 
-const clipstralRequestPixels = 16 << 20
+const (
+	clipstralRequestPixels      = 16 << 20
+	clipstralRequestVideoPixels = 16 * 1036 * 1036
+)
 
-func decodeClipstralFrames(data [][]byte) ([]image.Image, error) {
-	remaining := clipstralRequestPixels
+func decodeClipstralImages(data [][]byte, remaining int) ([]image.Image, error) {
 	for i, raw := range data {
 		cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 		if err != nil {
@@ -45,6 +48,12 @@ func decodeClipstralFrames(data [][]byte) ([]image.Image, error) {
 		out[i] = img
 	}
 	return out, nil
+}
+
+type clipstralIndexedEmbedding struct {
+	Object    string    `json:"object"`
+	Index     int       `json:"index"`
+	Embedding []float32 `json:"embedding"`
 }
 
 func registerClipstralRoutes(mux *http.ServeMux, model *gopherllm.ClipstralModel) {
@@ -81,14 +90,18 @@ func registerClipstralRoutes(mux *http.ServeMux, model *gopherllm.ClipstralModel
 			return
 		}
 		sources := 0
-		for _, present := range []bool{b.Text != nil, b.Texts != nil, b.Image != nil, b.Frames != nil} {
+		for _, present := range []bool{b.Text != nil, b.Texts != nil, b.Image != nil, b.Images != nil, b.Frames != nil} {
 			if present {
 				sources++
 			}
 		}
 		if sources != 1 || b.Size < 0 || b.Size > 1200 || b.Text != nil && (b.Size != 0 || len(*b.Text) > 256<<10) ||
 			b.Frames != nil && (len(b.Frames) == 0 || len(b.Frames) > 16) {
-			writeAPIError(w, 400, "invalid_input", "", "specify one of text, texts, image or 1–16 frames")
+			writeAPIError(w, 400, "invalid_input", "", "specify one of text, texts, image, images or 1–16 frames")
+			return
+		}
+		if b.Images != nil && (len(b.Images) == 0 || len(b.Images) > 128) {
+			writeAPIError(w, 400, "invalid_input", "images", "expected 1–128 images")
 			return
 		}
 		if b.Texts != nil {
@@ -105,9 +118,9 @@ func registerClipstralRoutes(mux *http.ServeMux, model *gopherllm.ClipstralModel
 				inferenceAPIError(w, err)
 				return
 			}
-			data := make([]map[string]any, len(results))
+			data := make([]clipstralIndexedEmbedding, len(results))
 			for i, result := range results {
-				data[i] = map[string]any{"object": "embedding", "index": i, "embedding": result.Embedding}
+				data[i] = clipstralIndexedEmbedding{Object: "embedding", Index: i, Embedding: result.Embedding}
 			}
 			writeJSON(w, map[string]any{"object": "list", "data": data})
 			return
@@ -118,18 +131,36 @@ func registerClipstralRoutes(mux *http.ServeMux, model *gopherllm.ClipstralModel
 			embedding, err = model.EmbedText(r.Context(), *b.Text)
 		default:
 			input := b.Frames
+			pixels := clipstralRequestPixels
 			if b.Image != nil {
 				input = [][]byte{b.Image}
+			} else if b.Images != nil {
+				input = b.Images
+			} else {
+				pixels = clipstralRequestVideoPixels
 			}
-			frames, decodeErr := decodeClipstralFrames(input)
+			images, decodeErr := decodeClipstralImages(input, pixels)
 			if decodeErr != nil {
 				writeAPIError(w, 400, "invalid_input", "", decodeErr.Error())
 				return
 			}
-			if b.Image != nil {
-				embedding, err = model.EmbedImage(r.Context(), frames[0], b.Size)
-			} else {
-				embedding, err = model.EmbedVideoFrames(r.Context(), frames, b.Size)
+			switch {
+			case b.Image != nil:
+				embedding, err = model.EmbedImage(r.Context(), images[0], b.Size)
+			case b.Images != nil:
+				results, batchErr := model.EmbedImages(r.Context(), images, b.Size)
+				if batchErr != nil {
+					inferenceAPIError(w, batchErr)
+					return
+				}
+				data := make([]clipstralIndexedEmbedding, len(results))
+				for i, result := range results {
+					data[i] = clipstralIndexedEmbedding{Object: "embedding", Index: i, Embedding: result}
+				}
+				writeJSON(w, map[string]any{"object": "list", "data": data})
+				return
+			default:
+				embedding, err = model.EmbedVideoFrames(r.Context(), images, b.Size)
 			}
 		}
 		if err != nil {

@@ -19,6 +19,7 @@ PyTorch and OpenCV are only used by the optional reference fixture generator.
 ```sh
 go run ./cmd/clipstral-embed -model ./clipstral -text "iconic windmill"
 go run ./cmd/clipstral-embed -model ./clipstral -image windmill.jpg
+go run ./cmd/clipstral-embed -model ./clipstral -image windmill.jpg -image cathedral.jpg
 go run ./cmd/clipstral-embed -model ./clipstral -frame frame-00.png -frame frame-01.png
 ```
 
@@ -28,12 +29,22 @@ rounds up to the model's patch merge unit. `-size` overrides the longest side.
 Video input consists of decoded frames in presentation order. The caller
 controls decoding and sampling. Video preprocessing reuses a single
 normalized RGB buffer and shares resize weights across consecutive frames
-with the same dimensions. The image and video pixel APIs also accept
-normalized planar RGB data for custom preprocessing.
+with the same dimensions. Single-image, image-batch, and video requests
+borrow that buffer and the resize tables with their pooled inference
+scratch. The image and video pixel APIs also accept normalized planar RGB
+data for custom preprocessing.
+One clip can use up to 24,576 merged temporal positions, including
+16 square frames at 1,036 pixels (21,904 positions). The per-frame vision
+limit is 8,192 patches. Each temporal query attends across all frames.
 
 The Go API exposes `OpenClipstral`, `EmbedText`, `EmbedBatch`, `EmbedImage`,
-and `EmbedVideoFrames`. Pass the model to `rag.Options.Embedder` for text
-retrieval, or to `server.HandlerOptions.RAGEmbedder` with a stable
+`EmbedImages`, and `EmbedVideoFrames`. `EmbedImages` returns one vector per
+image in input order. On Metal, images with the same resized patch grid
+share a bounded vision pass with independent attention and pooling.
+Repeated CLI `-image` flags return an `embeddings` array. The single-image
+response continues to use `embedding`. Pass the model to
+`rag.Options.Embedder` for text retrieval, or to
+`server.HandlerOptions.RAGEmbedder` with a stable
 `RAGEmbedderID` for the server knowledge base. Use different IDs for
 different checkpoints or activation precision. The text batch API packs
 causal sequences without padding. Each sequence starts its own RoPE
@@ -44,15 +55,40 @@ computes only the EOS queries and keeps the full prefix keys and values
 for each sequence.
 Results preserve the caller's order.
 
-To serve multimodal requests, set `server.HandlerOptions.ClipstralModel` on
-the existing HTTP handler. POST `/v1/multimodal/embeddings` takes exactly one
-of `text`, `texts`, `image`, or `frames` in JSON. Use `texts` for batches
-of up to 128 strings. Images and frames are base64-encoded
-PNG or JPEG bytes. Use `size` to override the resize for visual inputs.
+For multimodal RAG, insert the results of `EmbedImages` or
+`EmbedVideoFrames` with `rag.Index.AddVectors`. Each `rag.VectorDoc`
+contains a document ID, optional caption and metadata, and the embedding.
+Text queries use `Search` with the same Clipstral model as the index's
+embedder. Image and video queries use `SearchVector` with the corresponding
+Clipstral vector. Both use the index's ordinary kind filters, rank limits
+and snapshot storage. Use a matching `EmbedderID` when reloading snapshots.
+
+The standard server can load a local Clipstral checkpoint directory or
+GGUF alongside a chat model or on its own:
+
+```sh
+gopherllm --serve 127.0.0.1:8080 --clipstral-model ./clipstral
+curl -sS http://127.0.0.1:8080/v1/multimodal/embeddings \
+  -H 'Content-Type: application/json' -d '{"text":"iconic windmill"}'
+```
+
+The JSON config key is `server.clipstral_model`. Add `--metal` on a Metal
+build to use the GPU. Applications embedding the server can set
+`server.ServeOptions.ClipstralModel` or `server.HandlerOptions.ClipstralModel`
+and close the model after the server stops.
+Pass a chat model selector explicitly to serve both models.
+
+POST `/v1/multimodal/embeddings` takes exactly one of `text`, `texts`,
+`image`, `images`, or `frames` in JSON. Text batches accept up to 128
+strings and 256 KiB of text. Images and frames are base64-encoded PNG or
+JPEG bytes. Use `size` to override the resize for visual inputs.
+Video requests accept up to 16 frames with a decoded source-pixel
+budget large enough for sixteen 1,036-pixel squares. The request body
+limit for every request is 16 MiB.
 The handler returns `{"object":"embedding","embedding":[...]}` for one
-input. A text batch returns `{"object":"list","data":[...]}` with one indexed
-embedding per input. The app owns the model and closes it after the handler
-has stopped.
+input. Use `images` for up to 128 independent images with a combined
+budget of 16,777,216 decoded source pixels. Both `texts` and `images` return
+`{"object":"list","data":[...]}` with one indexed embedding per input.
 
 ## Persistent Q8_0 and dynamic INT8
 
@@ -107,8 +143,12 @@ projection batch across independent frames. Its attention remains within each
 frame until the temporal tower runs. The graph reuses the tiled matrix kernel
 and keeps activations in FP32. Weights remain in their on-disk representation.
 
-Each tower retains up to 256 MiB of workspace. Video frames are grouped
-within that budget. A single sequence that exceeds the GPU workspace runs
+Text and vision GPU workspace is bounded by 256 MiB per tower.
+The large temporal graph uses up to 640 MiB. Long bidirectional graphs
+hold the full attention sequence and reuse FFN workspace in blocks of
+up to 512 rows. The large CPU temporal path keeps all keys and values
+and reuses 128-row buffers for queries and FFN. Video frames are grouped
+within the vision budget. A sequence that exceeds the GPU workspace runs
 on the CPU. Input preparation, the image stem and patch merge, pooling and the
 final projection currently use the CPU. Choose either Metal or CPU dynamic
 INT8 for a request.
@@ -140,6 +180,188 @@ weights. It checks token IDs, embedding cosine and absolute error, and
 agreement on the top text match for two real images and one real clip.
 This fixture covers small retrieval examples. A broader retrieval corpus
 is needed to characterize quantization quality.
+
+## High-resolution video on the M2 Max
+
+The test samples Mistral's demo clip into 16 frames. It center-crops
+the source frames to squares before passing them to both processors,
+then compares Go's embedding to Mistral's FP32 PyTorch result. Each
+unprofiled entry below is one serial Metal request with eight CPU
+threads. Model loading and source decoding happen before timing. The
+timer includes resize, both towers, pooling and the final projection.
+RSS is the maximum host-process reading from `/usr/bin/time -l`.
+
+| Square clip | Temporal positions | Weights | Latency | Peak RSS | Reference cosine |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 16 × 672 px | 9,216 | BF16 | 9.26 s | 264.2 MiB | 1.000000 |
+| 16 × 672 px | 9,216 | Q8_0 | 9.42 s | 290.2 MiB | 0.999835 |
+| 16 × 1,036 px | 21,904 | BF16 | 33.58 s | 391.4 MiB | 1.000000 |
+| 16 × 1,036 px | 21,904 | Q8_0 | 33.84 s | 415.8 MiB | 0.999826 |
+
+The 1,036-pixel BF16 embedding differed by at most `2.36e-6` per
+component. It also passed with Metal API validation enabled. The test
+requires both GPU towers to accept the geometry when Metal is selected.
+
+The same 16-frame 672-pixel fixture passed with Q8_0 and dynamic INT8
+in a pure-Go ARM64 build (`CGO_ENABLED=0`). That separate CPU run took
+182.95 s, peaked at 789.7 MiB RSS, and matched the reference with cosine
+0.999070 and a largest component difference of `3.96e-3`.
+
+In a separate instrumented BF16 run at 1,036 pixels, Metal command-buffer
+timestamps totalled 30.01 s for the 16 vision passes and 3.71 s for the
+temporal pass. The complete request took 36.31 s. The graphs allocated
+147.05 MiB of vision scratch and 532.07 MiB of temporal scratch,
+with 512 rows per FFN block. Physical DRAM traffic remains unmeasured.
+
+On the M2 Max, bidirectional vision attention at 1,024 channels and
+2,304 or more patches per image keeps each query block in registers while
+iterating over key tiles. At 5,476 or more patches, the rotary kernel
+also groups K/V by attention head so each head can load consecutive
+rows with a stride of 128 floats. It reuses the normalized-input and
+attention buffers after their previous values are dead. If a specialized
+pipeline cannot compile, automatic selection falls back. Set
+`GOPHERLLM_METAL_ENCODER_QUERY_REGISTERS=0` to disable the variant or `1`
+to request it on a GPU and shape that supports tiled bidirectional attention.
+Set `GOPHERLLM_METAL_ENCODER_HEAD_MAJOR=0` to keep the original K/V layout
+or `1` to request the head-major layout explicitly.
+
+Each weight format used four serial runs in baseline/variant/variant/baseline
+order, each warming the shape before timing three images. Values are the
+means of two runs per setting. The two attention kernels used the same
+weights and the same host preprocessing implementation.
+
+| Square image | Weights | Baseline | Query registers | Latency reduction |
+| --- | --- | ---: | ---: | ---: |
+| 672 px | BF16 | 516.8 ms | 493.4 ms | 4.5% |
+| 1,036 px | BF16 | 1,878.3 ms | 1,791.2 ms | 4.6% |
+| 672 px | Q8_0 | 530.3 ms | 497.3 ms | 6.2% |
+| 1,036 px | Q8_0 | 1,898.9 ms | 1,805.6 ms | 4.9% |
+
+After enabling pooled resize scratch, the K/V layout comparison kept
+query registers enabled in both settings and used the same serial
+four-run protocol. The smaller gains at 672 pixels did not justify
+automatic selection for that shape.
+
+| Square image | Weights | Original K/V | K/V grouped by head | Latency reduction |
+| --- | --- | ---: | ---: | ---: |
+| 672 px | BF16 | 493.8 ms | 486.0 ms | 1.6% |
+| 1,036 px | BF16 | 1,783.6 ms | 1,724.7 ms | 3.3% |
+| 672 px | Q8_0 | 495.3 ms | 490.3 ms | 1.0% |
+| 1,036 px | Q8_0 | 1,805.3 ms | 1,749.4 ms | 3.1% |
+
+Before changing the K/V layout, a 16-frame 1,036-pixel video took 33.01 s
+with BF16 weights and query registers forced on for both towers. The
+largest component error against PyTorch was `2.36e-6`. In a separate
+Q8_0 run, automatic query-register selection took 32.44 s and reached
+cosine similarity 0.999826.
+
+After the layout change, the final automatic path passed the same
+16-frame test at 33.99 s with BF16 and 31.92 s with Q8_0. Peak host RSS
+was 392.4 MiB and 416.0 MiB respectively. The BF16 maximum component
+error stayed at `2.36e-6` and the Q8_0 cosine at 0.999826. These were
+individual reference runs outside the paired still-image benchmark.
+
+In a separate five-iteration BF16 run with automatic selection and pooled
+resize scratch, Go heap allocations fell from about 5.51 MB to 4,459 bytes
+per 672-pixel image and from 13.04 MB to 4,590 bytes per 1,036-pixel image.
+The scratch pool may retain its buffers between requests. These figures
+measure allocation traffic during warm inference.
+
+```sh
+python scripts/clipstral_reference.py ./clipstral ./media /tmp/clipstral-square1036 \
+  --video-only --square-video --video-size 1036 --frames 16
+GOMAXPROCS=8 GOPHERLLM_CLIPSTRAL_METAL=1 GOPHERLLM_CLIPSTRAL_MODEL=./clipstral \
+GOPHERLLM_CLIPSTRAL_LARGE_VIDEO_REFERENCE=/tmp/clipstral-square1036 \
+  go test -tags metal ./internal/engine -run '^TestClipstralLargeVideoReference$' -count=1 -v
+GOMAXPROCS=8 GOPHERLLM_CLIPSTRAL_METAL=1 GOPHERLLM_CLIPSTRAL_MODEL=./clipstral \
+GOPHERLLM_CLIPSTRAL_LARGE_VIDEO_REFERENCE=/tmp/clipstral-square1036 \
+GOPHERLLM_METAL_ENCODER_QUERY_REGISTERS=1 GOPHERLLM_METAL_ENCODER_HEAD_MAJOR=0 \
+  go test -tags metal ./internal/engine \
+  -run '^$' -bench '^BenchmarkClipstralLargeCheckpoint$/^image-(672|1036)$' -benchtime=3x
+```
+
+## CPU attention for large images and video
+
+On the M2 Max, unmasked attention with 128 channels per head and at least
+2,304 key rows runs four queries from the same head together when possible.
+The shared NEON dot-product and weighted-value kernels keep the existing
+score order, per-query softmax and ordered FP32 value accumulation. Each
+worker uses four score rows and a small output tile. K/V remain in their
+projection layout. The text encoder retains its causal attention path.
+
+An initial profile of the 16-frame 672-pixel Q8_0 clip attributed 83.9% of
+CPU samples to the baseline attention worker and its callees. The following
+comparisons ran on the M2 Max with eight CPU threads and `CGO_ENABLED=0`.
+Each setting ran twice in baseline/tiled/tiled/baseline order. The table
+reports the median of the two warm runs for each setting.
+
+| Workload | Single queries | Four-query tiles |
+| --- | ---: | ---: |
+| Attention only, 128 queries and 2,304 keys, 8 heads | 19.45 ms | 9.41 ms |
+| Attention only, 128 queries and 9,216 keys, 8 heads | 129.93 ms | 68.29 ms |
+| Real Clipstral Q8_0 image at 672 px, dynamic INT8 | 9.57 s | 5.93 s |
+
+In two separate profiled reference runs, the real 16-frame 672-pixel
+Q8_0 clip took 186.44 s with single queries and 118.11 s with tiled
+attention. Both used dynamic INT8. Peak host RSS was 766.9 MiB and
+768.7 MiB respectively. Both runs reached cosine similarity 0.99906981
+and a largest component error of `3.96e-3` against PyTorch. The grouped
+attention unit test gives bitwise agreement across heads, value tiles
+and partial query groups.
+
+Set `GOPHERLLM_CLIPSTRAL_CPU_QUERY_TILES=0` for the single-query path.
+Set it to `1` for the tiled path on supported ARM64 shapes.
+
+### Paired key rows
+
+The M2 Max uses a second NEON kernel within the four-query tile. It packs
+the four 128-channel queries once on the stack, then shares each query
+load across two key rows. Vector lanes represent queries. The accumulators
+and reduction tree preserve the previous FP32 dot-product order, including
+the last key when the row count is odd. The key and value layout is shared
+with the projections.
+
+The follow-up M2 Max runs used the same eight-thread, pure-Go CPU settings.
+For the image, the table gives the median of two warm runs per setting in
+`off/on/on/off` order. The attention-only row uses two serial 500 ms Go
+benchmark rounds per setting. The video row gives one profiled reference
+run per setting.
+
+| Workload | Previous four-query kernel | Paired key rows |
+| --- | ---: | ---: |
+| Attention only, 128 queries and 9,216 keys, 8 heads | 68.67 ms | 34.54 ms |
+| Real Clipstral Q8_0 image at 672 px, dynamic INT8 | 6.27 s | 4.60 s |
+| Real Clipstral Q8_0 video, 16 frames at 672 px, dynamic INT8 | 117.62 s | 89.01 s |
+
+The large video runs both reached cosine similarity 0.99906981 and a largest
+component error of `3.96e-3` against PyTorch. Peak host RSS was 782.3 MiB and
+769.8 MiB respectively. The attention-only runs reported zero allocations
+per operation after warmup. A bulk prototype using four separate query
+rows measured 50.08 and 72.40 ms for the 9,216-key workload. The packed
+kernel measured 34.65 and 34.44 ms.
+
+On the M2 Max the paired-row kernel is automatic for vision or video
+attention with at least 2,304 keys and 128 channels per head. Set
+`GOPHERLLM_ARM64_BULK_ATTENTION_SCORES=0` to compare with the previous
+four-query kernel. Set it to `1` to try it on other ARM64 hosts while
+keeping `GOPHERLLM_CLIPSTRAL_CPU_QUERY_TILES=1`.
+
+The same kernel also serves grouped CPU attention with four queries per
+KV head and a complete FP32 key span. On the M2 Max its automatic threshold
+is 4,096 keys for 128-channel heads. The attention tests cover packed scores,
+strided key rows and partial-cache fallback.
+
+On Ministral 3 3B Instruct Q4_K_M, a fixed 4,096-token prefix and eight
+forced decode positions gave bit-identical full logits. The M2 Max used
+eight CPU threads. Each position ran both paths twice in alternating
+order. Median decode-step time fell from 52.62 ms to 42.88 ms, including
+the vocabulary projection. This measurement excludes the shared prefill.
+
+```sh
+CGO_ENABLED=0 GOMAXPROCS=8 GOPHERLLM_CLIPSTRAL_CPU_QUERY_TILES=1 \
+  go test ./internal/engine -run '^(TestClipstralAttentionTilesBitExact|TestAttentionScores4x128BitExact)$' \
+  -bench '^BenchmarkClipstralCPUAttention$' -benchtime=300ms
+```
 
 ## M2 Max measurements
 
@@ -183,6 +405,50 @@ pixels. The full PyTorch parity and retrieval checks passed in every run.
 
 Rates in this table are median end-to-end video embedding latencies. The
 decoder produced the frame images before timing.
+
+## Independent image batches and patch projection
+
+The Metal vision pass groups independent images by resized grid. It
+shares the encoder projections and then pools each image separately.
+The CPU patch merger uses bounded cross-frame blocks after the vision
+pass. In the Q8_0 weight-only path, the block stays below the threshold
+that would expand packed weights and copy activations for Accelerate,
+unless one image already needs a full-sized block.
+
+On the M2 Max with eight CPU threads, a serial ABBA comparison measured
+each variant twice, with four timed requests per warm run. The eight images are
+independently embedded frames from Mistral's demo clip at 224 pixels.
+They were decoded before timing.
+
+| Weights | Eight separate calls → one batch | Images per second | Peak RSS |
+| --- | ---: | ---: | ---: |
+| BF16 | 290.5 → 231.8 ms | 27.5 → 34.5 | 131.2 → 136.0 MiB |
+| Q8_0 | 300.1 → 235.4 ms | 26.7 → 34.0 | 156.4 → 161.9 MiB |
+
+Go heap allocation fell from about 3.40 MB to 0.46 MB per eight-image
+request in both formats. Peak RSS is the maximum host process reading
+across the two rounds. In the separate 16-frame video comparison, the
+patch merger took BF16 from 476.3 to 466.0 ms end to end. Q8_0 was
+478.2 → 475.9 ms with overlapping ranges and about 180 MiB peak host
+RSS. The first Q8_0 prototype allowed expanded weight tiles and reached
+210 MiB peak RSS, so the final block uses the lower memory path.
+
+The official reference used Mistral's two images at 448 pixels and a
+16-frame clip at 224 pixels. BF16 Metal, Q8_0 Metal, and CPU Q8_0 with
+dynamic INT8 matched the three PyTorch retrieval decisions. Their
+minimum embedding cosines were 0.99999994, 0.99981785, and 0.998716.
+Using the same fixture, the RAG index matched PyTorch's top result for
+three text-to-media queries and three media-to-text queries in all
+three execution modes. Run `TestClipstralCrossModalRetrieval` in
+`./rag` with the same model and reference environment variables.
+
+```sh
+GOMAXPROCS=8 GOPHERLLM_CLIPSTRAL_METAL=1 \
+GOPHERLLM_CLIPSTRAL_MODEL=/path/to/clipstral \
+GOPHERLLM_CLIPSTRAL_REFERENCE=/path/to/reference \
+  go test -tags metal ./internal/engine -run '^$' \
+    -bench '^BenchmarkClipstralCheckpoint$/(images-independent|images-batch|video)$' -benchtime=4x
+```
 
 ## Tiled attention on Metal
 
@@ -440,6 +706,57 @@ per operation. Physical DRAM traffic still needs hardware counters.
 ```sh
 GOMAXPROCS=8 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkQ8_0Packed(8Row|WeightThroughput)$' -benchtime=500ms -count=3
+```
+
+## Two-output-row SDOT kernel
+
+For eight inputs, the ARM64 SDOT kernel can compute two adjacent weight
+rows per call. Both rows use the same loaded int8 activations and FP32
+activation scales. Each output keeps its own INT32 dot products and the
+original FP32 accumulation order. Odd output rows and the four-token and
+scalar tails use the existing kernels. I8MM continues to use its own path.
+
+The pair kernel is selected automatically on an identified M2 Max after
+its bitwise startup check. Set `GOPHERLLM_Q8_SDOT_ROW_PAIRS=0` to disable it
+or `1` to try it on another ARM64 CPU that supports SDOT. Both the encoder
+and generative prefill use the shared Q8_0 projection path.
+
+Serial comparisons on the M2 Max used `CGO_ENABLED=0` and `GOMAXPROCS=8`.
+The projection and text workloads used two ABBA sequences. The image,
+video and Qwen runs used one. Figures are medians after warming the
+corresponding workload in each process.
+
+| Workload | One output row | Two output rows |
+| --- | ---: | ---: |
+| Effective weight throughput, 32 inputs and a 59.5 MiB matrix | 11.08 GB/s | 21.09 GB/s |
+| Clipstral Q8_0, nine short texts | 130.0 ms | 78.3 ms |
+| Clipstral Q8_0, three longer texts | 281.5 ms | 171.7 ms |
+| Clipstral Q8_0, image at 448 px | 1,223.5 ms | 932.1 ms |
+| Clipstral Q8_0, 16 video frames at size 224 | 4,651.1 ms | 3,209.3 ms |
+| Qwen3 4B Q8_0, 128-token CPU prefill | 84.3 tokens/s | 143.6 tokens/s |
+
+The projection benchmark counts logical weight bytes per full projection.
+It includes activation packing and stores. Physical DRAM traffic still
+needs hardware counters. A separate Go loop experiment that scanned eight
+weight rows per activation panel kept the same assembly and measured
+130.2 to 129.9 ms on the short text batch. The video benchmark
+measured 610.6–611.3 MiB peak host RSS with one output row and
+612.5–613.3 MiB with the automatically selected pair kernel.
+
+The pair kernel preserved bitwise output across range boundaries and tails.
+The real Clipstral checkpoint matched the PyTorch image/video retrieval
+decisions and passed the reference embedding tolerances. The Qwen3 run
+matched all logits bit for bit after the fixed prefill and eight forced
+continuation steps.
+
+```sh
+CGO_ENABLED=0 GOMAXPROCS=8 GOPHERLLM_Q8_I8MM=0 GOPHERLLM_Q8_SDOT_ROW_PAIRS=1 \
+  GOPHERLLM_CLIPSTRAL_MODEL=./clipstral-q8_0.gguf GOPHERLLM_CLIPSTRAL_REFERENCE=./fixture \
+  GOPHERLLM_CLIPSTRAL_INT8=1 go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkClipstralCheckpoint$/^(text-batch|text-batch-long|image)$' -benchtime=5x
+CGO_ENABLED=0 GOMAXPROCS=8 GOPHERLLM_Q8_SDOT_ROW_PAIRS=1 \
+  GOPHERLLM_QWEN3_MODEL=./qwen3-4b-q8_0.gguf go test ./internal/engine \
+  -run '^TestQ8PairPrefillBitParity$' -bench '^BenchmarkQ8PairPrefillCheckpoint$' -benchtime=3x
 ```
 
 ## Scheduling packed Q8_0 across CPU cores

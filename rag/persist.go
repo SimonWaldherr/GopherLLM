@@ -63,12 +63,10 @@ func (ix *Index) Save(w io.Writer) error {
 }
 
 // Load rebuilds an Index from a snapshot written by Save. opts.EmbedderID
-// must match the snapshot's recorded value (both empty counts as a match,
-// meaning "no embedder either time"): comparing vectors from two different
-// embedders as if they shared a space would silently return meaningless
-// results, so a mismatch is refused rather than risked. opts.Embedder itself
-// is used for future Add calls and Search's query embedding; it is not
-// required to reload a pure-BM25 snapshot.
+// must match the snapshot's recorded value. Use a stable identity for the
+// embedding space so its vectors are compared with compatible queries.
+// opts.Embedder is used for future text embeddings. Existing vectors can
+// be loaded and queried with SearchVector without an Embedder.
 func Load(r io.Reader, opts Options) (*Index, error) {
 	var snap snapshot
 	if err := gob.NewDecoder(r).Decode(&snap); err != nil {
@@ -83,12 +81,28 @@ func Load(r io.Reader, opts Options) (*Index, error) {
 
 	ix := New(opts)
 	for _, d := range snap.Docs {
+		if _, ok := ix.docs[d.ID]; ok {
+			return nil, fmt.Errorf("rag: snapshot contains duplicate document %q", d.ID)
+		}
 		ix.docs[d.ID] = &docEntry{doc: Doc{ID: d.ID, Title: d.Title, Path: d.Path, Text: d.Text, Kind: d.Kind, Time: d.Time, Meta: d.Meta}}
 	}
 	for _, c := range snap.Chunks {
 		entry, ok := ix.docs[c.DocID]
 		if !ok {
 			return nil, fmt.Errorf("rag: snapshot chunk references unknown doc %q", c.DocID)
+		}
+		if c.Index != len(entry.chunkKeys) || c.Start < 0 || c.End < c.Start || c.End > len(entry.doc.Text) {
+			return nil, fmt.Errorf("rag: snapshot has invalid chunk %d for doc %q", c.Index, c.DocID)
+		}
+		if len(c.Vector) > 0 {
+			if err := validateVectorDimension(c.Vector, ix.dim); err != nil {
+				return nil, fmt.Errorf("rag: snapshot doc %q chunk %d: %w", c.DocID, c.Index, err)
+			}
+			if _, err := vectorNorm(c.Vector); err != nil {
+				return nil, fmt.Errorf("rag: snapshot doc %q chunk %d: %w", c.DocID, c.Index, err)
+			}
+			ix.dim = len(c.Vector)
+			ix.vectorCount++
 		}
 		key := chunkKey(c.DocID, c.Index)
 		text := entry.doc.Text[c.Start:c.End]
@@ -97,9 +111,6 @@ func Load(r io.Reader, opts Options) (*Index, error) {
 			chunk: Chunk{DocID: c.DocID, Index: c.Index, Start: c.Start, End: c.End, Text: text},
 			title: entry.doc.Title, path: entry.doc.Path, kind: entry.doc.Kind, time: entry.doc.Time,
 			vector: c.Vector,
-		}
-		if len(ce.vector) > 0 && ix.dim == 0 {
-			ix.dim = len(ce.vector)
 		}
 		ix.chunks[key] = ce
 		ix.order = append(ix.order, key)

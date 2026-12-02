@@ -74,6 +74,7 @@ func printUsage(name string) {
 	fmt.Fprintln(os.Stderr, "  --admin-token <token>     Managed-server admin token (or use GOPHERLLM_ADMIN_TOKEN)")
 	fmt.Fprintln(os.Stderr, "  --chat                    Enable the minimal Web UI at /chat with --serve")
 	fmt.Fprintln(os.Stderr, "  --image-model-dir <dir>   Enable native Qwen/FLUX image generation (Web UI: /images)")
+	fmt.Fprintln(os.Stderr, "  --clipstral-model <path>  Serve Clipstral embeddings from a local checkpoint directory or GGUF")
 	fmt.Fprintln(os.Stderr, "  --chat-history <path>     Enable compressed server-side chat history at <path>")
 	fmt.Fprintln(os.Stderr, "                           Explicit model selectors always override the remembered model")
 	fmt.Fprintln(os.Stderr, "  --wasm-dir <path>         Serve gopherllm.wasm+wasm_exec.js from <path> for the chat UI's")
@@ -160,6 +161,7 @@ type cliConfig struct {
 	listTensors                                                                    bool
 	repl                                                                           bool
 	serveAddr                                                                      string
+	clipstralModel                                                                 string
 	features                                                                       server.Features
 	featuresSet                                                                    bool
 	deploymentMode                                                                 server.DeploymentMode
@@ -351,10 +353,6 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// A successfully used local model is the default for every later command,
-	// including a bare invocation and server restarts. An explicit selector
-	// always wins. An unusable saved path leaves a server in its model-picker
-	// state rather than preventing it from starting.
 	resumeLastModel(&cfg, os.Stderr)
 	if cfg.modelSelector == nil && len(args) < 2 {
 		printUsage(args[0])
@@ -368,8 +366,10 @@ func run() error {
 		if cfg.inspect || cfg.listTensors || cfg.listMetadata || cfg.analyze || cfg.findToken != "" || cfg.tokenNeighbors != "" || cfg.embed || cfg.bench || cfg.kernelBench || cfg.repl || cfg.prompt != "" || cfg.autoTune || cfg.compress {
 			return fmt.Errorf("this command needs a model selector; start only --serve (optionally --chat) to choose a model later")
 		}
-		fmt.Fprintln(os.Stderr, "No model loaded. Choose one in the Web UI or POST /models/load.")
-		return server.Serve(nil, server.ServeOptions{
+		if cfg.clipstralModel == "" {
+			fmt.Fprintln(os.Stderr, "No model loaded. Choose one in the Web UI or POST /models/load.")
+		}
+		return cfg.serveWithClipstral(nil, server.ServeOptions{
 			Context:                  commandCtx,
 			Addr:                     cfg.serveAddr,
 			Features:                 cfg.features,
@@ -533,7 +533,7 @@ func run() error {
 		appliedAutoTune = &res
 	}
 	if cfg.serveAddr != "" {
-		return server.Serve(runner, server.ServeOptions{Context: commandCtx, Addr: cfg.serveAddr, Features: cfg.features, DeploymentMode: cfg.deploymentMode, AdminToken: cfg.adminToken, Defaults: cfg.options, MaxConcurrentConnections: cfg.maxConn, RequestTimeout: cfg.requestTimeout, ChatUI: cfg.chatUI, ChatHistoryPath: cfg.chatHistoryPath, ChatHistoryLock: &sync.Mutex{}, ModelDir: cfg.modelDir, ImageModelDir: cfg.imageModelDir, ModelPath: modelPath, WasmDir: resolveWasmDir(cfg), SkillsDir: cfg.skillsDir, RAGDocsDir: cfg.ragDocsDir, RAGEmbedModelPath: cfg.ragEmbedModel, RAGSnapshotPath: cfg.ragSnapshotPath, ModelLoadOptions: serverModelLoadOptions(cfg), AppliedAutoTune: appliedAutoTune, BaselineRuntimeTuning: baselineRuntimeTuning, ModelLoaded: recordLastModel, AgentOS: agentOSRunner})
+		return cfg.serveWithClipstral(runner, server.ServeOptions{Context: commandCtx, Addr: cfg.serveAddr, Features: cfg.features, DeploymentMode: cfg.deploymentMode, AdminToken: cfg.adminToken, Defaults: cfg.options, MaxConcurrentConnections: cfg.maxConn, RequestTimeout: cfg.requestTimeout, ChatUI: cfg.chatUI, ChatHistoryPath: cfg.chatHistoryPath, ChatHistoryLock: &sync.Mutex{}, ModelDir: cfg.modelDir, ImageModelDir: cfg.imageModelDir, ModelPath: modelPath, WasmDir: resolveWasmDir(cfg), SkillsDir: cfg.skillsDir, RAGDocsDir: cfg.ragDocsDir, RAGEmbedModelPath: cfg.ragEmbedModel, RAGSnapshotPath: cfg.ragSnapshotPath, ModelLoadOptions: serverModelLoadOptions(cfg), AppliedAutoTune: appliedAutoTune, BaselineRuntimeTuning: baselineRuntimeTuning, ModelLoaded: recordLastModel, AgentOS: agentOSRunner})
 	}
 	if cfg.embed {
 		prompt, err := promptText(cfg.prompt)
@@ -594,9 +594,9 @@ func run() error {
 }
 
 func resumeLastModel(cfg *cliConfig, logw io.Writer) bool {
-	// An explicitly configured image server must not silently retain the last
-	// multi-gigabyte chat model too. An explicit chat selector still works.
-	if cfg == nil || cfg.modelSelector != nil || cfg.imageModelDir != "" {
+	// Dedicated image and embedding servers load a chat model only when its
+	// selector is explicit.
+	if cfg == nil || cfg.modelSelector != nil || cfg.imageModelDir != "" || cfg.clipstralModel != "" {
 		return false
 	}
 	if logw == nil {
@@ -647,6 +647,22 @@ func serverModelLoadOptions(cfg cliConfig) gopherllm.LoadOptions {
 		options.VisionProjectorPath = cfg.mmprojPath
 	}
 	return options
+}
+
+func (cfg cliConfig) serveWithClipstral(runner *gopherllm.Runner, opts server.ServeOptions) error {
+	if cfg.clipstralModel != "" {
+		// AutoTune probes the chat model. Enable Metal for Clipstral only
+		// when the operator selected that backend explicitly.
+		model, err := gopherllm.OpenClipstral(opts.Context, cfg.clipstralModel, gopherllm.ClipstralOptions{
+			Metal: cfg.useMetal && cfg.metalExplicit,
+		})
+		if err != nil {
+			return fmt.Errorf("load Clipstral model %q: %w", cfg.clipstralModel, err)
+		}
+		defer model.Close()
+		opts.ClipstralModel = model
+	}
+	return server.Serve(runner, opts)
 }
 
 func fileExists(path string) bool {
@@ -986,6 +1002,12 @@ func parseCLI(args []string) (cliConfig, error) {
 				return cfg, err
 			}
 			cfg.imageModelDir = v
+		case "--clipstral-model":
+			v, err := next(arg)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.clipstralModel = v
 		case "--chat":
 			cfg.chatUI = true
 		case "--chat-history":
@@ -1297,6 +1319,9 @@ func parseCLI(args []string) (cliConfig, error) {
 	}
 	if cfg.imageModelDir != "" && (cfg.serveAddr == "" || cfg.deploymentMode == server.DeploymentBrowser || cfg.minimal) {
 		return cfg, fmt.Errorf("--image-model-dir requires a local or managed server without --minimal")
+	}
+	if cfg.clipstralModel != "" && (cfg.serveAddr == "" || cfg.deploymentMode == server.DeploymentBrowser) {
+		return cfg, fmt.Errorf("--clipstral-model requires --serve in local or managed deployment")
 	}
 	if cfg.chatUI && cfg.serveAddr == "" {
 		return cfg, fmt.Errorf("--chat requires --serve <addr>")

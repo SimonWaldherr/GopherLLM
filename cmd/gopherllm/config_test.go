@@ -221,3 +221,23 @@ func TestImageModelConfigOverrideAndExport(t *testing.T) {
 		t.Fatal("image model config override lost on export")
 	}
 }
+
+func TestClipstralModelConfigOverrideAndExport(t *testing.T) {
+	path := writeTestConfig(t, `{"version":1,"server":{"address":"127.0.0.1:8080","clipstral_model":"/models/clipstral"}}`)
+	cfg, err := parseCLI([]string{"--config", path})
+	if err != nil || cfg.clipstralModel != "/models/clipstral" {
+		t.Fatalf("Clipstral config model=%q: %v", cfg.clipstralModel, err)
+	}
+	cfg, err = parseCLI([]string{"--config", path, "--clipstral-model", "/models/clipstral.gguf"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := writeEffectiveConfig(&output, cfg); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := parseCLI([]string{"--config", writeTestConfig(t, output.String())})
+	if err != nil || restored.clipstralModel != "/models/clipstral.gguf" {
+		t.Fatalf("Clipstral model lost on export: %q, %v", restored.clipstralModel, err)
+	}
+}

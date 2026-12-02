@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -112,9 +113,9 @@ func effectiveWeights(r Ranking) (vector, keyword, recency float32) {
 
 // Options configures a new Index.
 type Options struct {
-	// Embedder produces the vector half of retrieval. Nil (the default)
-	// means pure BM25: no model is required, and Search never calls
-	// anything. This is deliberately not the always-on default — a chat
+	// Embedder produces vectors from text during Add and Search. With no
+	// Embedder, Search uses BM25 and SearchVector takes a precomputed vector.
+	// A dedicated encoder is opt-in because a chat
 	// model's mean-pooled hidden states are not a trained embedding head,
 	// every indexed chunk clears the Runner's KV prefix cache, and plain
 	// BM25 already wins the queries people actually type at their own
@@ -122,7 +123,7 @@ type Options struct {
 	// a dedicated encoder (BGE/E5/Nomic/Granite) here when semantic recall is
 	// worth those two costs.
 	Embedder Embedder
-	// EmbedderID identifies which embedder produced this Index's vectors.
+	// EmbedderID identifies the shared embedding space used by this Index.
 	// Load refuses to open a snapshot whose recorded EmbedderID does not
 	// match, since comparing vectors from two different embedders as if they
 	// shared a space would silently return meaningless neighbors.
@@ -147,10 +148,10 @@ type Query struct {
 	// a merely-recent, otherwise-irrelevant chunk cannot pass the bar on
 	// freshness alone.
 	MinScore float32
-	// MinVector is the minimum cosine similarity a chunk needs to be
-	// considered AT ALL when an Embedder is configured — except a chunk that
-	// is a genuine BM25 term match, which is exempt (see Hit.LexicalOnly).
-	// Zero (the default) disables this filter.
+	// MinVector is the minimum cosine similarity for vector retrieval. In
+	// Search, BM25 matches are exempt and zero requires a nonnegative vector
+	// match for chunks with no lexical match. In SearchVector, zero leaves
+	// the cosine threshold unset.
 	MinVector float32
 	// MaxChunksPerDoc caps how many of TopK's slots one Doc may occupy — a
 	// diversity guard against one long document crowding out every other
@@ -166,6 +167,7 @@ type Query struct {
 	Neighbours int
 	// Filter, when set, excludes a Doc from consideration before any scoring
 	// happens.
+	// The callback must treat the supplied document as read-only.
 	Filter func(Doc) bool
 	// Lexical selects BM25's OR/AND behavior. See GuessLexicalMode for a
 	// heuristic a caller may apply when building a Query.
@@ -225,9 +227,10 @@ type Index struct {
 	// exists because Go map iteration order is randomized and Search's
 	// full scan should not depend on incidental map bucket layout for its own
 	// reasoning (the final result order is always the explicit sort below).
-	chunks map[string]*chunkEntry
-	order  []string
-	dim    int
+	chunks      map[string]*chunkEntry
+	order       []string
+	dim         int
+	vectorCount int
 }
 
 // New returns an empty Index configured by opts.
@@ -244,6 +247,11 @@ func chunkKey(docID string, index int) string {
 	return docID + "\x00" + strconv.Itoa(index)
 }
 
+type pendingDoc struct {
+	doc    Doc
+	chunks []Chunk
+}
+
 // Add chunks and indexes docs. Re-adding an existing Doc.ID replaces its
 // chunks (and their BM25 postings) entirely rather than duplicating them.
 // Every document's chunks are embedded in one batch (when an Embedder is
@@ -257,15 +265,11 @@ func (ix *Index) Add(ctx context.Context, docs ...Doc) error {
 		return err
 	}
 
-	type pending struct {
-		doc    Doc
-		chunks []Chunk
-	}
-	plan := make([]pending, 0, len(docs))
+	plan := make([]pendingDoc, 0, len(docs))
 	var texts []string
 	for _, doc := range docs {
 		chunks := ix.opts.Chunker.Split(doc)
-		plan = append(plan, pending{doc: doc, chunks: chunks})
+		plan = append(plan, pendingDoc{doc: doc, chunks: chunks})
 		if ix.opts.Embedder != nil {
 			for _, c := range chunks {
 				embedText := c.Text
@@ -278,6 +282,7 @@ func (ix *Index) Add(ctx context.Context, docs ...Doc) error {
 	}
 
 	var vectors [][]float32
+	dim := 0
 	if ix.opts.Embedder != nil && len(texts) > 0 {
 		results, err := ix.opts.Embedder.EmbedBatch(ctx, texts)
 		if err != nil {
@@ -288,12 +293,33 @@ func (ix *Index) Add(ctx context.Context, docs ...Doc) error {
 		}
 		vectors = make([][]float32, len(results))
 		for i, r := range results {
-			vectors[i] = r.Embedding
+			if err := validateVectorDimension(r.Embedding, dim); err != nil {
+				return fmt.Errorf("rag: embedded chunk %d: %w", i, err)
+			}
+			if _, err := vectorNorm(r.Embedding); err != nil {
+				return fmt.Errorf("rag: embedded chunk %d: %w", i, err)
+			}
+			dim = len(r.Embedding)
+			vectors[i] = slices.Clone(r.Embedding)
 		}
 	}
+	return ix.addPrepared(ctx, plan, vectors, dim)
+}
 
+// addPrepared publishes a fully validated batch under the index write lock.
+// When vectors is set it contains one owned vector per chunk, in plan order.
+func (ix *Index) addPrepared(ctx context.Context, plan []pendingDoc, vectors [][]float32, dim int) error {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dim != 0 && ix.dim != 0 && dim != ix.dim {
+		return fmt.Errorf("rag: embedding has dimension %d, want %d", dim, ix.dim)
+	}
+	if dim != 0 {
+		ix.dim = dim
+	}
 
 	retired := make(map[string]int)
 	vi := 0
@@ -301,17 +327,16 @@ func (ix *Index) Add(ctx context.Context, docs ...Doc) error {
 		if existing, ok := ix.docs[p.doc.ID]; ok {
 			ix.retireChunks(existing, retired)
 		}
+		p.doc.Meta = maps.Clone(p.doc.Meta)
 		entry := &docEntry{doc: p.doc, chunkKeys: make([]string, 0, len(p.chunks))}
 		for _, c := range p.chunks {
 			key := chunkKey(p.doc.ID, c.Index)
 			ix.bm25.add(key, p.doc.Title+"\n"+c.Text)
 			ce := &chunkEntry{chunk: c, title: p.doc.Title, path: p.doc.Path, kind: p.doc.Kind, time: p.doc.Time}
-			if ix.opts.Embedder != nil {
+			if vectors != nil {
 				ce.vector = vectors[vi]
 				vi++
-				if ix.dim == 0 {
-					ix.dim = len(ce.vector)
-				}
+				ix.vectorCount++
 			}
 			ix.chunks[key] = ce
 			ix.order = append(ix.order, key)
@@ -320,6 +345,9 @@ func (ix *Index) Add(ctx context.Context, docs ...Doc) error {
 		ix.docs[p.doc.ID] = entry
 	}
 	ix.compactOrder(retired)
+	if ix.vectorCount == 0 {
+		ix.dim = 0
+	}
 	return nil
 }
 
@@ -327,6 +355,9 @@ func (ix *Index) Add(ctx context.Context, docs ...Doc) error {
 // the same batch can safely index a new chunk under the same key.
 func (ix *Index) retireChunks(entry *docEntry, retired map[string]int) {
 	for _, key := range entry.chunkKeys {
+		if len(ix.chunks[key].vector) > 0 {
+			ix.vectorCount--
+		}
 		ix.bm25.remove(key)
 		delete(ix.chunks, key)
 		retired[key]++
@@ -375,11 +406,8 @@ func (ix *Index) Docs() int {
 	return len(ix.docs)
 }
 
-// HasEmbedder reports whether this Index was constructed with an Embedder and
-// therefore blends vector similarity into Search, rather than scoring on
-// BM25 keyword matching alone. Exported so a caller reporting the index's
-// capabilities (a status endpoint, a CLI summary) does not need its own copy
-// of Options to know which mode is active.
+// HasEmbedder reports whether Search embeds text queries. SearchVector can
+// query indexed vectors without an Embedder.
 func (ix *Index) HasEmbedder() bool {
 	return ix.opts.Embedder != nil
 }
@@ -432,6 +460,9 @@ func (ix *Index) Remove(ids ...string) int {
 		removed++
 	}
 	ix.compactOrder(retired)
+	if ix.vectorCount == 0 {
+		ix.dim = 0
+	}
 	return removed
 }
 
@@ -509,21 +540,38 @@ func (ix *Index) Search(ctx context.Context, query string, q Query) ([]Hit, erro
 		if err != nil {
 			return nil, fmt.Errorf("rag: embed query: %w", err)
 		}
-		if len(results) == 1 {
-			qvec = results[0].Embedding
+		if len(results) != 1 {
+			return nil, fmt.Errorf("rag: embedder returned %d vectors for one query", len(results))
+		}
+		qvec = results[0].Embedding
+		if _, err := vectorNorm(qvec); err != nil {
+			return nil, fmt.Errorf("rag: embed query: %w", err)
 		}
 	}
+	return ix.search(ctx, query, qvec, false, q)
+}
+
+func (ix *Index) search(ctx context.Context, query string, qvec []float32, vectorOnly bool, q Query) ([]Hit, error) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(ix.chunks) == 0 {
+	if len(ix.chunks) == 0 || vectorOnly && ix.vectorCount == 0 {
 		return nil, nil
 	}
+	hasVectorQuery := len(qvec) > 0 && ix.vectorCount > 0
+	if hasVectorQuery {
+		if err := validateVectorDimension(qvec, ix.dim); err != nil {
+			return nil, fmt.Errorf("rag: query vector: %w", err)
+		}
+	}
 
-	kwScores := ix.bm25.scores(query, q.Lexical)
+	var kwScores map[string]float32
+	if !vectorOnly {
+		kwScores = ix.bm25.scores(query, q.Lexical)
+	}
 	var maxKw float32
 	for _, s := range kwScores {
 		if s > maxKw {
@@ -532,7 +580,15 @@ func (ix *Index) Search(ctx context.Context, query string, q Query) ([]Hit, erro
 	}
 
 	vw, kwWeight, recWeight := effectiveWeights(ix.opts.Ranking)
-	if embedder == nil {
+	if vectorOnly {
+		total := vw + recWeight
+		if total > 0 {
+			vw, recWeight = vw/total, recWeight/total
+		} else {
+			vw, recWeight = 1, 0
+		}
+		kwWeight = 0
+	} else if !hasVectorQuery {
 		total := kwWeight + recWeight
 		if total > 0 {
 			kwWeight, recWeight = kwWeight/total, recWeight/total
@@ -552,7 +608,7 @@ func (ix *Index) Search(ctx context.Context, query string, q Query) ([]Hit, erro
 	// recency. Since recNorm is at most 1, one float32 epsilon times the
 	// weight bounds it. Preserve full-scan results at smaller thresholds.
 	recencyRoundoff := math.Abs(float64(recWeight)) * 0x1p-23
-	if embedder == nil && len(ix.opts.KindWeight) == 0 && q.Filter == nil &&
+	if !hasVectorQuery && len(ix.opts.KindWeight) == 0 && q.Filter == nil &&
 		float64(minScore) > recencyRoundoff && len(kwScores) <= len(keys)/2 {
 		keys = make([]string, 0, len(kwScores))
 		for key := range kwScores {
@@ -574,26 +630,31 @@ func (ix *Index) Search(ctx context.Context, query string, q Query) ([]Hit, erro
 			return nil, ctx.Err()
 		}
 		ce := ix.chunks[key]
+		if vectorOnly && len(ce.vector) == 0 {
+			continue
+		}
 		if q.Filter != nil {
 			if doc := ix.docs[ce.chunk.DocID]; doc != nil && !q.Filter(doc.doc) {
 				continue
 			}
 		}
 		kwRaw := kwScores[key]
-		var vecRaw float32
-		if len(qvec) > 0 && len(ce.vector) > 0 {
-			vecRaw = dot(qvec, ce.vector)
+		var vecRaw, vecNorm float32
+		hasVector := hasVectorQuery && len(ce.vector) > 0
+		if hasVector {
+			vecRaw = min(1, max(-1, dot(qvec, ce.vector)))
+			vecNorm = (vecRaw + 1) / 2
 		}
-		if embedder != nil && vecRaw < q.MinVector && kwRaw <= 0 {
+		belowVector := hasVectorQuery && (!hasVector || (vecRaw < q.MinVector && (!vectorOnly || q.MinVector != 0)))
+		if belowVector && kwRaw <= 0 {
 			continue
 		}
-		lexicalOnly := embedder != nil && vecRaw < q.MinVector && kwRaw > 0
+		lexicalOnly := belowVector && kwRaw > 0
 
 		kwNorm := float32(0)
 		if maxKw > 0 {
 			kwNorm = kwRaw / maxKw
 		}
-		vecNorm := (vecRaw + 1) / 2
 		recNorm := recencyScore(ce.time, now, halfLife)
 
 		score := vw*vecNorm + kwWeight*kwNorm + recWeight*recNorm

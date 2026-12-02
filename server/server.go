@@ -75,7 +75,7 @@ func Serve(initialRunner *gopherllm.Runner, opts ServeOptions) error {
 		opts.Addr = DefaultAddr
 	}
 	networkExposed := !isLoopbackListenAddress(opts.Addr)
-	if mode == DeploymentBrowser && (initialRunner != nil || opts.DecisionModel != nil || opts.ImageModelDir != "") {
+	if mode == DeploymentBrowser && (initialRunner != nil || opts.ClipstralModel != nil || opts.DecisionModel != nil || opts.ImageModelDir != "") {
 		return errors.New("browser deployment must not be started with a server-side model runner")
 	}
 	logw := opts.LogWriter
@@ -83,6 +83,7 @@ func Serve(initialRunner *gopherllm.Runner, opts ServeOptions) error {
 		logw = os.Stderr
 	}
 	handler := NewHandler(initialRunner, HandlerOptions{
+		ClipstralModel:        opts.ClipstralModel,
 		DecisionModel:         opts.DecisionModel,
 		DecisionModelID:       opts.DecisionModelID,
 		RequestTimeout:        opts.RequestTimeout,
@@ -138,6 +139,9 @@ func Serve(initialRunner *gopherllm.Runner, opts ServeOptions) error {
 	}
 	if opts.DecisionModel != nil {
 		fmt.Fprintln(logw, "Native classification: POST /v1/systemone; CSV upload: /classify (API: POST /v1/systemone/csv)")
+	}
+	if opts.ClipstralModel != nil {
+		fmt.Fprintln(logw, "Native Clipstral embeddings: POST /v1/multimodal/embeddings")
 	}
 	if warning := NetworkExposureWarning(mode, opts.Addr, opts.AdminToken); warning != "" {
 		fmt.Fprint(logw, warning)

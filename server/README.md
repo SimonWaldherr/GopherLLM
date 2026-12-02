@@ -517,6 +517,7 @@ Set `"stream": true` for SSE streaming. The handler exposes:
 | POST | `/v1/chat/completions` | OpenAI-compatible chat, streaming, tools, and reasoning |
 | POST | `/v1/completions` | OpenAI-compatible text completion |
 | POST | `/v1/embeddings` | OpenAI-compatible embeddings |
+| POST | `/v1/multimodal/embeddings` | Clipstral text, image and video-frame embeddings with `--clipstral-model`. [Request format](../docs/clipstral.md#run-locally) |
 | GET | `/v1/models` | OpenAI-compatible loaded-model listing |
 | GET | `/v1/skills` | Configured skill names and descriptions |
 | POST | `/api/generate` | Ollama-compatible generation |

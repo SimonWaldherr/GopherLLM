@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	gopherllm "github.com/SimonWaldherr/GopherLLM"
 )
 
 func TestDeploymentModeParsingAndLocalBindPolicy(t *testing.T) {
@@ -53,6 +55,22 @@ func TestDeploymentModeParsingAndLocalBindPolicy(t *testing.T) {
 	managed := NetworkExposureWarning(DeploymentManaged, "0.0.0.0:8080", "token")
 	if managed == "" || strings.Contains(managed, "disabled while exposed") {
 		t.Fatalf("managed warning should not claim a lockout: %q", managed)
+	}
+}
+
+func TestServeRejectsClipstralInBrowserDeployment(t *testing.T) {
+	wasmDir := t.TempDir()
+	for _, name := range []string{"gopherllm.wasm", "wasm_exec.js"} {
+		if err := os.WriteFile(filepath.Join(wasmDir, name), []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := Serve(nil, ServeOptions{
+		Context: t.Context(), Addr: "invalid listen address", ChatUI: true, WasmDir: wasmDir,
+		DeploymentMode: DeploymentBrowser, ClipstralModel: &gopherllm.ClipstralModel{}, LogWriter: io.Discard,
+	})
+	if err == nil || !strings.Contains(err.Error(), "server-side model") {
+		t.Fatalf("browser deployment accepted Clipstral: %v", err)
 	}
 }
 
