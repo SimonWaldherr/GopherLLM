@@ -31,9 +31,10 @@ go run ./cmd/parakeet-transcribe \
   --model models/phonon-2.5/model.fermion --audio recording.wav
 ```
 
-Use mono 16 kHz PCM WAV. The standalone command can also convert other
-audio formats when `ffmpeg` is available. Transcription runs locally
-with the extracted model and outputs plain text. The file loader keeps
+Use a PCM16 or IEEE float32 WAV file. The command averages channels
+and linearly resamples to 16 kHz when needed. For MP3 and other formats,
+export the recording as WAV first. Transcription runs locally with the
+extracted model and outputs plain text. The file loader keeps
 the five-value encoder matrices packed in the model mapping. It expands
 one projection at a time into reusable FP32 scratch for batched speech
 inference. Other weights and activations also contribute to process RAM.

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
+	"github.com/SimonWaldherr/GopherLLM/internal/mediawiki"
 )
 
 const wikimediaUserAgent = "GopherLLM/1.0 (local research tool; https://github.com/SimonWaldherr/GopherLLM)"
@@ -98,11 +99,8 @@ func (c *wikimediaClient) search(ctx context.Context, call gopherllm.ToolCall) (
 	if err != nil {
 		return "", err
 	}
-	u := c.wikipediaURL(lang) + "/w/rest.php/v1/search/page?q=" + url.QueryEscape(query) + "&limit=5"
-	var data struct {
-		Pages []struct{ Title, Description, Excerpt string } `json:"pages"`
-	}
-	if err := c.getJSON(ctx, u, &data, "application/json"); err != nil {
+	pages, err := mediawiki.SearchPages(ctx, c.wikipediaURL(lang), query, 5, c.readJSON)
+	if err != nil {
 		return "", err
 	}
 	type result struct {
@@ -111,8 +109,8 @@ func (c *wikimediaClient) search(ctx context.Context, call gopherllm.ToolCall) (
 		Excerpt     string `json:"excerpt,omitempty"`
 		URL         string `json:"url"`
 	}
-	results := make([]result, 0, len(data.Pages))
-	for _, p := range data.Pages {
+	results := make([]result, 0, len(pages))
+	for _, p := range pages {
 		results = append(results, result{p.Title, p.Description, trimText(stripTags(p.Excerpt), 400), fmt.Sprintf("https://%s.wikipedia.org/wiki/%s", lang, url.PathEscape(strings.ReplaceAll(p.Title, " ", "_")))})
 	}
 	return toolJSON(map[string]any{"source": "Wikipedia search", "language": lang, "query": query, "results": results})
@@ -263,8 +261,12 @@ func (c *wikimediaClient) getJSON(ctx context.Context, endpoint string, out any,
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", wikimediaUserAgent)
 	req.Header.Set("Accept", accept)
+	return c.readJSON(req, out)
+}
+
+func (c *wikimediaClient) readJSON(req *http.Request, out any) error {
+	req.Header.Set("User-Agent", wikimediaUserAgent)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err

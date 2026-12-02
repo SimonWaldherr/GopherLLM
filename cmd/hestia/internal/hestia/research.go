@@ -10,11 +10,12 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/mediawiki"
 )
 
 const (
@@ -65,21 +66,14 @@ func (w *wikipediaSearch) Search(ctx context.Context, query string) ([]SearchRes
 	if err != nil {
 		return nil, err
 	}
-	values := url.Values{"q": {query}, "limit": {strconv.Itoa(searchResultLimit)}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, w.base+"/w/rest.php/v1/search/page?"+values.Encode(), nil)
+	pages, err := mediawiki.SearchPages(ctx, w.base, query, searchResultLimit, func(req *http.Request, dest any) error {
+		return readSearchResponse(w.client, req, dest)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("could not prepare Wikipedia search request")
-	}
-	var data struct {
-		Pages []struct {
-			Key, Title, Excerpt, Description string
-		} `json:"pages"`
-	}
-	if err := readSearchResponse(w.client, req, &data); err != nil {
 		return nil, fmt.Errorf("Wikipedia: %w", err)
 	}
-	results := make([]SearchResult, 0, min(searchResultLimit, len(data.Pages)))
-	for _, page := range data.Pages {
+	results := make([]SearchResult, 0, min(searchResultLimit, len(pages)))
+	for _, page := range pages {
 		title := searchText(page.Title, 180)
 		if title == "" || page.Key == "" || page.Key == "." || page.Key == ".." || len(page.Key) > 500 {
 			continue

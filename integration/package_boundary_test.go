@@ -2,9 +2,21 @@ package integration_test
 
 import (
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestCLIDoesNotLinkMistralOCRClient(t *testing.T) {
+	const command = "github.com/SimonWaldherr/GopherLLM/cmd/gopherllm"
+	out, err := exec.Command("go", "list", "-deps", command).CombinedOutput()
+	if err != nil {
+		t.Fatalf("list CLI dependencies: %v\n%s", err, out)
+	}
+	if slices.Contains(strings.Fields(string(out)), "github.com/SimonWaldherr/GopherLLM/ocr/mistral") {
+		t.Error("gopherllm CLI depends on the opt-in Mistral OCR client")
+	}
+}
 
 // TestInferencePackageStaysFreeOfServerDependencies is the regression test for
 // the package split: applications that import GopherLLM only to run inference

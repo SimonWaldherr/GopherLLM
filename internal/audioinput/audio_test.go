@@ -11,8 +11,6 @@ import (
 )
 
 func TestLoad16kMonoWAV(t *testing.T) {
-	// Exercise the native path independently of an installed FFmpeg.
-	t.Setenv("PATH", t.TempDir())
 	floatPCM := make([]byte, 16)
 	for i, v := range []float32{.5, -.25, -1, 1} {
 		binary.LittleEndian.PutUint32(floatPCM[4*i:], math.Float32bits(v))
@@ -40,7 +38,6 @@ func TestLoad16kMonoWAV(t *testing.T) {
 }
 
 func TestLoad16kMonoResamplesWAV(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
 	path := filepath.Join(t.TempDir(), "audio.wav")
 	if err := os.WriteFile(path, testWAV(1, 16, 1, 8000, []byte{0, 0, 0, 64, 0, 0}), 0o600); err != nil {
 		t.Fatal(err)
@@ -55,15 +52,48 @@ func TestLoad16kMonoResamplesWAV(t *testing.T) {
 	}
 }
 
+func TestLoad16kMonoIgnoresFFmpegOnPATH(t *testing.T) {
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("executable sentinel requires /bin/sh")
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ffmpeg-was-called")
+	t.Setenv("PATH", dir)
+	t.Setenv("GOPHERLLM_TEST_FFMPEG_MARKER", marker)
+	sentinel := []byte("#!/bin/sh\nprintf called > \"$GOPHERLLM_TEST_FFMPEG_MARKER\"\nexit 1\n")
+	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), sentinel, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "audio.wav")
+	if err := os.WriteFile(path, testWAV(1, 16, 1, 16000, []byte{0, 64}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load16kMono(path)
+	if err != nil || !slices.Equal(got, []float32{.5}) {
+		t.Fatalf("Load16kMono = %v, %v; want [0.5]", got, err)
+	}
+	if err := os.WriteFile(path, []byte("not a WAV file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load16kMono(path); err == nil {
+		t.Fatal("Load16kMono accepted unsupported audio")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("Load16kMono executed FFmpeg from PATH")
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
 func TestWAVErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		data []byte
 		want string
 	}{
-		{"not WAV", []byte("not a WAV file"), "not a WAV file"},
+		{"not WAV", []byte("not a WAV file"), "provide a PCM16 or IEEE float32 WAV file"},
 		{"missing chunks", []byte("RIFF\x04\x00\x00\x00WAVE"), "missing fmt/data chunks"},
-		{"unsupported PCM8", testWAV(1, 8, 1, 16000, []byte{128}), "unsupported WAV format"},
+		{"unsupported PCM8", testWAV(1, 8, 1, 16000, []byte{128}), "Convert the input to PCM16 or IEEE float32 WAV"},
 		{"zero sample rate", testWAV(1, 16, 1, 0, []byte{0, 0}), "missing fmt/data chunks"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,8 +101,8 @@ func TestWAVErrors(t *testing.T) {
 			if err := os.WriteFile(path, tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeWAVFallback(path); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("decodeWAVFallback = %v; want %q", err, tc.want)
+			if _, err := Load16kMono(path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load16kMono = %v; want %q", err, tc.want)
 			}
 		})
 	}
@@ -90,9 +120,9 @@ func TestWAVSkipsUnknownChunks(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := decodeWAVFallback(path)
+	got, err := Load16kMono(path)
 	if err != nil || !slices.Equal(got, []float32{.5}) {
-		t.Fatalf("decodeWAVFallback = %v, %v", got, err)
+		t.Fatalf("Load16kMono = %v, %v", got, err)
 	}
 }
 
@@ -125,8 +155,8 @@ func TestWAVRejectsTruncation(t *testing.T) {
 			if err := os.WriteFile(path, tc.data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := decodeWAVFallback(path); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("decodeWAVFallback = %v; want %q", err, tc.want)
+			if _, err := Load16kMono(path); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Load16kMono = %v; want %q", err, tc.want)
 			}
 		})
 	}
@@ -141,7 +171,7 @@ func TestWAVRejectsDuplicateChunksAndNonFiniteSamples(t *testing.T) {
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := decodeWAVFallback(path); err == nil {
+		if _, err := Load16kMono(path); err == nil {
 			t.Fatalf("accepted duplicate %q chunk", chunk[:4])
 		}
 	}
@@ -150,7 +180,7 @@ func TestWAVRejectsDuplicateChunksAndNonFiniteSamples(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := decodeWAVFallback(path); err == nil || !strings.Contains(err.Error(), "non-finite") {
+	if _, err := Load16kMono(path); err == nil || !strings.Contains(err.Error(), "non-finite") {
 		t.Fatalf("non-finite PCM: %v", err)
 	}
 }

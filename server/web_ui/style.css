@@ -45,7 +45,7 @@
   --r-xl: 14px;
   --r-pill: 999px;
 
-  /* Prose measure. Code, tables and diagrams keep the full column, but a run of
+  /* Prose measure. Code and tables keep the full column, but a run of
      text is capped so a line stays inside the 45-90 character band that WCAG
      1.4.8 and every type manual agree on. 68ch of the body font lands at ~75. */
   --measure: 68ch;
@@ -607,7 +607,7 @@ kbd { padding: 0 5px; border: 1px solid var(--line); border-bottom-width: 2px; b
 .msg.assistant { align-self: stretch; width: 100%; max-width: 100%; padding-left: 0; padding-right: 0; background: transparent; }
 /* Prose gets a readable measure (WCAG 1.4.8 asks for at most 80 characters
    per line; --measure targets ~75) so a long answer stays easy to track
-   line-to-line. Code, tables, diagrams and images keep the full column —
+   line-to-line. Code, tables and images keep the full column —
    they need the width and it keeps them aligned with the composer below. */
 .msg.assistant > .content > :is(p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6) { max-width: var(--measure); }
 .msg.error { align-self: flex-start; padding: var(--sp-3) var(--sp-4); background: var(--error-bg); border-color: var(--error-line); font-size: var(--fs-md); white-space: pre-wrap; }
@@ -681,9 +681,6 @@ kbd { padding: 0 5px; border: 1px solid var(--line); border-bottom-width: 2px; b
 .msg th, .msg td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
 .msg thead th { background: var(--panel-2); font-weight: 700; white-space: nowrap; }
 .msg tbody tr:last-child td { border-bottom: 0; }
-.mermaid-block .mermaid-src { margin: 0; padding: 26px 14px 12px; overflow-x: auto; border-radius: var(--r-lg); background: var(--code-bg); color: var(--code-ink); font: var(--fs-sm)/1.55 var(--mono); white-space: pre; }
-.mermaid-block[data-rendered="true"] .mermaid-src { padding: 12px; background: var(--panel-2); color: var(--ink); text-align: center; }
-.mermaid-block svg { max-width: 100%; height: auto; }
 .msg ul, .msg ol { margin: 0 0 var(--sp-3); padding-left: var(--sp-6); }
 .msg li { margin: 2px 0; }
 .msg strong { font-weight: 700; }

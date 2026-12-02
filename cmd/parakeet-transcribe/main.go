@@ -17,7 +17,7 @@ import (
 
 func main() {
 	modelPath := flag.String("model", "", "path to a Parakeet-TDT GGUF or a Phonon model.fermion next to config.json")
-	audioPath := flag.String("audio", "", "path to an audio file (any format if ffmpeg is on PATH; otherwise a 16-bit or float32 PCM WAV)")
+	audioPath := flag.String("audio", "", "path to a PCM16 or IEEE float32 WAV file")
 	verbose := flag.Bool("v", false, "print encode/decode progress to stderr")
 	flag.Parse()
 

@@ -225,10 +225,9 @@ cleanup.
 
 Nothing is synchronised to a third party by default. Assets use `no-store` and
 same-origin security headers; run on a trusted local address unless a reverse
-proxy adds network security. The embedded UI loads no packages, fonts, or
-scripts by default. An operator can opt into a Mermaid renderer with
-`?mermaid=jsdelivr` (or `unpkg`/`cdnjs`); only then is that chosen origin added
-to the page's content-security policy.
+proxy adds network security. The embedded UI uses same-origin scripts and
+styles with system fonts. Fenced Mermaid sources are displayed as copyable
+code blocks.
 
 **Model & chat** presents discovered GGUFs as a searchable library with
 architecture, file size, context length, compatibility, load progress, and the
@@ -344,6 +343,14 @@ The standalone CLI uses the same model loading and decode schedule:
 go run ./cmd/voxtral-transcribe --model /path/to/voxtral.gguf --audio clip.wav
 ```
 
+It accepts PCM16 or IEEE float32 WAV, averages channels and linearly
+resamples to 16 kHz. Export MP3 and other formats as WAV before using the
+CLI. The `--max-extra-steps` flag adds encoded silence on the right
+(default zero). Decoding never repeats the final embedding beyond the
+encoded audio span. GGUF Q/K projections use split-half RoPE to match
+their permuted rows. Control tokens such as `[STREAMING_WORD]` are
+excluded from the transcript.
+
 ### Object detection
 
 `GET /models/detection` lists YOLOv8/YOLO11 checkpoints (`.safetensors` or
@@ -397,12 +404,6 @@ Boxes are in source-image pixels. Loaded networks stay cached (two at a time),
 and at most two detections run concurrently. Like the audio routes, these
 routes are part of the model catalog feature and are disabled in the browser
 deployment profile.
-
-It optionally uses ffmpeg for broader file support. Its `--max-extra-steps`
-flag adds encoded silence on the right (default zero); decoding never repeats
-the final embedding beyond the encoded audio span. GGUF Q/K projections use
-split-half RoPE to match their permuted rows. Control tokens such as
-`[STREAMING_WORD]` are excluded from the transcript.
 
 ## Context and prefix cache
 

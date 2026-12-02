@@ -9,7 +9,7 @@
   <meta name="color-scheme" content="light dark">
   <link rel="stylesheet" href="/style.css">
 </head>
-<body class="chat" data-mermaid-cdn="{{.MermaidCDN}}" data-local-runtime="{{.HasLocalRuntime}}" data-deployment-mode="{{.DeploymentMode}}" data-browser-only="{{.BrowserOnly}}" data-admin-required="{{.AdminRequired}}" data-admin-authorized="{{.AdminAuthorized}}" data-features="{{.Features}}" data-network-exposed="{{.NetworkExposed}}" data-ui-mode="simple">
+<body class="chat" data-local-runtime="{{.HasLocalRuntime}}" data-deployment-mode="{{.DeploymentMode}}" data-browser-only="{{.BrowserOnly}}" data-admin-required="{{.AdminRequired}}" data-admin-authorized="{{.AdminAuthorized}}" data-features="{{.Features}}" data-network-exposed="{{.NetworkExposed}}" data-ui-mode="simple">
 <a class="skip-link" href="#prompt">Skip to message input</a>
 
 <!-- Icon sprite: plain geometric outlines, hand-drawn for this page, so every
@@ -811,16 +811,7 @@
                 <option value="classic">Classic desktop</option>
               </select>
             </label>
-            <label>Render Mermaid diagrams via
-              <select id="mermaidCDN">
-                <option value="">Off — show the source</option>
-                <option value="jsdelivr">jsDelivr</option>
-                <option value="unpkg">unpkg</option>
-                <option value="cdnjs">cdnjs</option>
-              </select>
-            </label>
           </div>
-          <p class="settings-note">Mermaid is not bundled. Choosing a CDN reloads this page and permits scripts from that origin; “Off” keeps the strict same-origin policy.</p>
         </section>
 
         <section class="settings-section" data-advanced>
@@ -1169,7 +1160,6 @@
   <p style="padding:2rem;text-align:center;">GopherLLM Chat requires JavaScript to be enabled.</p>
 </noscript>
 
-{{if .MermaidScript}}<script src="{{.MermaidScript}}"></script>{{end}}
 <script src="/audio.js"></script>
 <script src="/vision.js"></script>
 <script src="/script.js"></script>

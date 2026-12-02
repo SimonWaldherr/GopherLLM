@@ -7,14 +7,14 @@ import (
 	"testing"
 )
 
-func TestOCRRejectsIncompatibleOptions(t *testing.T) {
+func TestOCRRejectsUnsupportedOptions(t *testing.T) {
 	tests := []struct {
 		args []string
 		want string
 	}{
-		{[]string{"--pages", "0", "doc.pdf"}, "require --backend mistral"},
-		{[]string{"--backend", "mistral", "--languages", "de-DE", "doc.pdf"}, "local OCR backend"},
-		{[]string{"--backend", "mistral", "--blocks", "doc.pdf"}, "require --format json"},
+		{[]string{"--pages", "0", "doc.pdf"}, "flag provided but not defined"},
+		{[]string{"--backend", "mistral", "doc.pdf"}, "optional ocr/mistral Go package"},
+		{[]string{"--format", "markdown", "doc.pdf"}, "unknown OCR output format"},
 		{[]string{"--languages", "de-DE,,en-US", "doc.pdf"}, "empty language tag"},
 		{[]string{"--backend", "auto", "doc.pdf"}, "unknown OCR backend"},
 	}

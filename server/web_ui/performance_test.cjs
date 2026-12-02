@@ -22,6 +22,13 @@ test('plain Markdown text stays escaped and inline formatting still renders', ()
   assert.match(rich, /<a href="https:\/\/example.org"[^>]*>https:\/\/example.org<\/a>/);
 });
 
+test('fenced Mermaid text uses the regular escaped code-block markup', () => {
+  const { renderMarkdown } = context;
+  const markdown = ['```mermaid', 'flowchart LR', 'A["<start>"] --> B["Finish & save"]', '```'].join('\n');
+  assert.equal(renderMarkdown(markdown), '<div class="codeblock"><span class="code-lang">mermaid</span>'
+    + '<pre><code>flowchart LR\nA[&quot;&lt;start&gt;&quot;] --&gt; B[&quot;Finish &amp; save&quot;]</code></pre></div>');
+});
+
 test('incremental reasoning matches the full parser at every token boundary', () => {
   const examples = [
     '', 'Plain answer with <html> and 🐹.',

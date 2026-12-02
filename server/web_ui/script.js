@@ -102,7 +102,7 @@ function renderInline(s) {
   return s.replace(/\u0000(\d+)\u0000/g, (whole, i) => spans[Number(i)]);
 }
 
-/* A GFM-shaped subset: fenced code (with Mermaid singled out), tables,
+/* A GFM-shaped subset: fenced code, tables,
    blockquotes, ATX headings, thematic breaks, and indent-nested lists.
    Deliberately hand-rolled rather than pulled from a CDN — the chat page runs
    under a strict CSP with no external script origin. */
@@ -118,14 +118,6 @@ function renderMarkdown(raw) {
   const isDivider = (s) => /^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(s);
 
   const renderCode = (lang, body) => {
-    // Mermaid is emitted as-is for the optional diagram pass; without a
-    // renderer present it still reads as a labelled source block.
-    if (/^mermaid$/i.test(lang)) {
-      return '<div class="codeblock mermaid-block"><span class="code-lang">mermaid</span>'
-        + '<pre class="mermaid-src">' + escapeHTML(body) + "</pre>"
-        + '<div class="mermaid-hint" hidden>Diagrams are off. <button type="button" class="mermaid-enable">Turn them on in Settings</button></div>'
-        + "</div>";
-    }
     return '<div class="codeblock">' + (lang ? '<span class="code-lang">' + escapeHTML(lang) + "</span>" : "")
       + "<pre><code>" + escapeHTML(body) + "</code></pre></div>";
   };
@@ -311,68 +303,6 @@ function attachDetailsButton(el, meta) {
     button.title = open ? "Hide details" : "Answer details";
   });
   messageFooter(el).appendChild(button);
-}
-
-/* Renders any Mermaid sources in container, or — when no renderer was loaded —
-   reveals the one-click route to the Settings control that would load one. */
-let mermaidSeq = 0;
-// "neutral" is a light diagram theme; picking it unconditionally left dark
-// and nord users with dark strokes/labels on the dark .mermaid-block
-// background (near-illegible), and the render was never repeated after a
-// theme switch, so it stayed wrong even after moving back to a light theme.
-function mermaidScheme() {
-  const theme = document.body.dataset.theme;
-  const wantDark = theme === "dark" || theme === "nord" ||
-    (!theme && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  return wantDark ? "dark" : "neutral";
-}
-
-function renderMermaid(container) {
-  const blocks = container.querySelectorAll(".mermaid-block");
-  if (!blocks.length) return;
-  const ready = typeof window.mermaid !== "undefined";
-  const scheme = mermaidScheme();
-  if (ready && renderMermaid.scheme !== scheme) {
-    // securityLevel "strict" makes Mermaid sanitize the diagram text, which
-    // matters because the diagram was written by a model.
-    window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: scheme });
-    renderMermaid.scheme = scheme;
-  }
-  blocks.forEach((block) => {
-    const source = block.querySelector(".mermaid-src");
-    const hint = block.querySelector(".mermaid-hint");
-    if (source && !block.dataset.src) block.dataset.src = source.textContent;
-    if (block.dataset.rendered === "true") return;
-    if (!ready || !source) {
-      if (hint) hint.hidden = false;
-      return;
-    }
-    const id = "mermaid-" + (++mermaidSeq);
-    window.mermaid.render(id, block.dataset.src || source.textContent).then(({ svg }) => {
-      source.innerHTML = svg;
-      block.dataset.rendered = "true";
-      if (hint) hint.hidden = true;
-    }).catch((error) => {
-      // A diagram the model got syntactically wrong should not blank the
-      // answer; leave the source visible and say why.
-      if (hint) {
-        hint.hidden = false;
-        hint.textContent = "Diagram could not be drawn: " + (error && error.message ? error.message : "invalid Mermaid syntax");
-      }
-    });
-  });
-}
-
-// Called after a theme switch: an already-rendered diagram keeps its old SVG
-// forever otherwise, since renderMermaid only touches unrendered blocks.
-function redrawMermaidForTheme() {
-  if (typeof window.mermaid === "undefined") return;
-  document.querySelectorAll('.mermaid-block[data-rendered="true"]').forEach((block) => {
-    const source = block.querySelector(".mermaid-src");
-    if (source && block.dataset.src) source.textContent = block.dataset.src;
-    block.dataset.rendered = "";
-  });
-  renderMermaid(document);
 }
 
 function addCodeCopyButtons(container) {
@@ -1491,7 +1421,6 @@ function planSettingsSearch(pages, query, activeKey, simple) {
   const powerCommandsEl = $("powerCommands");
   const powerOptionsEl = $("powerOptions");
   const goalRoundsEl = $("goalRounds");
-  const mermaidCDNEl = $("mermaidCDN");
   const commandMenuEl = $("commandMenu");
   const promptHintEl = $("promptHint");
   const batchEl = $("batch");
@@ -1693,7 +1622,7 @@ function planSettingsSearch(pages, query, activeKey, simple) {
   const MAX_CHATS = 100;
   let chats = [];
   let activeID = "";
-  let preferences = { theme: "system", power: false, composerPro: false, goalRounds: 3, embeddingModel: "", mermaidCDN: "", storageMode: "browser", showAgentActivity: true, showUnsupportedModels: false, inferenceMode: "server" };
+  let preferences = { theme: "system", power: false, composerPro: false, goalRounds: 3, embeddingModel: "", storageMode: "browser", showAgentActivity: true, showUnsupportedModels: false, inferenceMode: "server" };
   let busy = false;
   let tuning = false;
   let loadingModel = false;
@@ -2088,7 +2017,6 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     if (value === "system") delete document.body.dataset.theme;
     else document.body.dataset.theme = value;
     themeSelectEl.value = value;
-    redrawMermaidForTheme();
   }
 
   function renderStorageStatus(info) {
@@ -2872,7 +2800,6 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     if (result.answer) {
       content.innerHTML = renderMarkdown(result.answer);
       addCodeCopyButtons(content);
-      renderMermaid(content);
     } else if (calls.length) {
       content.remove();
     } else {
@@ -3013,8 +2940,8 @@ function planSettingsSearch(pages, query, activeKey, simple) {
   }
 
   /* Appends exactly the chat's newest message to the existing DOM instead of
-     tearing down and re-parsing every prior message (markdown, Mermaid,
-     code-copy buttons and all) the way renderConversation() does. Callers
+     tearing down and re-parsing every prior message the way
+     renderConversation() does. Callers
      that just pushed one message onto an already-rendered chat -- submit,
      /goal, and expert one-shots -- use this so a turn costs O(1) instead of
      O(conversation length). */
@@ -7955,8 +7882,7 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     showAgentActivityEl.addEventListener("change", () => {
       preferences.showAgentActivity = showAgentActivityEl.checked;
       // A pure visibility change: hide/show the disclosures already in the
-      // DOM instead of tearing down and re-parsing the whole conversation
-      // (markdown, Mermaid, the lot) just to flip one toggle.
+      // DOM instead of re-rendering the whole conversation.
       messagesEl.querySelectorAll(".activity-details").forEach((details) => {
         details.hidden = !showAgentActivityEl.checked;
       });
@@ -7967,34 +7893,6 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     preferences.goalRounds = boundedNumber(goalRoundsEl.value, 3, 2, 8, true);
     goalRoundsEl.value = preferences.goalRounds;
     save();
-  });
-
-  /* The CDN choice lives in the browser, but the CSP that permits it is a
-     response header — so applying it means reloading /chat with the choice as
-     a query parameter, which the server validates against its own list. */
-  function applyMermaidChoice(cdn, reload) {
-    const value = ["jsdelivr", "unpkg", "cdnjs"].includes(cdn) ? cdn : "";
-    preferences.mermaidCDN = value;
-    if (mermaidCDNEl) mermaidCDNEl.value = value;
-    if (!reload || value === ((document.body.dataset.mermaidCdn || ""))) return;
-    const url = new URL(window.location.href);
-    if (value) url.searchParams.set("mermaid", value);
-    else url.searchParams.delete("mermaid");
-    save().then(() => { window.location.replace(url.toString()); });
-  }
-  if (mermaidCDNEl) {
-    mermaidCDNEl.addEventListener("change", () => applyMermaidChoice(mermaidCDNEl.value, true));
-  }
-  // The hint under an unrendered diagram is the discovery path: it appears the
-  // first time a model emits Mermaid and leads straight to the control.
-  document.addEventListener("click", (event) => {
-    const button = event.target.closest && event.target.closest(".mermaid-enable");
-    if (!button) return;
-    setSettingsTab("workspace");
-    openSettings();
-    if (mermaidCDNEl) {
-      mermaidCDNEl.focus();
-    }
   });
 
   batchCloseEl.addEventListener("click", closeBatch);
@@ -8103,7 +8001,6 @@ function planSettingsSearch(pages, query, activeKey, simple) {
         composerPro: stored.preferences.composerPro === true,
         goalRounds: boundedNumber(stored.preferences.goalRounds, 3, 2, 8, true),
         embeddingModel: typeof stored.preferences.embeddingModel === "string" ? stored.preferences.embeddingModel : "",
-        mermaidCDN: typeof stored.preferences.mermaidCDN === "string" ? stored.preferences.mermaidCDN : "",
         storageMode: stored.preferences.storageMode === "server" ? "server" : "browser",
         showAgentActivity: stored.preferences.showAgentActivity !== false,
         showUnsupportedModels: stored.preferences.showUnsupportedModels === true,
@@ -8122,7 +8019,6 @@ function planSettingsSearch(pages, query, activeKey, simple) {
   if (!activeID) activeID = chats.slice().sort((a, b) => b.updatedAt - a.updatedAt)[0].id;
   applyTheme(preferences.theme);
   applyPowerPreference(preferences.power);
-  applyMermaidChoice(preferences.mermaidCDN, true);
   workspaceStorageMode = preferences.storageMode;
   storageModeEl.value = workspaceStorageMode;
   renderStorageStatus(await storageStatus());

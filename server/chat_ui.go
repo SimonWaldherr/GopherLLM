@@ -159,8 +159,8 @@ type cachedChatPage struct {
 	plainLength, gzipLength string
 }
 
-// A handler's template depends only on its fixed options plus model name,
-// diagram choice and authorization. Keying by the complete data prevents a
+// A handler's template depends only on its fixed options plus model name
+// and authorization. Keying by the complete data prevents a
 // model swap or an administrator request from reusing another page variant.
 // A fixed bound also prevents repeated model changes from retaining old pages.
 type chatPageCache struct {
@@ -226,10 +226,6 @@ type chatTemplateData struct {
 	TopK          int
 	MinP          float32
 	RepeatPenalty float32
-	// MermaidCDN is the validated CDN key ("" when diagrams are off) and
-	// MermaidScript the full script URL the page should load.
-	MermaidCDN    string
-	MermaidScript string
 	// HasLocalRuntime reports whether this server was started with a valid
 	// WasmDir (see HandlerOptions.WasmDir) — the page only offers the
 	// "run locally in this browser tab" inference-mode toggle when true.
@@ -293,11 +289,7 @@ func registerChatUIRoutes(mux *http.ServeMux, state *runnerState, opts HandlerOp
 		http.Redirect(w, req, "/chat", http.StatusFound)
 	})
 	mux.HandleFunc("/chat", func(w http.ResponseWriter, req *http.Request) {
-		// The diagram renderer is chosen in the browser's Settings, but the
-		// CSP that permits it is a response header, so the choice travels
-		// back as a query parameter and is validated against the map above.
-		mermaid := mermaidChoice(req.URL.Query().Get("mermaid"))
-		setChatUIHeaders(w, mermaid, hasLocalRuntime)
+		setChatUIHeaders(w, hasLocalRuntime)
 		w.Header().Set("content-type", "text/html; charset=utf-8")
 		model := modelID(state.get())
 		hasModel := model != ""
@@ -314,7 +306,6 @@ func registerChatUIRoutes(mux *http.ServeMux, state *runnerState, opts HandlerOp
 			TopK:            opts.Defaults.Sampler.TopK,
 			MinP:            opts.Defaults.Sampler.MinP,
 			RepeatPenalty:   opts.Defaults.Sampler.RepeatPenalty,
-			MermaidCDN:      mermaid,
 			HasLocalRuntime: hasLocalRuntime,
 			Features:        features,
 			NetworkExposed:  opts.NetworkExposed,
@@ -324,9 +315,6 @@ func registerChatUIRoutes(mux *http.ServeMux, state *runnerState, opts HandlerOp
 			AdminAuthorized: deployment.adminAuthorized(req),
 		}
 		data.HasImageGeneration = opts.ImageModelDir != "" && !deployment.mode.browserOnly()
-		if cdn, ok := mermaidCDNs[mermaid]; ok {
-			data.MermaidScript = cdn.Script
-		}
 		page, err := pages.render(data)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -337,33 +325,33 @@ func registerChatUIRoutes(mux *http.ServeMux, state *runnerState, opts HandlerOp
 		}
 	})
 	mux.HandleFunc("/style.css", func(w http.ResponseWriter, req *http.Request) {
-		setChatUIHeaders(w, "", hasLocalRuntime)
+		setChatUIHeaders(w, hasLocalRuntime)
 		w.Header().Set("content-type", "text/css; charset=utf-8")
 		writeStaticAsset(w, req, chatCSSAsset)
 	})
 	mux.HandleFunc("/audio.js", func(w http.ResponseWriter, req *http.Request) {
-		setChatUIHeaders(w, "", hasLocalRuntime)
+		setChatUIHeaders(w, hasLocalRuntime)
 		w.Header().Set("content-type", "text/javascript; charset=utf-8")
 		writeStaticAsset(w, req, audioJSAsset)
 	})
 	mux.HandleFunc("/vision.js", func(w http.ResponseWriter, req *http.Request) {
-		setChatUIHeaders(w, "", hasLocalRuntime)
+		setChatUIHeaders(w, hasLocalRuntime)
 		w.Header().Set("content-type", "text/javascript; charset=utf-8")
 		writeStaticAsset(w, req, visionJSAsset)
 	})
 	mux.HandleFunc("/audio-worklet.js", func(w http.ResponseWriter, req *http.Request) {
-		setChatUIHeaders(w, "", hasLocalRuntime)
+		setChatUIHeaders(w, hasLocalRuntime)
 		w.Header().Set("content-type", "text/javascript; charset=utf-8")
 		writeStaticAsset(w, req, audioWorkletJSAsset)
 	})
 	mux.HandleFunc("/script.js", func(w http.ResponseWriter, req *http.Request) {
-		setChatUIHeaders(w, "", hasLocalRuntime)
+		setChatUIHeaders(w, hasLocalRuntime)
 		w.Header().Set("content-type", "text/javascript; charset=utf-8")
 		writeStaticAsset(w, req, chatJSAsset)
 	})
 	if hasLocalRuntime {
 		mux.HandleFunc("/wasm-bridge.js", func(w http.ResponseWriter, req *http.Request) {
-			setChatUIHeaders(w, "", hasLocalRuntime)
+			setChatUIHeaders(w, hasLocalRuntime)
 			w.Header().Set("content-type", "text/javascript; charset=utf-8")
 			writeStaticAsset(w, req, wasmBridgeJSAsset)
 		})
@@ -372,43 +360,12 @@ func registerChatUIRoutes(mux *http.ServeMux, state *runnerState, opts HandlerOp
 
 // setChatUIHeaders keeps the local browser workspace private to this origin:
 // chat HTML is never cached; public assets revalidate their content hashes.
-// mermaidCDNs are the only origins the chat page may load a diagram renderer
-// from. Mermaid is ~2.8 MB, so embedding it would inflate every binary for a
-// feature most sessions never use; loading it from a CDN is the alternative,
-// and that means punching a hole in the CSP. The hole is kept as small as
-// possible: one operator-chosen origin, named here rather than assembled from
-// user input, and absent entirely unless a choice was made.
-var mermaidCDNs = map[string]struct {
-	Origin string
-	Script string
-}{
-	"jsdelivr": {"https://cdn.jsdelivr.net", "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"},
-	"unpkg":    {"https://unpkg.com", "https://unpkg.com/mermaid@11/dist/mermaid.min.js"},
-	"cdnjs":    {"https://cdnjs.cloudflare.com", "https://cdnjs.cloudflare.com/ajax/libs/mermaid/11.4.1/mermaid.min.js"},
-}
-
-// mermaidChoice validates a requested CDN key, returning "" for "no diagrams".
-func mermaidChoice(raw string) string {
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if _, ok := mermaidCDNs[key]; ok {
-		return key
-	}
-	return ""
-}
-
-func setChatUIHeaders(w http.ResponseWriter, mermaidCDN string, allowWasm bool) {
+func setChatUIHeaders(w http.ResponseWriter, allowWasm bool) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	script, style := "'self'", "'self'"
-	if cdn, ok := mermaidCDNs[mermaidCDN]; ok {
-		script += " " + cdn.Origin
-		// Mermaid styles the SVG it builds with inline <style>, so drawing a
-		// diagram needs this. It is scoped to the page that opted in: with no
-		// CDN chosen the policy stays strict.
-		style += " 'unsafe-inline'"
-	}
+	script := "'self'"
 	if allowWasm {
 		// Compiling same-origin-fetched WebAssembly bytes needs this even
 		// though the page never uses JS eval() — browsers gate
@@ -418,7 +375,7 @@ func setChatUIHeaders(w http.ResponseWriter, mermaidCDN string, allowWasm bool) 
 		// actually started with local wasm assets to offer.
 		script += " 'wasm-unsafe-eval'"
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; script-src "+script+"; style-src "+style)
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; script-src "+script+"; style-src 'self'")
 }
 
 // fileReadable reports whether path exists and is a regular, openable file

@@ -1,8 +1,8 @@
 # Timestral forecasting
 
-GopherLLM executes Mistral's Timestral forecasts on the CPU. The model
-directory contains the published `config.json` and `model.safetensors`.
-Inference uses Go and the local weights.
+GopherLLM executes Mistral's Timestral 5M, 28M, 123M and 209M checkpoints on
+the CPU. The model directory contains the published `config.json` and
+`model.safetensors`. Inference uses Go and the local weights.
 [Timestral release](https://mistral.ai/news/timestral/) ·
 [Published checkpoints](https://huggingface.co/models?author=mistralai&search=Timestral)
 

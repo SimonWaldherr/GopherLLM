@@ -1,7 +1,6 @@
 # OCR
 
-`gopherllm ocr` reads images and PDFs. The default backend uses Apple Vision
-on the Mac. Use `--backend mistral` to send a document to Mistral OCR 4.1.
+`gopherllm ocr` reads images and PDFs on macOS using Apple Vision.
 
 ## On-device OCR on macOS
 
@@ -24,32 +23,38 @@ download. The Go package
 [`ocr/applevision`](https://pkg.go.dev/github.com/SimonWaldherr/GopherLLM/ocr/applevision)
 provides `Available`, `Recognize` for bytes and `RecognizeFile` for files.
 
-## Mistral OCR 4.1
+## Optional Mistral OCR client for Go
 
-Set `MISTRAL_API_KEY` in the environment and select the remote backend
-explicitly. GopherLLM sends the document as a data URL to Mistral's
-`POST /v1/ocr` endpoint over HTTPS. This applies to the whole file even when
-`--pages` selects specific pages for processing. The client encodes the
-file in chunks and sends a fixed HTTP content length.
+The CLI now runs OCR locally. Existing integrations that need Mistral's
+document layout or tables can explicitly import its Go client and pass
+their API key. The client uploads the entire file over HTTPS, including
+when `Pages` selects a subset for processing.
+[`ocr/mistral` Go package](https://pkg.go.dev/github.com/SimonWaldherr/GopherLLM/ocr/mistral)
 
-```sh
-./bin/gopherllm ocr --backend mistral ./invoice.pdf
-./bin/gopherllm ocr --backend mistral --format json --pages 0,2-4 \
-  --confidence block --table-format markdown ./invoice.pdf
+```go
+import mistralocr "github.com/SimonWaldherr/GopherLLM/ocr/mistral"
+
+// In the calling application, obtain apiKey from its configuration.
+client := mistralocr.Client{APIKey: apiKey}
+result, err := client.ProcessFile(ctx, "invoice.pdf", mistralocr.Options{
+    Pages:                       "0,2-4",
+    IncludeBlocks:               true,
+    ConfidenceScoresGranularity: "block",
+    TableFormat:                 "markdown",
+})
 ```
 
-The default output is page Markdown. JSON includes the model, per-page results
-and usage information. `--blocks` adds structured layout and bounding boxes.
-`--confidence` accepts `page`, `word` or `block`. Block confidence also
-requests layout blocks. `--table-format markdown` or `--table-format html`
-returns tables as separate entries. The Go package
-[`ocr/mistral`](https://pkg.go.dev/github.com/SimonWaldherr/GopherLLM/ocr/mistral)
-also exposes options for a different model ID, table format, extracted images
-and separate headers and footers.
+The response includes the model, page Markdown and usage information.
+Options cover layout blocks, confidence scores, Markdown or HTML tables,
+extracted images, and separate headers and footers.
 
-Mistral publishes OCR 4.1 as a hosted service. The offline backend uses Apple's
-text recognizer. [Mistral OCR 4.1](https://docs.mistral.ai/models/ocr-4-1) ·
-[Mistral OCR API](https://docs.mistral.ai/api/endpoint/ocr)
+Mistral documents OCR 4.1 as an API model and offers a self-managed
+container for the OCR 4 family to enterprise customers. No public OCR 4.1
+checkpoint is documented for loading into GopherLLM. The offline backend
+uses Apple's text recognizer.
+[Mistral OCR 4.1](https://docs.mistral.ai/models/ocr-4-1) ·
+[Mistral OCR API](https://docs.mistral.ai/api/endpoint/ocr) ·
+[OCR 4 self-hosting](https://mistral.ai/news/ocr-4/)
 
 ## Tests
 

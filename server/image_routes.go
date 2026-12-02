@@ -166,19 +166,19 @@ func registerImageRoutes(mux *http.ServeMux, opts HandlerOptions, generate image
 	}))
 	if opts.ChatUI {
 		mux.HandleFunc("GET /images", func(w http.ResponseWriter, req *http.Request) {
-			setChatUIHeaders(w, "", false)
+			setChatUIHeaders(w, false)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			if req.Method != http.MethodHead {
 				_, _ = io.WriteString(w, imagesHTML)
 			}
 		})
 		mux.HandleFunc("GET /images.js", func(w http.ResponseWriter, req *http.Request) {
-			setChatUIHeaders(w, "", false)
+			setChatUIHeaders(w, false)
 			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 			writeStaticAsset(w, req, imagesJSAsset)
 		})
 		mux.HandleFunc("GET /images.css", func(w http.ResponseWriter, req *http.Request) {
-			setChatUIHeaders(w, "", false)
+			setChatUIHeaders(w, false)
 			w.Header().Set("Content-Type", "text/css; charset=utf-8")
 			writeStaticAsset(w, req, imagesCSSAsset)
 		})

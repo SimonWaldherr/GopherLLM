@@ -127,14 +127,13 @@ func TestChatPageCacheSeparatesAndBoundsVariants(t *testing.T) {
 	for _, variant := range []chatTemplateData{
 		{Title: "Chat", Model: "second-model", HasModel: true},
 		{Title: "Chat", Model: "first-model", HasModel: true, AdminAuthorized: true},
-		{Title: "Chat", Model: "first-model", HasModel: true, MermaidCDN: "unpkg", MermaidScript: mermaidCDNs["unpkg"].Script},
 	} {
 		page, err := cache.render(variant)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if page == first || bytes.Equal(page.plain, first.plain) {
-			t.Fatal("changed model/admin/CDN reused another template variant")
+			t.Fatal("changed model or authorization reused another template variant")
 		}
 		var expected bytes.Buffer
 		if err := chatTemplate.Execute(&expected, variant); err != nil {
