@@ -174,7 +174,26 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte) *m
 		return nil
 	}
 	fail := func() *metalDenseState { s.close(); return nil }
+	shareF32 := os.Getenv("GOPHERLLM_METAL_DENSE_SHARED_KV") != "0"
 	for i := range w.Layers {
+		// Bind shared K/V before layer setup so Metal can skip allocating
+		// staging buffers. An unshareable F32 layer still gets staging.
+		if s.format == kvF16 {
+			keys, values := k.K16[i], k.V16[i]
+			s.pin.Pin(&keys[0])
+			s.pin.Pin(&values[0])
+			if !s.decoder.BindCacheF16(i, keys, values) {
+				return fail()
+			}
+			s.sharedK[i], s.sharedV[i] = unsafe.Pointer(&keys[0]), unsafe.Pointer(&values[0])
+		} else if shareF32 && metalKVShareable(k.K[i]) && metalKVShareable(k.V[i]) {
+			keys, values := k.K[i], k.V[i]
+			s.pin.Pin(&keys[0])
+			s.pin.Pin(&values[0])
+			if s.decoder.BindCache(i, keys, values) {
+				s.sharedK[i], s.sharedV[i] = unsafe.Pointer(&keys[0]), unsafe.Pointer(&values[0])
+			}
+		}
 		l := &w.Layers[i]
 		// Per-layer windows can differ on models with interleaved SWA.
 		window := 0
@@ -188,22 +207,6 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte) *m
 			}
 		} else if !s.bindQuantizedLayer(c, l, i, window, mapping) {
 			return fail()
-		}
-		if s.format == kvF16 {
-			s.pin.Pin(&k.K16[i][0])
-			s.pin.Pin(&k.V16[i][0])
-			if !s.decoder.BindCacheF16(i, k.K16[i], k.V16[i]) {
-				return fail()
-			}
-			s.sharedK[i] = unsafe.Pointer(&k.K16[i][0])
-			s.sharedV[i] = unsafe.Pointer(&k.V16[i][0])
-		} else if os.Getenv("GOPHERLLM_METAL_DENSE_SHARED_KV") != "0" && metalKVShareable(k.K[i]) && metalKVShareable(k.V[i]) {
-			s.pin.Pin(&k.K[i][0])
-			s.pin.Pin(&k.V[i][0])
-			if s.decoder.BindCache(i, k.K[i], k.V[i]) {
-				s.sharedK[i] = unsafe.Pointer(&k.K[i][0])
-				s.sharedV[i] = unsafe.Pointer(&k.V[i][0])
-			}
 		}
 	}
 	runtime.SetFinalizer(s, (*metalDenseState).close)

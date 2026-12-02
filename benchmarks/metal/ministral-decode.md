@@ -108,6 +108,38 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_F16_KV_STEPS=64 \
   go test -tags metal ./internal/engine -run '^TestMetalMinistralF16KV$' -count=2 -v
 ```
 
+## Shared FP32 KV setup
+
+The dense decoder binds page-aligned Go K/V buffers before setting up
+each Metal layer. The layer allocates staging buffers only when the
+shared binding is unavailable. At 8,192 reserved positions, this avoids
+52 temporary 32 MiB buffer allocations for the Ministral 3B geometry.
+The host cache still holds 1,664 MiB of KV payload.
+
+On the M2 Max, each A/B run alternated 12 warmed constructors per variant
+using the same mapped Ministral 3B Instruct Q4_K_M weights, aligned FP32
+cache and eight CPU threads. Only decoder construction is timed.
+
+| Reserved KV positions | Bind after layer setup → bind before, run 1 | Run 2 |
+| ---: | ---: | ---: |
+| 128 | 1.326 → 1.071 ms | 1.358 → 1.088 ms |
+| 8,192 | 1.650 → 1.079 ms | 1.631 → 1.090 ms |
+
+Both variants borrowed the cache in all 26 layers. The median change in
+physical footprint immediately after construction was about 1.09 MiB
+in both variants. That reading describes the completed constructor.
+The regression test also checks prefill, decode and readback with a mix
+of shared and staged layers and with all layers explicitly staged.
+
+Run the constructor test below on the current revision. For a comparison
+with `4d8b9f5`, run the same test file there in a separate checkout.
+
+```sh
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_KV_BIND_CONTEXT=8192 \
+  GOPHERLLM_MINISTRAL_KV_BIND_MODEL=/path/to/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf \
+  go test -tags metal ./internal/engine -run '^TestMetalMinistralKVBindSetup$' -count=2 -v
+```
+
 ## Q4_K header loads and attention merge
 
 The Q4_K decode projections load an aligned block header as one vector

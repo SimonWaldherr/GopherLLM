@@ -557,6 +557,24 @@ with the baseline, while the final logit and live state hashes differed
 for both variants. The production Q6_K decode kernel keeps its original
 loads and loop schedule.
 
+### Pairing Q6_K vocabulary rows
+
+A SIMD group reused the same activation loads for two vocabulary rows,
+with separate FP32 accumulators. The test changed only the vocabulary
+projection. It used the tied Q6_K head of Ministral 3B Instruct Q4_K_M
+with shared FP16 KV and an 8,192-token prefix on the M2 Max. Each run
+timed 64 fixed decode positions in ABBA order, with two samples per
+variant at each position.
+
+| Run | Single → paired, decode tokens/s | Single → paired, p95 step |
+| ---: | ---: | ---: |
+| 1 | 67.73 → 67.93 | 26.84 → 28.29 ms |
+| 2 | 67.77 → 68.01 | 25.75 → 26.45 ms |
+
+Both runs selected the same 64 greedy tokens. The maximum relative
+logit L2 difference was `8.72e-8`. The prototype was dropped after
+the small median gain and the slower p95.
+
 ### Q4_K projection and dispatch experiments
 
 The fixed-input comparison uses 64 prompt IDs and 32 decode steps. Where

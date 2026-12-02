@@ -643,7 +643,9 @@ static bool gllm_decode_layer(void* ptr,int index,void* q,void* k,void* v,void* 
  l->w[0]=q;l->w[1]=k;l->w[2]=v;l->w[3]=o;l->w[4]=gate;l->w[5]=up;l->w[6]=down;
  for(int i=0;i<7;i++)l->quant[i]=quant[i];
  l->window=window;l->norm=gllm_dec_buffer(d->dim);l->ffnNorm=gllm_dec_buffer(d->dim);
- if(!d->halfKV){
+ // A shared cache may already be bound by the caller. Allocate staging
+ // storage only when this layer will need its own K/V rows.
+ if(!d->halfKV && !l->sharedKV){
   l->k=gllm_dec_buffer((NSUInteger)d->maxlen*d->kvheads*128);l->v=gllm_dec_buffer((NSUInteger)d->maxlen*d->kvheads*128);
   if(l->k==nil || l->v==nil)return false;
  }
