@@ -1,10 +1,74 @@
 package engine
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"testing"
 )
+
+func clipstralAttentionFixture(dim, queries, keys int) (a clipstralAttentionTask, out []float32) {
+	rng := rand.New(rand.NewSource(95))
+	makeBatch := func(rows int) (b clipstralBatch) {
+		b.resize(rows, dim)
+		for i := range b.flat {
+			b.flat[i] = rng.Float32()*2 - 1
+		}
+		return b
+	}
+	q, k, v, result := makeBatch(queries), makeBatch(keys), makeBatch(keys), makeBatch(queries)
+	return clipstralAttentionTask{q: q.rows, k: &k, out: result.rows, values: v.flat,
+		dim: dim, head: 128, scale: float32(1 / math.Sqrt(128))}, result.flat
+}
+
+func TestClipstralAttentionTilesBitExact(t *testing.T) {
+	if !hasFastDotF32x4 {
+		t.Skip("four-query SIMD unavailable")
+	}
+	for _, shape := range []struct{ dim, queries, keys int }{
+		{1024, 129, 513}, {256, 7, 4129}, {1024, 5, 257}, {256, 4, 128},
+	} {
+		t.Run(fmt.Sprintf("%dx%d-dim%d", shape.queries, shape.keys, shape.dim), func(t *testing.T) {
+			a, out := clipstralAttentionFixture(shape.dim, shape.queries, shape.keys)
+			a.positions = clipstralQueries{first: 13}
+			heads := a.dim / a.head
+			a.runRows(0, len(a.q)*heads)
+			want := append([]float32(nil), out...)
+			for i := range out {
+				out[i] = -999
+			}
+			count := ((len(a.q) + 3) / 4) * heads
+			tiles := clipstralAttentionTiles{clipstralAttentionTask: &a, bulkScores: true}
+			tiles.runRows(1, min(3, count))
+			for _, row := range a.out[:4] {
+				for _, value := range row[:a.head] {
+					if value != -999 {
+						t.Fatalf("tile worker overwrote another worker's output: %g", value)
+					}
+				}
+			}
+			parallelChunksTask(count, tiles)
+			for i, value := range out {
+				if math.Float32bits(value) != math.Float32bits(want[i]) {
+					t.Fatalf("row %d channel %d: tiled %g, baseline %g", i/a.dim, i%a.dim, value, want[i])
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkClipstralCPUAttention(b *testing.B) {
+	for _, keys := range []int{2304, 9216} {
+		b.Run(fmt.Sprintf("128x%d", keys), func(b *testing.B) {
+			a, _ := clipstralAttentionFixture(1024, 128, keys)
+			a.run()
+			b.ReportAllocs()
+			for b.Loop() {
+				a.run()
+			}
+		})
+	}
+}
 
 func TestClipstralAxisRoPEMatchesDirectPhases(t *testing.T) {
 	const n, width, height, head, theta = 27, 4, 3, 128, 10000

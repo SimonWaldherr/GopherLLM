@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 )
 
 const clipstralDefaultImageSize = 448
@@ -25,8 +26,13 @@ type clipstralRGBResizer struct {
 // Clipstral's default processor resizes the longest side and rounds both
 // scaled sides up to the patch-merge grid before applying RGB normalization.
 func (m *ClipstralModel) clipstralImageSize(img image.Image, size int) (int, int, error) {
-	if img == nil || img.Bounds().Empty() {
+	if img == nil {
 		return 0, 0, fmt.Errorf("clipstral: empty image")
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if b.Empty() || w <= 0 || h <= 0 {
+		return 0, 0, fmt.Errorf("clipstral: invalid image bounds %v", b)
 	}
 	if size == 0 {
 		size = clipstralDefaultImageSize
@@ -35,8 +41,6 @@ func (m *ClipstralModel) clipstralImageSize(img image.Image, size int) (int, int
 	if unit == 0 || size < 1 || size/m.vision.patch > 90 {
 		return 0, 0, fmt.Errorf("clipstral: invalid image resolution %d", size)
 	}
-	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
 	scale := float64(size) / float64(max(w, h))
 	aligned := func(v int) int {
 		n := max(1, int(math.RoundToEven(float64(v)*scale)))
@@ -189,18 +193,111 @@ func (m *ClipstralModel) EmbedImage(ctx context.Context, img image.Image, size i
 	if err != nil {
 		return nil, err
 	}
-	var resizer clipstralRGBResizer
-	pixels, err := resizer.resize(ctx, img, w, h)
-	if err != nil {
+	return m.embedVisual(ctx, nil, []image.Image{img}, w, h, false)
+}
+
+// EmbedImages returns one normalized embedding per independent image, in
+// input order. A zero size selects 448 pixels. Images with the same resized
+// grid can share the Metal vision pass while keeping attention and pooling
+// independent for each image.
+func (m *ClipstralModel) EmbedImages(ctx context.Context, images []image.Image, size int) ([][]float32, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return m.EmbedImagePixels(ctx, pixels, w, h)
+	groups := make(map[[2]int][]int)
+	var grids [][2]int
+	for i, img := range images {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		w, h, err := m.clipstralImageSize(img, size)
+		if err != nil {
+			return nil, fmt.Errorf("clipstral: image %d: %w", i, err)
+		}
+		grid := [2]int{w, h}
+		if len(groups[grid]) == 0 {
+			grids = append(grids, grid)
+		}
+		groups[grid] = append(groups[grid], i)
+	}
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.mapped == nil {
+		return nil, fmt.Errorf("clipstral: model is closed")
+	}
+	results := make([][]float32, len(images))
+	if len(results) == 0 {
+		return results, nil
+	}
+	s := m.scratch.Get().(*clipstralScratch)
+	defer m.scratch.Put(s)
+	v := &m.vision
+	c, unit := v.tower.config, v.patch*v.merge
+	maxRows := v.tower.metal.maxVisionRows()
+	for _, grid := range grids {
+		width, height := grid[0], grid[1]
+		patches := (width / v.patch) * (height / v.patch)
+		merged := (width / unit) * (height / unit)
+		// Consume each chunk before reusing the merged-row scratch. The CPU
+		// path processes one image at a time.
+		for indices := range slices.Chunk(groups[grid], max(1, maxRows/patches)) {
+			load := func(i int) ([]float32, error) {
+				return m.resizeVisualImage(ctx, &s.resizer, images[indices[i]], width, height)
+			}
+			rows := s.visual.resize(len(indices)*merged, c.dim)
+			if err := v.frames(ctx, s, len(indices), width, height, load, rows); err != nil {
+				return nil, err
+			}
+			for i, index := range indices {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				pool := v.poolVisualRows(rows.rows[i*merged : (i+1)*merged])
+				result, err := clipstralProject(v.projection, pool, s.int8Activations)
+				if err != nil {
+					return nil, fmt.Errorf("clipstral: image %d: %w", index, err)
+				}
+				results[index] = result
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// resizeVisualImage is called with the model's read lock held. Image methods
+// can run caller code, so release the lock for resizing and recheck Close
+// before the caller resumes using weights.
+func (m *ClipstralModel) resizeVisualImage(ctx context.Context, resizer *clipstralRGBResizer, img image.Image, width, height int) (pixels []float32, err error) {
+	m.mu.RUnlock()
+	defer func() {
+		m.mu.RLock()
+		if err == nil && m.mapped == nil {
+			pixels, err = nil, fmt.Errorf("clipstral: model is closed")
+		}
+	}()
+	return resizer.resize(ctx, img, width, height)
+}
+
+func (v *clipstralVision) poolVisualRows(rows [][]float32) []float32 {
+	pool := rows[0]
+	rmsNormInto(pool, v.poolNorm, v.tower.config.eps, &pool)
+	for _, row := range rows[1:] {
+		rmsNormInto(row, v.poolNorm, v.tower.config.eps, &row)
+		for j, value := range row {
+			pool[j] = max(pool[j], value)
+		}
+	}
+	return pool
 }
 
 // EmbedVideoFrames embeds decoded frames in temporal order. The caller
 // selects the frames. A zero size uses the 224-pixel video example resolution.
 func (m *ClipstralModel) EmbedVideoFrames(ctx context.Context, frames []image.Image, size int) ([]float32, error) {
-	if len(frames) == 0 || len(frames) > clipstralMaxTokens {
+	if len(frames) == 0 || len(frames) > clipstralMaxVideoTokens {
 		return nil, fmt.Errorf("clipstral: invalid frame count %d", len(frames))
 	}
 	if size == 0 {
@@ -217,8 +314,8 @@ func (m *ClipstralModel) EmbedVideoFrames(ctx context.Context, frames []image.Im
 		}
 		if i == 0 {
 			width, height = w, h
-			if len(frames) > clipstralMaxTokens/((w/(m.vision.patch*m.vision.merge))*(h/(m.vision.patch*m.vision.merge))) {
-				return nil, fmt.Errorf("clipstral: frame sequence exceeds patch budget")
+			if _, _, err := m.vision.visualGrid(w, h, len(frames), clipstralMaxVideoTokens); err != nil {
+				return nil, err
 			}
 		} else if w != width || h != height {
 			return nil, fmt.Errorf("clipstral: frame %d resizes to %dx%d, want %dx%d", i, w, h, width, height)

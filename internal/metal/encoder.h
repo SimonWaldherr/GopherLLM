@@ -2,6 +2,9 @@ enum { ENC_Q, ENC_K, ENC_V, ENC_O, ENC_GATE, ENC_UP, ENC_DOWN, ENC_MATRICES };
 enum { ENC_X, ENC_NORM, ENC_QUERY, ENC_KEY, ENC_VALUE, ENC_ATTN, ENC_HIDDEN, ENC_OTHER, ENC_PHASE, ENC_STARTS, ENC_BUFFERS };
 enum { ENC_NORMALIZE, ENC_ROTATE, ENC_ATTENTION, ENC_ACTIVATE, ENC_RESIDUAL, ENC_BF16_VECTOR,
     ENC_ATTENTION_TILED, ENC_CAUSAL_TILED, ENC_GATHER_EOS, ENC_PIPELINES };
+enum { GLLMEncoderMaxRows = 8192, GLLMEncoderMaxAffineRows = 24 * 1024, GLLMEncoderFFNChunk = 512 };
+static const NSUInteger gllm_encoder_budget = 256 * 1024 * 1024;
+static const NSUInteger gllm_encoder_affine_budget = 640 * 1024 * 1024;
 
 typedef struct {
     GLLMMetalWeight w[ENC_MATRICES];
@@ -18,6 +21,8 @@ typedef struct {
 } GLLMEncoderGraph;
 
 static id<MTLComputePipelineState> gllm_encoder_pipes[ENC_PIPELINES];
+static NSString* gllm_encoder_matrix_source;
+static bool gllm_encoder_query_registers_default;
 
 static bool gllm_encoder_init(const char* source) {
     @autoreleasepool {
@@ -30,7 +35,8 @@ static bool gllm_encoder_init(const char* source) {
         bool matrix = [gllm_device supportsFamily:MTLGPUFamilyApple7];
         MTLCompileOptions* options = [[[MTLCompileOptions alloc] init] autorelease];
         if (matrix) [options setPreprocessorMacros:@{@"ENCODER_MATRIX_ATTENTION": @1}];
-        id<MTLLibrary> lib = [gllm_device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
+        NSString* shader = [NSString stringWithUTF8String:source];
+        id<MTLLibrary> lib = [gllm_device newLibraryWithSource:shader options:options error:&error];
         if (lib == nil) { gllm_set_error(@"failed to compile encoder graph", error); return false; }
         NSString* names[] = {@"encoder_norm", @"encoder_rotary", @"encoder_attention", @"encoder_activate",
             @"encoder_residual", @"encoder_bf16_vector", @"encoder_attention_tiled", @"encoder_attention_tiled", @"encoder_gather_eos"};
@@ -62,9 +68,68 @@ static bool gllm_encoder_init(const char* source) {
                 [gllm_encoder_pipes[i] release];
                 gllm_encoder_pipes[i] = nil;
             }
+        } else if (matrix) {
+            gllm_encoder_matrix_source = [shader retain];
+            gllm_encoder_query_registers_default = [[gllm_device name] isEqualToString:@"Apple M2 Max"];
         }
         return ok;
     }
+}
+
+typedef struct {
+    id<MTLComputePipelineState> rotary, scalar, tiled;
+} GLLMEncoderAttentionPipelines;
+
+static id<MTLComputePipelineState> gllm_encoder_attention_pipeline(id<MTLLibrary> lib, NSString* name,
+        MTLFunctionConstantValues* args, NSError** error) {
+    id<MTLFunction> fn = args != nil ? [lib newFunctionWithName:name constantValues:args error:error] : [lib newFunctionWithName:name];
+    id<MTLComputePipelineState> pipe = fn == nil ? nil : [gllm_device newComputePipelineStateWithFunction:fn error:error];
+    [fn release];
+    if ([pipe threadExecutionWidth] == 32 && [pipe maxTotalThreadsPerThreadgroup] >= 128) return pipe;
+    [pipe release];
+    return nil;
+}
+
+// The optional layouts compile only once, independently of the baseline.
+static bool gllm_encoder_attention_variant(bool retain_queries, bool head_major, bool required,
+        GLLMEncoderAttentionPipelines* result) {
+    static bool attempted[4];
+    static NSError* failures[4];
+    static GLLMEncoderAttentionPipelines variants[4];
+    unsigned index = (retain_queries ? 1 : 0) | (head_major ? 2 : 0);
+    if (!attempted[index]) {
+        attempted[index] = true;
+        NSError* error = nil;
+        MTLCompileOptions* options = [[[MTLCompileOptions alloc] init] autorelease];
+        NSMutableDictionary* macros = [NSMutableDictionary dictionaryWithObject:@1 forKey:@"ENCODER_MATRIX_ATTENTION"];
+        if (retain_queries) macros[@"ENCODER_QUERY_REGISTERS"] = @1;
+        if (head_major) macros[@"ENCODER_HEAD_MAJOR"] = @1;
+        [options setPreprocessorMacros:macros];
+        id<MTLLibrary> lib = [gllm_device newLibraryWithSource:gllm_encoder_matrix_source options:options error:&error];
+        MTLFunctionConstantValues* args = [[[MTLFunctionConstantValues alloc] init] autorelease];
+        bool causal = false;
+        [args setConstantValue:&causal type:MTLDataTypeBool atIndex:0];
+        GLLMEncoderAttentionPipelines pipes = {gllm_encoder_pipes[ENC_ROTATE], gllm_encoder_pipes[ENC_ATTENTION],
+            gllm_encoder_attention_pipeline(lib, @"encoder_attention_tiled", args, &error)};
+        if (head_major) {
+            pipes.rotary = gllm_encoder_attention_pipeline(lib, @"encoder_rotary", nil, &error);
+            pipes.scalar = gllm_encoder_attention_pipeline(lib, @"encoder_attention", nil, &error);
+        }
+        [lib release];
+        if (pipes.rotary == nil || pipes.scalar == nil || pipes.tiled == nil) {
+            if (head_major) { [pipes.rotary release]; [pipes.scalar release]; }
+            [pipes.tiled release];
+            failures[index] = [error retain];
+        } else {
+            variants[index] = pipes;
+        }
+    }
+    if (variants[index].tiled == nil) {
+        if (required) gllm_set_error(@"experimental encoder attention pipeline unavailable", failures[index]);
+        return false;
+    }
+    *result = variants[index];
+    return true;
 }
 
 static void* gllm_encoder_new(uint32_t dim, uint32_t hidden, uint32_t layers, float eps, bool affine) {
@@ -130,21 +195,63 @@ static bool gllm_encoder_set_matrix(void* ptr, uint32_t layer, uint32_t index, c
     }
 }
 
-static bool gllm_encoder_scratch(GLLMEncoderGraph* g, uint32_t rows, uint32_t phases, uint32_t positions) {
+static uint32_t gllm_encoder_max_bidirectional_rows(void* ptr) {
+    GLLMEncoderGraph* g = ptr;
+    if (g == NULL) return 0;
+    NSUInteger budget = g->affine ? gllm_encoder_affine_budget : gllm_encoder_budget;
+    uint32_t limit = g->affine ? GLLMEncoderMaxAffineRows : GLLMEncoderMaxRows;
+    uint32_t hidden = g->hidden * (g->affine ? 1 : 2);
+    NSUInteger bytes_per_row = ((NSUInteger)6*g->dim + 128)*sizeof(float);
+    NSUInteger fixed = ((NSUInteger)GLLMEncoderFFNChunk*hidden + 14*g->dim)*sizeof(float);
+    return (uint32_t)MIN((NSUInteger)limit, (budget-fixed)/bytes_per_row);
+}
+
+static uint32_t gllm_encoder_ffn_chunk(GLLMEncoderGraph* g, uint32_t rows, uint32_t kv_rows, uint32_t sequence) {
+    const char* setting = getenv("GOPHERLLM_METAL_ENCODER_FFN_CHUNK");
+    if (setting != NULL && *setting != '\0') {
+        char* end;
+        long n = strtol(setting, &end, 10);
+        if (*end == '\0' && n >= 1 && n <= GLLMEncoderFFNChunk) return MIN(rows, (uint32_t)n);
+    }
+    uint32_t hidden = g->hidden * (g->affine ? 1 : 2);
+    NSUInteger floats = (NSUInteger)rows*(4*g->dim+hidden) + (NSUInteger)kv_rows*2*g->dim + (NSUInteger)sequence*128;
+    if (rows <= GLLMEncoderMaxRows && floats <= gllm_encoder_budget/sizeof(float)) return rows;
+    return MIN(rows, GLLMEncoderFFNChunk);
+}
+
+static bool gllm_encoder_scratch(GLLMEncoderGraph* g, uint32_t rows, uint32_t kv_rows,
+        uint32_t phases, uint32_t positions, uint32_t ffn_rows, bool head_major) {
     NSUInteger d = (NSUInteger)rows * g->dim * sizeof(float);
-    NSUInteger h = (NSUInteger)rows * g->hidden * sizeof(float);
+    NSUInteger kv = (NSUInteger)kv_rows * g->dim * sizeof(float);
+    NSUInteger h = (NSUInteger)ffn_rows * g->hidden * sizeof(float);
     NSUInteger phase = (NSUInteger)phases * 128 * sizeof(float);
-    NSUInteger bytes[] = {d, d, d, d, d, d, h, g->affine ? 0 : h, phase, (NSUInteger)positions*sizeof(uint32_t)};
-    NSUInteger live = 0;
-    for (uint32_t i = 0; i < ENC_BUFFERS; ++i) live += MAX(bytes[i], [g->buffers[i] length]);
-    if (live > (NSUInteger)256*1024*1024) return false;
+    // The transposed K/V replace prior uses of the normalized input and
+    // attention slabs. Only these two buffers need KV padding in that mode.
+    NSUInteger raw_kv = head_major ? d : kv, rotated_kv = head_major ? kv : d;
+    NSUInteger bytes[] = {d, rotated_kv, d, raw_kv, raw_kv, rotated_kv, h,
+        g->affine ? 0 : h, phase, (NSUInteger)positions*sizeof(uint32_t)};
+    NSUInteger budget = g->affine && ffn_rows < rows ? gllm_encoder_affine_budget : gllm_encoder_budget;
+    NSUInteger required = 0, live = 0;
+    for (uint32_t i = 0; i < ENC_BUFFERS; ++i) {
+        required += bytes[i];
+        live += MAX(bytes[i], [g->buffers[i] length]);
+    }
+    if (required > budget) return false;
+    // A previous request may have needed more rows in a different buffer.
+    // Discard those oversized buffers before rejecting a valid new shape.
+    if (live > budget) {
+        for (uint32_t i = 0; i < ENC_BUFFERS; ++i) {
+            if ([g->buffers[i] length] <= bytes[i]) continue;
+            [g->buffers[i] release];
+            g->buffers[i] = nil;
+        }
+    }
     for (uint32_t i = 0; i < ENC_BUFFERS; ++i) {
         if (bytes[i] <= [g->buffers[i] length]) continue;
         MTLResourceOptions mode = i == ENC_X || i == ENC_PHASE || i == ENC_STARTS ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
-        id<MTLBuffer> replacement = [gllm_device newBufferWithLength:bytes[i] options:mode];
-        if (replacement == nil) return false;
         [g->buffers[i] release];
-        g->buffers[i] = replacement;
+        g->buffers[i] = [gllm_device newBufferWithLength:bytes[i] options:mode];
+        if (g->buffers[i] == nil) return false;
     }
     return true;
 }
@@ -168,15 +275,15 @@ static void gllm_encoder_linear(id<MTLComputeCommandEncoder> e, GLLMEncoderLayer
 }
 
 static void gllm_encoder_norm(id<MTLComputeCommandEncoder> e, GLLMEncoderGraph* g, GLLMEncoderLayer* vectors,
-        GLLMEncoderLayer* update, uint32_t step, uint32_t rows, uint32_t eos_offset) {
+        GLLMEncoderLayer* update, uint32_t step, uint32_t rows, uint32_t eos_offset, uint32_t first) {
     NSUInteger stride = (NSUInteger)g->dim * sizeof(float);
     uint32_t flags = (update != NULL) | (g->affine ? 2 : 0) | (g->affine && update != NULL ? 4 : 0);
     uint32_t norm = g->affine ? 2*step : step;
     id<MTLBuffer> b = vectors->vectors;
     struct {uint32_t dim, flags; float eps; uint32_t eos_offset;} p = {g->dim, flags, g->eps, eos_offset};
     [e setComputePipelineState:gllm_encoder_pipes[ENC_NORMALIZE]];
-    [e setBuffer:g->buffers[ENC_X] offset:0 atIndex:0];
-    [e setBuffer:g->buffers[ENC_QUERY] offset:0 atIndex:1];
+    [e setBuffer:g->buffers[ENC_X] offset:first*stride atIndex:0];
+    [e setBuffer:g->buffers[ENC_QUERY] offset:first*stride atIndex:1];
     [e setBuffer:update != NULL ? update->vectors : b
         offset:(g->affine && update != NULL ? (step == 0 ? 8 : 7)*stride : 0) atIndex:2];
     [e setBuffer:b offset:norm*stride atIndex:3];
@@ -188,12 +295,48 @@ static void gllm_encoder_norm(id<MTLComputeCommandEncoder> e, GLLMEncoderGraph* 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
+static void gllm_encoder_ffn(id<MTLComputeCommandEncoder> e, GLLMEncoderGraph* g, GLLMEncoderLayer* l, id<MTLBuffer> out, uint32_t rows) {
+    id<MTLBuffer>* b = g->buffers;
+    if (g->affine) {
+        gllm_encoder_linear(e, l, ENC_UP, b[ENC_NORM], b[ENC_HIDDEN], rows);
+    } else {
+        gllm_encoder_linear(e, l, ENC_GATE, b[ENC_NORM], b[ENC_HIDDEN], rows);
+        gllm_encoder_linear(e, l, ENC_UP, b[ENC_NORM], b[ENC_OTHER], rows);
+    }
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [e setComputePipelineState:gllm_encoder_pipes[ENC_ACTIVATE]];
+    [e setBuffer:b[ENC_HIDDEN] offset:0 atIndex:0];
+    [e setBuffer:(g->affine ? b[ENC_HIDDEN] : b[ENC_OTHER]) offset:0 atIndex:1];
+    [e setBuffer:l->vectors offset:g->affine ? (NSUInteger)9*g->dim*sizeof(float) : 0 atIndex:2];
+    uint32_t activation[] = {g->hidden, g->affine};
+    [e setBytes:activation length:sizeof(activation) atIndex:3];
+    [e dispatchThreads:MTLSizeMake(g->hidden, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gllm_encoder_linear(e, l, ENC_DOWN, b[ENC_HIDDEN], out, rows);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void gllm_encoder_residual(id<MTLComputeCommandEncoder> e, GLLMEncoderGraph* g, GLLMEncoderLayer* l,
+        id<MTLBuffer> update, uint32_t rows, uint32_t eos_offset, uint32_t first) {
+    NSUInteger stride = (NSUInteger)g->dim*sizeof(float);
+    [e setComputePipelineState:gllm_encoder_pipes[ENC_RESIDUAL]];
+    [e setBuffer:g->buffers[ENC_X] offset:first*stride atIndex:0];
+    [e setBuffer:update offset:0 atIndex:1];
+    [e setBuffer:l->vectors offset:g->affine ? 8*stride : 0 atIndex:2];
+    uint32_t p[] = {g->dim, g->affine, eos_offset};
+    [e setBytes:p length:sizeof(p) atIndex:3];
+    [e setBuffer:g->buffers[eos_offset != 0 ? ENC_STARTS : ENC_PHASE] offset:0 atIndex:4];
+    [e dispatchThreads:MTLSizeMake(g->dim, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
 static void gllm_encoder_layer(id<MTLComputeCommandEncoder> e, GLLMEncoderGraph* g, uint32_t index,
-        uint32_t rows, uint32_t sequence, bool causal, uint32_t queries, uint32_t eos_offset) {
+        uint32_t rows, uint32_t kv_rows, uint32_t sequence, bool causal, uint32_t queries, uint32_t eos_offset,
+        uint32_t ffn_rows, const GLLMEncoderAttentionPipelines* pipelines, bool head_major) {
     GLLMEncoderLayer* l = &g->layers[index];
     id<MTLBuffer>* b = g->buffers;
     NSUInteger stride = (NSUInteger)g->dim * sizeof(float);
-    gllm_encoder_norm(e, g, l, index == 0 ? NULL : &g->layers[index-1], 0, rows, 0);
+    bool chunked = ffn_rows < rows;
+    gllm_encoder_norm(e, g, l, index == 0 || chunked ? NULL : &g->layers[index-1], 0, rows, 0, 0);
     id<MTLBuffer> query_input = b[ENC_NORM];
     if (eos_offset != 0) {
         // The last block needs a full K/V prefix and only the EOS queries.
@@ -212,30 +355,37 @@ static void gllm_encoder_layer(id<MTLComputeCommandEncoder> e, GLLMEncoderGraph*
     gllm_encoder_linear(e, l, ENC_V, b[ENC_NORM], b[ENC_VALUE], rows);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    [e setComputePipelineState:gllm_encoder_pipes[ENC_ROTATE]];
+    id<MTLBuffer> keys = head_major ? b[ENC_NORM] : b[ENC_KEY];
+    id<MTLBuffer> values = head_major ? b[ENC_ATTN] : b[ENC_VALUE];
+    id<MTLBuffer> attention = head_major ? b[ENC_KEY] : b[ENC_ATTN];
+    [e setComputePipelineState:pipelines->rotary];
     [e setBuffer:b[ENC_QUERY] offset:0 atIndex:0];
     [e setBuffer:b[ENC_KEY] offset:0 atIndex:1];
     [e setBuffer:b[ENC_VALUE] offset:0 atIndex:2];
     [e setBuffer:b[ENC_PHASE] offset:0 atIndex:3];
     for (uint32_t j = 0; j < 3; ++j) [e setBuffer:l->vectors offset:(g->affine ? (4+j)*stride : 0) atIndex:4+j];
-    uint32_t rot[] = {g->dim, g->affine, sequence, queries, eos_offset};
+    uint32_t rot[] = {g->dim, g->affine, sequence, queries, eos_offset, rows, kv_rows};
     [e setBytes:rot length:sizeof(rot) atIndex:7];
     id<MTLBuffer> positions = b[sequence == 0 || eos_offset != 0 ? ENC_STARTS : ENC_PHASE];
     [e setBuffer:positions offset:0 atIndex:8];
-    [e dispatchThreads:MTLSizeMake(g->dim/2, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (head_major) {
+        [e setBuffer:keys offset:0 atIndex:9];
+        [e setBuffer:values offset:0 atIndex:10];
+    }
+    [e dispatchThreads:MTLSizeMake(g->dim/2, kv_rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    uint32_t tile_pipeline = causal ? ENC_CAUSAL_TILED : ENC_ATTENTION_TILED;
-    bool tiled = gllm_encoder_pipes[tile_pipeline] != nil && eos_offset == 0 &&
-        (causal ? sequence >= 128 && sequence == rows : sequence >= 64 && sequence % 8 == 0);
+    bool tiled = pipelines->tiled != nil && eos_offset == 0 &&
+        (causal ? sequence >= 128 && sequence == rows :
+            sequence >= 64 && (sequence % 8 == 0 || sequence == rows));
     [e setBuffer:b[ENC_QUERY] offset:0 atIndex:0];
-    [e setBuffer:b[ENC_KEY] offset:0 atIndex:1];
-    [e setBuffer:b[ENC_VALUE] offset:0 atIndex:2];
-    [e setBuffer:b[ENC_ATTN] offset:0 atIndex:3];
-    uint32_t attn[] = {g->dim, sequence, causal, eos_offset, 0};
+    [e setBuffer:keys offset:0 atIndex:1];
+    [e setBuffer:values offset:0 atIndex:2];
+    [e setBuffer:attention offset:0 atIndex:3];
+    uint32_t attn[] = {g->dim, sequence, causal, eos_offset, 0, kv_rows};
     uint32_t tiled_rows = tiled ? (queries & ~7u) : 0;
     if (tiled_rows != 0) {
-        [e setComputePipelineState:gllm_encoder_pipes[tile_pipeline]];
+        [e setComputePipelineState:pipelines->tiled];
         [e setBytes:attn length:sizeof(attn) atIndex:4];
         [e dispatchThreadgroups:MTLSizeMake(tiled_rows/8, g->dim/128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (tiled_rows < queries) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -243,41 +393,42 @@ static void gllm_encoder_layer(id<MTLComputeCommandEncoder> e, GLLMEncoderGraph*
     if (tiled_rows < queries) {
         // The per-query kernel handles the final incomplete tile.
         attn[4] = tiled_rows;
-        [e setComputePipelineState:gllm_encoder_pipes[ENC_ATTENTION]];
+        [e setComputePipelineState:pipelines->scalar];
         [e setBytes:attn length:sizeof(attn) atIndex:4];
         [e setBuffer:positions offset:0 atIndex:5];
         [e dispatchThreadgroups:MTLSizeMake(queries-tiled_rows, g->dim/128, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    gllm_encoder_linear(e, l, ENC_O, b[ENC_ATTN], b[ENC_QUERY], queries);
+    gllm_encoder_linear(e, l, ENC_O, attention, b[ENC_QUERY], queries);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    gllm_encoder_norm(e, g, l, l, 1, queries, eos_offset);
-    if (g->affine) {
-        gllm_encoder_linear(e, l, ENC_UP, b[ENC_NORM], b[ENC_HIDDEN], queries);
-    } else {
-        gllm_encoder_linear(e, l, ENC_GATE, b[ENC_NORM], b[ENC_HIDDEN], queries);
-        gllm_encoder_linear(e, l, ENC_UP, b[ENC_NORM], b[ENC_OTHER], queries);
+    if (chunked) {
+        // Attention has finished reading all K/V rows. Reuse its output
+        // slab as the contracting projection's destination for each chunk.
+        for (uint32_t first = 0; first < rows; first += ffn_rows) {
+            uint32_t count = MIN(ffn_rows, rows-first);
+            gllm_encoder_norm(e, g, l, l, 1, count, 0, first);
+            gllm_encoder_ffn(e, g, l, b[ENC_ATTN], count);
+            gllm_encoder_residual(e, g, l, b[ENC_ATTN], count, 0, first);
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        return;
     }
-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-
-    [e setComputePipelineState:gllm_encoder_pipes[ENC_ACTIVATE]];
-    [e setBuffer:b[ENC_HIDDEN] offset:0 atIndex:0];
-    [e setBuffer:(g->affine ? b[ENC_HIDDEN] : b[ENC_OTHER]) offset:0 atIndex:1];
-    [e setBuffer:l->vectors offset:g->affine ? 9*stride : 0 atIndex:2];
-    uint32_t activation[] = {g->hidden, g->affine};
-    [e setBytes:activation length:sizeof(activation) atIndex:3];
-    [e dispatchThreads:MTLSizeMake(g->hidden, queries, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    gllm_encoder_linear(e, l, ENC_DOWN, b[ENC_HIDDEN], b[ENC_QUERY], queries);
-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    gllm_encoder_norm(e, g, l, l, 1, queries, eos_offset, 0);
+    gllm_encoder_ffn(e, g, l, b[ENC_QUERY], queries);
 }
 
 static bool gllm_encoder_forward(void* ptr, const float* x, const float* phases, uint32_t rows, uint32_t sequence, bool causal, const uint32_t* ends, uint32_t count) {
     GLLMEncoderGraph* g = ptr;
     bool packed = count != 0;
-    if (rows == 0 || rows > 8192 || sequence == 0 ||
+    bool bidirectional = !causal && !packed;
+    uint32_t limit = bidirectional ? gllm_encoder_max_bidirectional_rows(g) : GLLMEncoderMaxRows;
+    if (sequence != rows) limit = MIN(limit, GLLMEncoderMaxRows);
+    if (rows == 0 || rows > limit || sequence == 0 ||
         (packed ? !causal : (rows % sequence != 0 || (causal && sequence != rows)))) return false;
+    uint32_t kv_rows = bidirectional && sequence == rows && sequence >= 64 &&
+        gllm_encoder_pipes[ENC_ATTENTION_TILED] != nil ? (rows+7)&~7u : rows;
+    uint32_t ffn_rows = bidirectional ? gllm_encoder_ffn_chunk(g, rows, kv_rows, sequence) : rows;
     uint32_t queries = causal && !g->affine ? (packed ? count : 1) : rows;
     // The positions buffer keeps packed sequence starts first and the
     // compact query-to-original row map at a nonzero offset.
@@ -285,7 +436,28 @@ static bool gllm_encoder_forward(void* ptr, const float* x, const float* phases,
     uint32_t positions = eos_offset != 0 ? eos_offset + queries : (packed ? rows : 0);
     @autoreleasepool {
         @synchronized(gllm_queue) {
-            if (!gllm_encoder_scratch(g, rows, sequence, positions)) {
+            GLLMEncoderAttentionPipelines pipes = {gllm_encoder_pipes[ENC_ROTATE], gllm_encoder_pipes[ENC_ATTENTION],
+                gllm_encoder_pipes[causal ? ENC_CAUSAL_TILED : ENC_ATTENTION_TILED]};
+            bool head_major = false;
+            if (bidirectional && pipes.tiled != nil && sequence >= 64 && (sequence % 8 == 0 || sequence == rows)) {
+                const char* q = getenv("GOPHERLLM_METAL_ENCODER_QUERY_REGISTERS");
+                const char* kv = getenv("GOPHERLLM_METAL_ENCODER_HEAD_MAJOR");
+                bool force_queries = q != NULL && strcmp(q, "1") == 0;
+                bool disable_queries = q != NULL && strcmp(q, "0") == 0;
+                bool force_layout = kv != NULL && strcmp(kv, "1") == 0;
+                // Query reuse helped at 48×48 patches. The layout change
+                // had a repeatable additional gain at 74×74 patches.
+                bool automatic = gllm_encoder_query_registers_default && !g->affine && g->dim == 1024 && sequence >= 2304;
+                bool retain_queries = force_queries || (!disable_queries && automatic);
+                head_major = force_layout || (kv == NULL && automatic && retain_queries && sequence >= 5476);
+                if (head_major && !gllm_encoder_attention_variant(retain_queries, true, force_layout, &pipes)) {
+                    if (force_layout) return false;
+                    head_major = false;
+                }
+                if (!head_major && retain_queries &&
+                    !gllm_encoder_attention_variant(true, false, force_queries, &pipes) && force_queries) return false;
+            }
+            if (!gllm_encoder_scratch(g, rows, kv_rows, sequence, positions, ffn_rows, head_major)) {
                 gllm_set_error(@"Metal encoder scratch unavailable", nil);
                 return false;
             }
@@ -308,17 +480,11 @@ static bool gllm_encoder_forward(void* ptr, const float* x, const float* phases,
             if (e == nil) return false;
             for (uint32_t i = 0; i < g->layer_count; ++i) {
                 bool last = i+1 == g->layer_count;
-                gllm_encoder_layer(e, g, i, rows, packed ? 0 : sequence, causal,
-                    last ? queries : rows, last ? eos_offset : 0);
+                gllm_encoder_layer(e, g, i, rows, kv_rows, packed ? 0 : sequence, causal,
+                    last ? queries : rows, last ? eos_offset : 0, ffn_rows, &pipes, head_major);
             }
-            [e setComputePipelineState:gllm_encoder_pipes[ENC_RESIDUAL]];
-            [e setBuffer:g->buffers[ENC_X] offset:0 atIndex:0];
-            [e setBuffer:g->buffers[ENC_QUERY] offset:0 atIndex:1];
-            [e setBuffer:g->layers[g->layer_count-1].vectors offset:g->affine ? (NSUInteger)8*g->dim*sizeof(float) : 0 atIndex:2];
-            uint32_t p[] = {g->dim, g->affine, eos_offset};
-            [e setBytes:p length:sizeof(p) atIndex:3];
-            [e setBuffer:g->buffers[eos_offset != 0 ? ENC_STARTS : ENC_PHASE] offset:0 atIndex:4];
-            [e dispatchThreads:MTLSizeMake(g->dim, queries, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (ffn_rows == rows)
+                gllm_encoder_residual(e, g, &g->layers[g->layer_count-1], g->buffers[ENC_QUERY], queries, eos_offset, 0);
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];

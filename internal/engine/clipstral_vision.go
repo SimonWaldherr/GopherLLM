@@ -7,11 +7,28 @@ import (
 	"math"
 )
 
+// Video has its own budget after spatial patch merging. Each source frame
+// still obeys the image patch limit before entering the vision encoder.
+const clipstralMaxVideoTokens = 24 << 10
+
 type clipstralVision struct {
 	tower                        clipstralTower
 	patch, merge                 int
 	conv, merger, projection     Weight
 	preNorm, mergeNorm, poolNorm []float32
+}
+
+func (v *clipstralVision) visualGrid(width, height, count, limit int) (w, h int, err error) {
+	unit := v.patch * v.merge
+	if v.patch <= 0 || v.merge <= 0 || unit <= 0 || width < unit || height < unit || width%unit != 0 || height%unit != 0 ||
+		width/v.patch > clipstralMaxTokens/(height/v.patch) {
+		return 0, 0, fmt.Errorf("clipstral: invalid image size %dx%d for patch merge unit %d", width, height, unit)
+	}
+	w, h = width/unit, height/unit
+	if count <= 0 || count > limit/(w*h) {
+		return 0, 0, fmt.Errorf("clipstral: %d frames on a %dx%d grid exceed the %d merged-token budget", count, w, h, limit)
+	}
+	return w, h, nil
 }
 
 func (l *clipstralWeights) visionTower(cfg clipstralConfig, c clipstralTowerConfig) clipstralVision {
@@ -115,11 +132,18 @@ func (t *clipstralTemporal) forward(ctx context.Context, s *clipstralScratch, x 
 		t.normalize(x)
 		return ctx.Err()
 	}
-	norm := s.norm.resize(n, c.dim)
-	for _, b := range t.blocks {
+	for i := range t.blocks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		b := &t.blocks[i]
+		if n > clipstralMaxTokens {
+			if err := t.forwardLongBlock(ctx, s, x, rope, b); err != nil {
+				return err
+			}
+			continue
+		}
+		norm := s.norm.resize(n, c.dim)
 		for row := range x.rows {
 			layerNormInto(x.rows[row], b.norm1, b.bias1, c.eps, &norm.rows[row])
 		}
@@ -130,30 +154,79 @@ func (t *clipstralTemporal) forward(ctx context.Context, s *clipstralScratch, x 
 		b.v.addBias(v)
 		s.attention(c, rope, false, clipstralQueries{})
 		b.o.forward(s, &s.attn, s.output.resize(n, c.dim))
-		const ffnBatch = 128
-		for begin := 0; begin < n; begin += ffnBatch {
+		for begin := 0; begin < n; begin += clipstralTemporalBlockRows {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			count := min(ffnBatch, n-begin)
-			input := s.ffInput.resize(count, c.dim)
-			for j := range count {
-				xRow := x.rows[begin+j]
-				AxpyF32(xRow, 1, s.output.rows[begin+j])
-				layerNormInto(xRow, b.norm2, b.bias2, c.eps, &input.rows[j])
-			}
-			b.up.forward(s, input, s.up.resize(count, c.hidden))
-			for j, v := range s.up.flat {
-				s.up.flat[j] = v * 0.5 * float32(1+math.Erf(float64(v)*math.Sqrt2/2))
-			}
-			b.down.forward(s, &s.up, input)
-			for j := range count {
-				AxpyF32(x.rows[begin+j], 1, input.rows[j])
-			}
+			end := min(begin+clipstralTemporalBlockRows, n)
+			b.residualFFN(s, c, x.rows[begin:end], s.output.rows[begin:end])
 		}
 	}
 	t.normalize(x)
 	return ctx.Err()
+}
+
+const clipstralTemporalBlockRows = 128
+
+// Compute K and V from the unmodified residual for every frame before
+// evaluating the queries. Query blocking bounds intermediate storage while
+// each query still sees the full temporal sequence.
+func (t *clipstralTemporal) forwardLongBlock(ctx context.Context, s *clipstralScratch, x *clipstralBatch, rope clipstralRoPE, b *clipstralTemporalBlock) error {
+	c := t.config
+	n := len(x.rows)
+	k, v := s.k.resize(n, c.dim), s.v.resize(n, c.dim)
+	normalized := func(first, count int) *clipstralBatch {
+		rows := s.norm.resize(count, c.dim)
+		for i := range count {
+			layerNormInto(x.rows[first+i], b.norm1, b.bias1, c.eps, &rows.rows[i])
+		}
+		return rows
+	}
+	for first := 0; first < n; first += clipstralTemporalBlockRows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		count := min(clipstralTemporalBlockRows, n-first)
+		keys, values := clipstralRows(k, first, count, c.dim), clipstralRows(v, first, count, c.dim)
+		s.linear2(b.k.w, b.v.w, normalized(first, count), &keys, &values)
+		b.k.addBias(&keys)
+		b.v.addBias(&values)
+	}
+	rope.rotate(k.rows, clipstralQueries{}, c.headDim)
+	task := clipstralAttentionTask{k: k, values: v.flat, dim: c.dim, head: c.headDim,
+		scale: float32(1 / math.Sqrt(float64(c.headDim)))}
+	for first := 0; first < n; first += clipstralTemporalBlockRows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		count := min(clipstralTemporalBlockRows, n-first)
+		q := s.q.resize(count, c.dim)
+		b.q.forward(s, normalized(first, count), q)
+		task.positions = clipstralQueries{first: first}
+		rope.rotate(q.rows, task.positions, c.headDim)
+		attn, out := s.attn.resize(count, c.dim), s.output.resize(count, c.dim)
+		task.q, task.out = q.rows, attn.rows
+		task.run()
+		b.o.forward(s, attn, out)
+		b.residualFFN(s, c, x.rows[first:first+count], out.rows)
+	}
+	return ctx.Err()
+}
+
+func (b *clipstralTemporalBlock) residualFFN(s *clipstralScratch, c clipstralTowerConfig, x, attention [][]float32) {
+	input := s.ffInput.resize(len(x), c.dim)
+	for i, row := range x {
+		AxpyF32(row, 1, attention[i])
+		layerNormInto(row, b.norm2, b.bias2, c.eps, &input.rows[i])
+	}
+	b.up.forward(s, input, s.up.resize(len(x), c.hidden))
+	for i, value := range s.up.flat {
+		s.up.flat[i] = value * 0.5 * float32(1+math.Erf(float64(value)*math.Sqrt2/2))
+	}
+	b.down.forward(s, &s.up, input)
+	for i, row := range x {
+		AxpyF32(row, 1, input.rows[i])
+	}
 }
 
 func (t *clipstralTemporal) normalize(x *clipstralBatch) {
@@ -186,28 +259,44 @@ func (v *clipstralVision) stem(s *clipstralScratch, pixels []float32, width, hei
 	}
 }
 
-func (v *clipstralVision) mergePatches(s *clipstralScratch, x *clipstralBatch, w, h int, out *clipstralBatch) {
+func (v *clipstralVision) mergePatches(ctx context.Context, s *clipstralScratch, x *clipstralBatch, w, h int, out *clipstralBatch) error {
 	c := v.tower.config
-	for i, row := range x.rows {
-		rmsNormInto(row, v.mergeNorm, c.eps, &x.rows[i])
-	}
 	m := v.merge
-	mw, mh := w/m, h/m
-	merged := s.ffInput.resize(mw*mh, v.merger.Cols)
-	for y := range mh {
-		for x0 := range mw {
-			row := merged.rows[y*mw+x0]
+	mw, perFrame := w/m, (w/m)*(h/m)
+	// Keep an existing full-frame projection intact for large images. For
+	// smaller frames, reuse the weights across a bounded shared input slab.
+	const slabBytes = 2 << 20
+	batchRows := min(128, slabBytes/4/v.merger.Cols)
+	if hasApplePrefillBLAS && v.merger.Type == GGMLTypeQ8_0 && !s.int8Activations {
+		// Crossing this threshold adds activation copies and expanded weight
+		// tiles. Keep cross-frame packing on the existing four-row kernel.
+		batchRows = min(batchRows, prefillBLASPackedMinTokens-4)
+	}
+	batchRows = max(perFrame, batchRows)
+	for first := 0; first < len(out.rows); first += batchRows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		count := min(batchRows, len(out.rows)-first)
+		merged := s.ffInput.resize(count, v.merger.Cols)
+		for i, row := range merged.rows {
+			frame, tile := (first+i)/perFrame, (first+i)%perFrame
+			y, x0 := tile/mw, tile%mw
+			base := frame*w*h + y*m*w + x0*m
 			for dy := range m {
 				for dx := range m {
-					src := x.rows[(y*m+dy)*w+x0*m+dx]
-					for ch, value := range src {
+					patch := base + dy*w + dx
+					rmsNormInto(x.rows[patch], v.mergeNorm, c.eps, &x.rows[patch])
+					for ch, value := range x.rows[patch] {
 						row[(ch*m+dy)*m+dx] = value
 					}
 				}
 			}
 		}
+		result := clipstralRows(out, first, count, c.dim)
+		s.linear(v.merger, merged, &result)
 	}
-	s.linear(v.merger, merged, out)
+	return ctx.Err()
 }
 
 func clipstralRows(x *clipstralBatch, first, n, dim int) clipstralBatch {
@@ -220,7 +309,7 @@ func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, count
 	tokens := w * h
 	merged := (w / v.merge) * (h / v.merge)
 	rope := s.prepareRoPE(tokens, c.headDim, c.theta, w)
-	framesPerBatch := v.tower.metal.maxRows(c, false) / tokens
+	framesPerBatch := v.tower.metal.maxVisionRows() / tokens
 	if count > 1 && framesPerBatch > 1 {
 		// Frames share the projection batch. Only the temporal tower may
 		// attend across frame boundaries.
@@ -238,16 +327,16 @@ func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, count
 				patches := clipstralRows(x, i*tokens, tokens, c.dim)
 				v.stem(s, frame, width, height, &patches)
 			}
-			if _, err := v.tower.metal.forwardSegmented(ctx, c, x, rope, tokens, false); err != nil {
+			handled, err := v.tower.metal.forwardSegmented(ctx, c, x, rope, tokens, false)
+			if err != nil {
 				return err
 			}
-			for i := range group {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				patches := clipstralRows(x, i*tokens, tokens, c.dim)
-				result := clipstralRows(out, (first+i)*merged, merged, c.dim)
-				v.mergePatches(s, &patches, w, h, &result)
+			if !handled {
+				return fmt.Errorf("clipstral: Metal vision rejected a batch of %d frames with %d patches each", group, tokens)
+			}
+			result := clipstralRows(out, first*merged, group*merged, c.dim)
+			if err := v.mergePatches(ctx, s, x, w, h, &result); err != nil {
+				return err
 			}
 		}
 		return ctx.Err()
@@ -266,7 +355,9 @@ func (v *clipstralVision) frames(ctx context.Context, s *clipstralScratch, count
 			return err
 		}
 		result := clipstralRows(out, i*merged, merged, c.dim)
-		v.mergePatches(s, x, w, h, &result)
+		if err := v.mergePatches(ctx, s, x, w, h, &result); err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
 }
@@ -293,45 +384,48 @@ func (m *ClipstralModel) embedVisual(ctx context.Context, frames [][]float32, im
 		return nil, err
 	}
 	v := &m.vision
-	unit := v.patch * v.merge
-	if width < unit || height < unit || width%unit != 0 || height%unit != 0 ||
-		width/v.patch > clipstralMaxTokens/(height/v.patch) {
-		return nil, fmt.Errorf("clipstral: invalid image size %dx%d for patch merge unit %d", width, height, unit)
+	limit := clipstralMaxTokens
+	if video {
+		limit = clipstralMaxVideoTokens
 	}
-	w, h := width/unit, height/unit
-	n := w * h
 	count := len(frames) + len(images)
-	if count == 0 || count > clipstralMaxTokens/n {
-		return nil, fmt.Errorf("clipstral: invalid frame count %d for grid %dx%d", count, w, h)
+	w, h, err := v.visualGrid(width, height, count, limit)
+	if err != nil {
+		return nil, err
 	}
 	if video && len(m.temporal.blocks) == 0 {
 		return nil, fmt.Errorf("clipstral: model has no temporal encoder")
 	}
-	for i, frame := range frames {
-		if len(frame) != 3*width*height {
-			return nil, fmt.Errorf("clipstral: frame %d has %d values, want %d", i, len(frame), 3*width*height)
-		}
-	}
-	load := func(i int) ([]float32, error) { return frames[i], nil }
-	if len(images) != 0 {
-		var resizer clipstralRGBResizer
-		load = func(i int) (pixels []float32, err error) {
-			// An image may invoke caller code from Bounds or At. Reacquire
-			// the lock before the stem uses weights and on a panic unwind.
-			m.mu.RUnlock()
-			defer func() {
-				m.mu.RLock()
-				if err == nil && m.mapped == nil {
-					pixels, err = nil, fmt.Errorf("clipstral: model is closed")
+	if len(frames) != 0 {
+		// Grid validation bounds the normalized RGB size independently of
+		// the original media dimensions.
+		values := 3 * width * height
+		for i, frame := range frames {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if len(frame) != values {
+				return nil, fmt.Errorf("clipstral: frame %d has %d values, want %d", i, len(frame), values)
+			}
+			if video {
+				for _, value := range frame {
+					if !finite32(value) {
+						return nil, fmt.Errorf("clipstral: frame %d contains a nonfinite pixel value", i)
+					}
 				}
-			}()
-			return resizer.resize(ctx, images[i], width, height)
+			}
 		}
 	}
 	s := m.scratch.Get().(*clipstralScratch)
 	defer m.scratch.Put(s)
+	load := func(i int) ([]float32, error) { return frames[i], nil }
+	if len(images) != 0 {
+		load = func(i int) ([]float32, error) {
+			return m.resizeVisualImage(ctx, &s.resizer, images[i], width, height)
+		}
+	}
 	dim := v.tower.config.dim
-	all := s.visual.resize(count*n, dim)
+	all := s.visual.resize(count*w*h, dim)
 	if err := v.frames(ctx, s, count, width, height, load, all); err != nil {
 		return nil, err
 	}
@@ -340,13 +434,5 @@ func (m *ClipstralModel) embedVisual(ctx context.Context, frames [][]float32, im
 			return nil, err
 		}
 	}
-	pool := all.rows[0]
-	rmsNormInto(pool, v.poolNorm, v.tower.config.eps, &pool)
-	for _, row := range all.rows[1:] {
-		rmsNormInto(row, v.poolNorm, v.tower.config.eps, &row)
-		for j, value := range row {
-			pool[j] = max(pool[j], value)
-		}
-	}
-	return clipstralProject(v.projection, pool, s.int8Activations)
+	return clipstralProject(v.projection, v.poolVisualRows(all.rows), s.int8Activations)
 }

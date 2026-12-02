@@ -83,20 +83,29 @@ func onlineAttentionGroup4(queries, keys, values []float32, keyStride, valueStri
 	scores := (*scratch)[:scoreLen]
 	denoms := (*scratch)[scoreLen : scoreLen+queryHeads]
 
-	n := 0
-	for t := startT; t <= endT; t++ {
-		kOff := t * keyStride
-		if kOff+keyHeadDim > len(keys) {
-			break
+	n := span
+	// The bulk kernel writes four rows with pitch span. Keep the existing
+	// loop for a shorter cache so it can leave the end of each row unused.
+	if keyHeadDim != 128 || !useBulkAttentionScores(4096, span) ||
+		startT < 0 || keyStride < keyHeadDim || len(keys) < keyHeadDim ||
+		endT > (len(keys)-keyHeadDim)/keyStride ||
+		!attentionScores4x128(scores, keys[startT*keyStride:], keyStride, span, scale,
+			queries[:128], queries[128:256], queries[256:384], queries[384:512]) {
+		n = 0
+		for t := startT; t <= endT; t++ {
+			kOff := t * keyStride
+			if kOff+keyHeadDim > len(keys) {
+				break
+			}
+			s0, s1, s2, s3 := dotF32x4(
+				&queries[0], &queries[keyHeadDim], &queries[2*keyHeadDim], &queries[3*keyHeadDim],
+				&keys[kOff], keyHeadDim)
+			scores[n] = s0 * scale
+			scores[span+n] = s1 * scale
+			scores[2*span+n] = s2 * scale
+			scores[3*span+n] = s3 * scale
+			n++
 		}
-		s0, s1, s2, s3 := dotF32x4(
-			&queries[0], &queries[keyHeadDim], &queries[2*keyHeadDim], &queries[3*keyHeadDim],
-			&keys[kOff], keyHeadDim)
-		scores[n] = s0 * scale
-		scores[span+n] = s1 * scale
-		scores[2*span+n] = s2 * scale
-		scores[3*span+n] = s3 * scale
-		n++
 	}
 	if n == 0 {
 		attnScoresPool.Put(scratch)

@@ -95,7 +95,15 @@ func TestQ8_0PackedBatchBitExact(t *testing.T) {
 
 func TestQ8_0PackedBatchRowsTailAndRange(t *testing.T) {
 	requireDotProd(t)
+	if !q8_0PackedPairsOK {
+		t.Fatal("packed 2x8 SDOT startup self-check failed")
+	}
+	previous := q8_0PackedPairsEnabled
+	t.Cleanup(func() { q8_0PackedPairsEnabled = previous })
+	q8_0PackedPairsEnabled = false
 	t.Run("SDOT", func(t *testing.T) { testQ8_0PackedBatchRowsTailAndRange(t, false) })
+	q8_0PackedPairsEnabled = true
+	t.Run("SDOT-pairs", func(t *testing.T) { testQ8_0PackedBatchRowsTailAndRange(t, false) })
 	t.Run("I8MM", func(t *testing.T) {
 		if !cpuinfo.HasI8MM() {
 			t.Skip("I8MM unavailable")
@@ -112,7 +120,7 @@ func testQ8_0PackedBatchRowsTailAndRange(t *testing.T, i8mm bool) {
 	rng := rand.New(rand.NewSource(9302))
 	const rows, cols = 19, 512
 	const blocks = cols / 256
-	for _, tokens := range []int{4, 5, 9, 12, 17} {
+	for _, tokens := range []int{4, 5, 8, 9, 12, 16, 17} {
 		raw := make([]byte, 0, rows*blocks*272)
 		for range rows {
 			raw = append(raw, randomQ8_0Row(rng, cols)...)

@@ -68,3 +68,6 @@ var localMacHardware = sync.OnceValue(func() macHardware {
 // HardwareFingerprint identifies the host for saved tuning results, or returns
 // an empty string when hardware details are unavailable.
 func HardwareFingerprint() string { return localMacHardware().fingerprint() }
+
+// HostCPUBrand returns the macOS CPU brand string, if available.
+func HostCPUBrand() string { return localMacHardware().chip }

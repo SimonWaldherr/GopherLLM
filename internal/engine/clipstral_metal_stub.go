@@ -19,6 +19,8 @@ func (clipstralMetalGraph) forward(context.Context, clipstralTowerConfig, *clips
 
 func (clipstralMetalGraph) maxRows(clipstralTowerConfig, bool) int { return 0 }
 
+func (clipstralMetalGraph) maxVisionRows() int { return 0 }
+
 func (clipstralMetalGraph) forwardSegmented(context.Context, clipstralTowerConfig, *clipstralBatch, clipstralRoPE, int, bool) (bool, error) {
 	return false, nil
 }

@@ -47,7 +47,7 @@ kernel void encoder_norm(device float* x [[buffer(0)]], const device float* upda
 }
 
 struct EncoderShape { uint dim, flags; };
-struct EncoderRotary { uint dim, affine, sequence, queries, eosOffset; };
+struct EncoderRotary { uint dim, affine, sequence, queries, eosOffset, rows, kvRows; };
 
 struct EncoderGather { uint dim, eosOffset; };
 
@@ -62,22 +62,44 @@ kernel void encoder_rotary(device float* q [[buffer(0)]], device float* k [[buff
     device float* v [[buffer(2)]], const device float2* phase [[buffer(3)]],
     const device float* qb [[buffer(4)]], const device float* kb [[buffer(5)]],
     const device float* vb [[buffer(6)]], constant EncoderRotary& p [[buffer(7)]], const device uint* starts [[buffer(8)]],
+#ifdef ENCODER_HEAD_MAJOR
+    device float* rotatedK [[buffer(9)]], device float* rotatedV [[buffer(10)]],
+#endif
     uint2 pos [[thread_position_in_grid]]) {
     bool temporal = p.affine != 0;
     uint head = pos.x / 64, j = pos.x % 64;
     ulong base = ulong(pos.y) * p.dim + head * 128;
     uint a = temporal ? j : 2*j, b = temporal ? j+64 : 2*j+1;
+#ifdef ENCODER_HEAD_MAJOR
+    ulong kvBase = (ulong(head)*p.kvRows + pos.y)*128;
+#else
+    device float* rotatedK = k;
+    device float* rotatedV = v;
+    ulong kvBase = base;
+#endif
+    if (pos.y >= p.rows) {
+        // SIMD matrix loads still read a complete key/value tile at the end.
+        // Attention masks these positions; keep their values finite too.
+        rotatedK[kvBase+a] = rotatedK[kvBase+b] = rotatedV[kvBase+a] = rotatedV[kvBase+b] = 0.0f;
+        return;
+    }
     uint local = p.sequence == 0 ? pos.y - starts[pos.y] : pos.y % p.sequence;
     float2 cs = phase[ulong(local) * 64 + j];
     float2 kr(k[base+a], k[base+b]);
     if (temporal) {
         uint off = head * 128;
         kr += float2(kb[off+a], kb[off+b]);
-        v[base+a] += vb[off+a];
-        v[base+b] += vb[off+b];
+        rotatedV[kvBase+a] = v[base+a] + vb[off+a];
+        rotatedV[kvBase+b] = v[base+b] + vb[off+b];
     }
-    k[base+a] = kr.x*cs.x - kr.y*cs.y;
-    k[base+b] = kr.x*cs.y + kr.y*cs.x;
+#ifdef ENCODER_HEAD_MAJOR
+    else {
+        rotatedV[kvBase+a] = v[base+a];
+        rotatedV[kvBase+b] = v[base+b];
+    }
+#endif
+    rotatedK[kvBase+a] = kr.x*cs.x - kr.y*cs.y;
+    rotatedK[kvBase+b] = kr.x*cs.y + kr.y*cs.x;
     if (pos.y < p.queries) {
         float2 qr(q[base+a], q[base+b]);
         if (temporal) {
@@ -95,7 +117,23 @@ kernel void encoder_rotary(device float* q [[buffer(0)]], device float* k [[buff
     }
 }
 
-struct EncoderAttention { uint dim, sequence, causal, eosOffset, queryOffset; };
+struct EncoderAttention { uint dim, sequence, causal, eosOffset, queryOffset, kvRows; };
+
+inline uint encoder_kv_stride(constant EncoderAttention& p) {
+#ifdef ENCODER_HEAD_MAJOR
+    return 128;
+#else
+    return p.dim;
+#endif
+}
+
+inline ulong encoder_kv_offset(constant EncoderAttention& p, uint head, uint row) {
+#ifdef ENCODER_HEAD_MAJOR
+    return (ulong(head)*p.kvRows + row)*128;
+#else
+    return ulong(row)*p.dim + head*128;
+#endif
+}
 
 kernel void encoder_attention(const device float* q [[buffer(0)]], const device float* k [[buffer(1)]],
     const device float* v [[buffer(2)]], device float* out [[buffer(3)]],
@@ -109,14 +147,16 @@ kernel void encoder_attention(const device float* q [[buffer(0)]], const device 
     uint begin = first + keys * simd / parts, end = first + keys * (simd + 1) / parts;
     ulong offset = group.y * 128 + lane * 4;
     float4 query = *reinterpret_cast<const device float4*>(q + ulong(queryRow)*p.dim + offset);
+    uint kvStride = encoder_kv_stride(p);
+    ulong kvOffset = encoder_kv_offset(p, group.y, 0) + lane*4;
     float m = -INFINITY, sum = 0;
     float4 total = 0;
     if (simd < parts) {
         for (uint j = begin; j < end; ++j) {
-            float4 key = *reinterpret_cast<const device float4*>(k + ulong(j)*p.dim + offset);
+            float4 key = *reinterpret_cast<const device float4*>(k + ulong(j)*kvStride + kvOffset);
             float score = simd_sum(dot(query, key)) * 0.08838834765f;
             float next = max(m, score), a = fast::exp(m-next), b = fast::exp(score-next);
-            float4 value = *reinterpret_cast<const device float4*>(v + ulong(j)*p.dim + offset);
+            float4 value = *reinterpret_cast<const device float4*>(v + ulong(j)*kvStride + kvOffset);
             total = total*a + value*b;
             sum = sum*a + b;
             m = next;
@@ -156,8 +196,10 @@ kernel void encoder_attention_tiled(const device float* q [[buffer(0)]], const d
     uint queryLocal = queryRow - first;
     uint keysInPrefix = causal_tile ? queryLocal + 8 : p.sequence;
     q += ulong(queryRow)*p.dim + head;
-    k += ulong(first)*p.dim + head;
-    v += ulong(first)*p.dim + head;
+    uint kvStride = encoder_kv_stride(p);
+    ulong kvOffset = encoder_kv_offset(p, group.y, first);
+    k += kvOffset;
+    v += kvOffset;
     out += ulong(queryRow)*p.dim + head;
 
     threadgroup float weights[8][32], partial[8][128];
@@ -165,17 +207,35 @@ kernel void encoder_attention_tiled(const device float* q [[buffer(0)]], const d
     float rowMax[2] = {-INFINITY, -INFINITY};
     float rowSum[2] = {0, 0};
     float acc[8] = {};
+#ifdef ENCODER_QUERY_REGISTERS
+    // Each SIMD group reuses the same 8×128 query block for every key tile.
+    // Constant fragment indices allow the compiler to keep it in registers.
+    simdgroup_float8x8 query_fragments[16];
+    #pragma clang loop unroll(full)
+    for (uint tile = 0; tile < 16; ++tile) {
+        simdgroup_load(query_fragments[tile], q + tile*8, p.dim);
+    }
+#endif
     for (uint tile = 0; tile < keysInPrefix; tile += 32) {
         uint count = min(keysInPrefix - tile, 32u);
         if (simd * 8 < count) {
             simdgroup_float8x8 scores(0.0f);
-            const device float* key = k + ulong(tile + simd*8)*p.dim;
+            const device float* key = k + ulong(tile + simd*8)*kvStride;
+#ifdef ENCODER_QUERY_REGISTERS
+            #pragma clang loop unroll(full)
+            for (uint tile = 0; tile < 16; ++tile) {
+                simdgroup_float8x8 keys;
+                simdgroup_load(keys, key + tile*8, kvStride, ulong2(0), true);
+                simdgroup_multiply_accumulate(scores, query_fragments[tile], keys, scores);
+            }
+#else
             for (uint col = 0; col < 128; col += 8) {
                 simdgroup_float8x8 queries, keys;
                 simdgroup_load(queries, q+col, p.dim);
-                simdgroup_load(keys, key+col, p.dim, ulong2(0), true);
+                simdgroup_load(keys, key+col, kvStride, ulong2(0), true);
                 simdgroup_multiply_accumulate(scores, queries, keys, scores);
             }
+#endif
             simdgroup_store(scores, &weights[0][simd*8], 32);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -201,14 +261,14 @@ kernel void encoder_attention_tiled(const device float* q [[buffer(0)]], const d
         for (uint col = 0; col < count; col += 8) {
             simdgroup_float8x8 probs, values;
             simdgroup_load(probs, &weights[0][col], 32);
-            const device float* value = v + ulong(tile+col)*p.dim + simd*32;
-            simdgroup_load(values, value, p.dim);
+            const device float* value = v + ulong(tile+col)*kvStride + simd*32;
+            simdgroup_load(values, value, kvStride);
             simdgroup_multiply_accumulate(c0, probs, values, c0);
-            simdgroup_load(values, value+8, p.dim);
+            simdgroup_load(values, value+8, kvStride);
             simdgroup_multiply_accumulate(c1, probs, values, c1);
-            simdgroup_load(values, value+16, p.dim);
+            simdgroup_load(values, value+16, kvStride);
             simdgroup_multiply_accumulate(c2, probs, values, c2);
-            simdgroup_load(values, value+24, p.dim);
+            simdgroup_load(values, value+24, kvStride);
             simdgroup_multiply_accumulate(c3, probs, values, c3);
         }
         simdgroup_store(c0, &partial[0][simd*32], 128);

@@ -3,7 +3,10 @@ package engine
 import (
 	"context"
 	"math"
+	"os"
 	"sync"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/cpuinfo"
 )
 
 type clipstralBatch struct {
@@ -19,6 +22,7 @@ func (b *clipstralBatch) resize(n, width int) *clipstralBatch {
 type clipstralScratch struct {
 	x, norm, q, k, v, attn, output, up, gate, ffInput, visual clipstralBatch
 	rope, ropeAxes                                            []float32
+	resizer                                                   clipstralRGBResizer
 	int8Activations                                           bool
 	pool                                                      clipstralBatch
 	textIDs, textEnds, sequenceStarts                         []uint32
@@ -109,7 +113,8 @@ func (p clipstralRoPE) rotate(rows [][]float32, positions clipstralQueries, head
 }
 
 type clipstralAttentionTask struct {
-	q, k, out [][]float32
+	q, out    [][]float32
+	k         *clipstralBatch
 	starts    []uint32
 	values    []float32
 	dim, head int
@@ -119,30 +124,101 @@ type clipstralAttentionTask struct {
 }
 
 var clipstralScores = sync.Pool{New: func() any { return new([]float32) }}
+var clipstralCPUQueryTiles = os.Getenv("GOPHERLLM_CLIPSTRAL_CPU_QUERY_TILES")
+var clipstralCPUQueryTilesAuto = cpuinfo.HostCPUBrand() == "Apple M2 Max"
+
+func (a *clipstralAttentionTask) run() {
+	heads := a.dim / a.head
+	keys := len(a.k.rows)
+	// The 48×48 vision grid is the smallest measured end-to-end win.
+	const largeGrid = 48 * 48
+	tiled := clipstralCPUQueryTiles == "1" || (clipstralCPUQueryTilesAuto && clipstralCPUQueryTiles != "0" && keys >= largeGrid)
+	if tiled && hasFastDotF32x4 && !a.causal && len(a.starts) == 0 &&
+		a.head == 128 && len(a.q) >= 4 && keys >= 128 && len(a.values)/a.dim >= keys {
+		parallelChunksTask(((len(a.q)+3)/4)*heads, clipstralAttentionTiles{a, useBulkAttentionScores(largeGrid, keys)})
+		return
+	}
+	parallelRowsBatchedTask(len(a.q)*heads, a)
+}
 
 func (a *clipstralAttentionTask) runRows(start, end int) {
 	work := clipstralScores.Get().(*[]float32)
-	ensureLenNoClear(work, len(a.k))
+	ensureLenNoClear(work, len(a.k.rows))
 	defer clipstralScores.Put(work)
 	heads := a.dim / a.head
 	for item := start; item < end; item++ {
-		row, off := item/heads, (item%heads)*a.head
-		q := a.q[row][off : off+a.head]
-		position := a.positions.position(row)
-		first, n := 0, len(a.k)
-		if len(a.starts) > 0 {
-			first = int(a.starts[position])
+		a.runQuery(item/heads, (item%heads)*a.head, *work)
+	}
+}
+
+func (a *clipstralAttentionTask) runQuery(row, off int, scratch []float32) {
+	q := a.q[row][off : off+a.head]
+	position := a.positions.position(row)
+	first, n := 0, len(a.k.rows)
+	if len(a.starts) > 0 {
+		first = int(a.starts[position])
+	}
+	if a.causal {
+		n = position + 1
+	}
+	scores := scratch[:n-first]
+	for j := range scores {
+		scores[j] = DotF32(q, a.k.rows[first+j][off:off+a.head]) * a.scale
+	}
+	out := a.out[row][off : off+a.head]
+	clear(out)
+	weightedVSumWithSink(scores, a.values[off:], a.dim, a.head, first, 0, 0, false, out)
+}
+
+// Every query in a full bidirectional sequence sees the same K/V rows.
+// Tile query rows within each head to reuse each row in the SIMD kernels.
+type clipstralAttentionTiles struct {
+	*clipstralAttentionTask
+	bulkScores bool
+}
+
+func (a clipstralAttentionTiles) runRows(start, end int) {
+	n, heads := len(a.k.rows), a.dim/a.head
+	work := clipstralScores.Get().(*[]float32)
+	ensureLenNoClear(work, 4*n)
+	defer clipstralScores.Put(work)
+	var output [4 * 128]float32
+	for item := start; item < end; item++ {
+		row, off := 4*(item/heads), (item%heads)*a.head
+		if row+4 > len(a.q) {
+			for ; row < len(a.q); row++ {
+				a.runQuery(row, off, *work)
+			}
+			continue
 		}
-		if a.causal {
-			n = position + 1
+		q0, q1, q2, q3 := a.q[row][off:], a.q[row+1][off:], a.q[row+2][off:], a.q[row+3][off:]
+		scores := *work
+		s0, s1, s2, s3 := scores[:n], scores[n:2*n], scores[2*n:3*n], scores[3*n:]
+		if !a.bulkScores || !attentionScores4x128(scores, a.k.flat[off:], a.dim, n, a.scale, q0, q1, q2, q3) {
+			for j, key := range a.k.rows {
+				x0, x1, x2, x3 := dotF32x4(&q0[0], &q1[0], &q2[0], &q3[0], &key[off], a.head)
+				s0[j], s1[j], s2[j], s3[j] = x0*a.scale, x1*a.scale, x2*a.scale, x3*a.scale
+			}
 		}
-		scores := (*work)[:n-first]
-		for j := range scores {
-			scores[j] = DotF32(q, a.k[first+j][off:off+a.head]) * a.scale
+		denom := [4]float32{}
+		for q := range 4 {
+			denom[q] = attentionWeightsInPlace(scores[q*n:(q+1)*n], 0)
 		}
-		out := a.out[row][off : off+a.head]
-		clear(out)
-		weightedVSumWithSink(scores, a.values[off:], a.dim, a.head, first, 0, 0, false, out)
+		clear(output[:])
+		values := a.values[off:]
+		if !gqa4WeightedValuesF32(output[:], values, scores, a.head, a.dim, n, 0, n) {
+			for j := range n {
+				axpyF32x4(&output[0], &output[a.head], &output[2*a.head], &output[3*a.head],
+					s0[j], s1[j], s2[j], s3[j], &values[j*a.dim], a.head)
+			}
+		}
+		for q := range 4 {
+			result := output[q*a.head : (q+1)*a.head]
+			if denom[q] > 0 {
+				ScaleF32(result, 1/denom[q])
+			}
+			copy(a.out[row+q][off:off+a.head], result)
+		}
 	}
 }
 
@@ -172,9 +248,9 @@ func (s *clipstralScratch) attention(c clipstralTowerConfig, rope clipstralRoPE,
 	rope.rotate(s.q.rows, positions, c.headDim)
 	rope.rotate(s.k.rows, clipstralQueries{}, c.headDim)
 	out := s.attn.resize(len(s.q.rows), c.dim)
-	task := clipstralAttentionTask{q: s.q.rows, k: s.k.rows, values: s.v.flat, out: out.rows, starts: rope.starts,
+	task := clipstralAttentionTask{q: s.q.rows, k: &s.k, values: s.v.flat, out: out.rows, starts: rope.starts,
 		dim: c.dim, head: c.headDim, positions: positions, causal: causal, scale: float32(1 / math.Sqrt(float64(c.headDim)))}
-	parallelRowsBatchedTask(len(out.rows)*c.heads, &task)
+	task.run()
 }
 
 func (t *clipstralTower) forward(ctx context.Context, s *clipstralScratch, x *clipstralBatch, rope clipstralRoPE, causal bool) error {

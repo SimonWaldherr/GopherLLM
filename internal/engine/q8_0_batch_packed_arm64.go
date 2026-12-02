@@ -2,9 +2,26 @@
 
 package engine
 
-import "math"
+import (
+	"math"
+	"os"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/cpuinfo"
+)
 
 var q8_0PackedAsmOK = hasDotProd && validateQ8_0PackedAsm()
+var q8_0PackedPairsOK = q8_0PackedAsmOK && validateQ8_0PackedPairs()
+var q8_0PackedPairsEnabled = q8_0PackedPairsOK && defaultQ8_0PackedPairs()
+
+func defaultQ8_0PackedPairs() bool {
+	switch os.Getenv("GOPHERLLM_Q8_SDOT_ROW_PAIRS") {
+	case "0":
+		return false
+	case "1":
+		return true
+	}
+	return cpuinfo.HostCPUBrand() == "Apple M2 Max"
+}
 
 //go:noescape
 func q8_0Pack4Asm(src, dst *int8, cols int)
@@ -14,6 +31,9 @@ func q8_0Rows4PackedAsm(row *byte, packed *int8, scales, lut *float32, blocks in
 
 //go:noescape
 func q8_0Rows8PackedAsm(row *byte, packed *int8, scales, lut *float32, blocks int, out *float32)
+
+//go:noescape
+func q8_0Rows2x8PackedAsm(rowA, rowB *byte, packed *int8, scales, lut *float32, blocks int, out *float32)
 
 // prepareQ8_0PackedBatch interleaves four already-quantized token vectors in
 // groups of four bytes. A SIMD lane then holds one token's dot, avoiding the
@@ -82,16 +102,37 @@ func batchQ8_0PackedRows(w Weight, outs [][]float32, q8, packed []int8, scales [
 			return false
 		}
 	}
-	if i8mm {
+	if i8mm || q8_0PackedPairsEnabled && len(outs) >= 8 {
 		for ; start+1 < end; start += 2 {
 			off := start * rowBytes
 			a, b := w.Raw[off:off+rowBytes], w.Raw[off+rowBytes:off+2*rowBytes]
 			token := 0
-			for ; token+4 <= len(outs); token += 4 {
-				v := q8_0Rows2Packed4I8MM(a, b, packed[token*cols:], scales[token*blocks:], blocks)
-				for i := range 4 {
-					outs[token+i][start] = v[0][i]
-					outs[token+i][start+1] = v[1][i]
+			if i8mm {
+				for ; token+4 <= len(outs); token += 4 {
+					v := q8_0Rows2Packed4I8MM(a, b, packed[token*cols:], scales[token*blocks:], blocks)
+					for i := range 4 {
+						outs[token+i][start] = v[0][i]
+						outs[token+i][start+1] = v[1][i]
+					}
+				}
+			} else {
+				for ; token+8 <= len(outs); token += 8 {
+					var values [2][8]float32
+					q8_0Rows2x8PackedAsm(&a[0], &b[0], &packed[token*cols], &scales[token*blocks], &f16LUT[0], blocks, &values[0][0])
+					for i := range 8 {
+						outs[token+i][start] = values[0][i]
+						outs[token+i][start+1] = values[1][i]
+					}
+				}
+				if token+4 <= len(outs) {
+					act, scale := packed[token*cols:], scales[token*blocks:]
+					av := q8_0RowBatch4Packed(a, act, scale, blocks)
+					bv := q8_0RowBatch4Packed(b, act, scale, blocks)
+					for i := range 4 {
+						outs[token+i][start] = av[i]
+						outs[token+i][start+1] = bv[i]
+					}
+					token += 4
 				}
 			}
 			for ; token < len(outs); token++ {
@@ -129,6 +170,38 @@ func batchQ8_0PackedRows(w Weight, outs [][]float32, q8, packed []int8, scales [
 		}
 	}
 	return true
+}
+
+func validateQ8_0PackedPairs() bool {
+	const blocks, cols = 2, 512
+	a := q8kSelfCheckBytes(blocks*272, 37, 11)
+	b := q8kSelfCheckBytes(blocks*272, 29, 21)
+	for j := range blocks * 8 {
+		a[j*34], a[j*34+1] = byte(j%7), 0x34
+		b[j*34], b[j*34+1] = byte(j%5), 0xb4
+	}
+	var q8, packed [8 * cols]int8
+	var scales [8 * blocks]float32
+	for i := range q8 {
+		q8[i] = int8(i*17 + i/cols*13)
+	}
+	for i := range scales {
+		scales[i] = float32(i-3) * 0.013
+	}
+	q8_0Pack4Asm(&q8[0], &packed[0], cols)
+	q8_0Pack4Asm(&q8[4*cols], &packed[4*cols], cols)
+	var got, want [2][8]float32
+	q8_0Rows2x8PackedAsm(&a[0], &b[0], &packed[0], &scales[0], &f16LUT[0], blocks, &got[0][0])
+	q8_0Rows8PackedAsm(&a[0], &packed[0], &scales[0], &f16LUT[0], blocks, &want[0][0])
+	q8_0Rows8PackedAsm(&b[0], &packed[0], &scales[0], &f16LUT[0], blocks, &want[1][0])
+	var gotBits, wantBits [16]int32
+	for row := range got {
+		for token := range got[row] {
+			gotBits[row*8+token] = int32(math.Float32bits(got[row][token]))
+			wantBits[row*8+token] = int32(math.Float32bits(want[row][token]))
+		}
+	}
+	return q8kSelfCheck("Q8_0 packed batch2x8", gotBits[:], wantBits[:])
 }
 
 func validateQ8_0PackedAsm() bool {

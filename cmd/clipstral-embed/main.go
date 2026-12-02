@@ -1,4 +1,4 @@
-// Command clipstral-embed embeds text, an image, or an ordered sequence of
+// Command clipstral-embed embeds text, images, or an ordered sequence of
 // decoded video frames with a local Mistral Multimodal Embed checkpoint.
 package main
 
@@ -19,12 +19,12 @@ import (
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
 )
 
-type framePaths []string
+type imagePaths []string
 
-func (p *framePaths) String() string { return fmt.Sprint([]string(*p)) }
-func (p *framePaths) Set(path string) error {
+func (p *imagePaths) String() string { return fmt.Sprint([]string(*p)) }
+func (p *imagePaths) Set(path string) error {
 	if path == "" {
-		return errors.New("empty frame path")
+		return errors.New("empty image path")
 	}
 	*p = append(*p, path)
 	return nil
@@ -51,17 +51,17 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	int8 := flags.Bool("int8-activations", false, "dynamically quantize compatible Q8_0 projection inputs")
 	metal := flags.Bool("metal", false, "use the Apple Metal encoder (build with -tags metal)")
 	text := flags.String("text", "", "input text")
-	imagePath := flags.String("image", "", "input image (PNG, JPEG or GIF)")
 	size := flags.Int("size", 0, "resize longest side (default 448 for images, 224 for frames)")
-	var paths framePaths
-	flags.Var(&paths, "frame", "input video frame, repeat in temporal order")
+	var images, frames imagePaths
+	flags.Var(&images, "image", "input image (PNG, JPEG or GIF), repeat to embed multiple images")
+	flags.Var(&frames, "frame", "input video frame, repeat in temporal order")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	hasText := false
 	flags.Visit(func(f *flag.Flag) { hasText = hasText || f.Name == "text" })
 	modes := 0
-	for _, enabled := range []bool{hasText, *imagePath != "", len(paths) > 0, *convert != ""} {
+	for _, enabled := range []bool{hasText, len(images) > 0, len(frames) > 0, *convert != ""} {
 		if enabled {
 			modes++
 		}
@@ -79,24 +79,37 @@ func run(ctx context.Context, args []string, out, stderr io.Writer) error {
 	}
 	defer model.Close()
 	var embedding []float32
-	switch {
-	case hasText:
+	if hasText {
 		embedding, err = model.EmbedText(ctx, *text)
-	case *imagePath != "":
-		img, decodeErr := decodeImage(*imagePath)
-		if decodeErr != nil {
-			return decodeErr
+	} else {
+		paths := images
+		if len(frames) != 0 {
+			paths = frames
 		}
-		embedding, err = model.EmbedImage(ctx, img, *size)
-	default:
-		frames := make([]image.Image, len(paths))
+		decoded := make([]image.Image, len(paths))
 		for i, path := range paths {
-			frames[i], err = decodeImage(path)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			decoded[i], err = decodeImage(path)
 			if err != nil {
 				return err
 			}
 		}
-		embedding, err = model.EmbedVideoFrames(ctx, frames, *size)
+		switch {
+		case len(frames) != 0:
+			embedding, err = model.EmbedVideoFrames(ctx, decoded, *size)
+		case len(decoded) == 1:
+			embedding, err = model.EmbedImage(ctx, decoded[0], *size)
+		default:
+			batch, batchErr := model.EmbedImages(ctx, decoded, *size)
+			if batchErr != nil {
+				return batchErr
+			}
+			return json.NewEncoder(out).Encode(struct {
+				Embeddings [][]float32 `json:"embeddings"`
+			}{Embeddings: batch})
+		}
 	}
 	if err != nil {
 		return err

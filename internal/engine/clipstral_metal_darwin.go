@@ -76,12 +76,18 @@ func (g clipstralMetalGraph) maxRows(c clipstralTowerConfig, affine bool) int {
 	if g.graph == nil {
 		return 0
 	}
-	gate := 2
 	if affine {
-		gate = 1
+		return min(clipstralMaxVideoTokens, g.graph.MaxBidirectionalRows())
 	}
 	const budget = 256 << 20
-	return min(clipstralMaxTokens, budget/4/(6*c.dim+gate*c.hidden+c.headDim+2))
+	return min(clipstralMaxTokens, budget/4/(6*c.dim+2*c.hidden+c.headDim+2))
+}
+
+func (g clipstralMetalGraph) maxVisionRows() int {
+	if g.graph == nil {
+		return 0
+	}
+	return min(clipstralMaxTokens, g.graph.MaxBidirectionalRows())
 }
 
 func (g clipstralMetalGraph) forward(ctx context.Context, c clipstralTowerConfig, x *clipstralBatch, rope clipstralRoPE, causal bool) (bool, error) {
@@ -89,7 +95,11 @@ func (g clipstralMetalGraph) forward(ctx context.Context, c clipstralTowerConfig
 }
 
 func (g clipstralMetalGraph) forwardSegmented(ctx context.Context, c clipstralTowerConfig, x *clipstralBatch, rope clipstralRoPE, sequence int, causal bool) (bool, error) {
-	if len(x.rows) > g.maxRows(c, rope.splitHalf) {
+	limit := g.maxRows(c, rope.splitHalf)
+	if !causal && !rope.splitHalf {
+		limit = g.maxVisionRows()
+	}
+	if len(x.rows) > limit {
 		return false, nil
 	}
 	ok, err := g.graph.Forward(ctx, x.flat, rope.cosSin, sequence, causal)

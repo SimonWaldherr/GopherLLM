@@ -235,7 +235,15 @@ func BenchmarkGQAAttention_ctx32768(b *testing.B) {
 }
 
 func BenchmarkParallelMinistralAttention_ctx1667(b *testing.B) {
-	const nHeads, nKVHeads, headDim, ctx = 32, 8, 128, 1667
+	benchmarkParallelMinistralAttention(b, 1667)
+}
+
+func BenchmarkParallelMinistralAttention_ctx8192(b *testing.B) {
+	benchmarkParallelMinistralAttention(b, 8192)
+}
+
+func benchmarkParallelMinistralAttention(b *testing.B, ctx int) {
+	const nHeads, nKVHeads, headDim = 32, 8, 128
 	config := Config{NHeads: nHeads, NKVHeads: nKVHeads, HeadDim: headDim, ValueDim: headDim}
 	cache := NewKVCache(1, nKVHeads*headDim, nKVHeads*headDim, ctx)
 	cache.K[0] = benchFloatSlice(len(cache.K[0]))

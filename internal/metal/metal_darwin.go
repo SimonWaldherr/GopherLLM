@@ -3682,6 +3682,18 @@ func (g *EncoderGraph) Close() {
 	g.ptr = nil
 }
 
+// MaxBidirectionalRows reports the graph's shape-dependent capacity with
+// bounded feed-forward scratch. Only a single affine sequence can exceed
+// the ordinary encoder row limit.
+func (g *EncoderGraph) MaxBidirectionalRows() int {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return int(C.gllm_encoder_max_bidirectional_rows(g.ptr))
+}
+
 // Forward executes a whole tower with GPU-resident intermediate activations.
 // A causal call copies back just the final row.
 func (g *EncoderGraph) Forward(ctx context.Context, x, phases []float32, sequence int, causal bool) (bool, error) {
@@ -3703,11 +3715,18 @@ func (g *EncoderGraph) forward(ctx context.Context, x, phases []float32, sequenc
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if g.ptr == nil || g.loaded != (uint64(1)<<g.layers)-1 || len(x) == 0 || len(x)%g.dim != 0 || sequence < 1 || sequence > 8192 || len(phases) != sequence*128 {
+	if g.ptr == nil || g.loaded != (uint64(1)<<g.layers)-1 || len(x) == 0 || len(x)%g.dim != 0 || sequence < 1 {
 		return false, nil
 	}
 	total := len(x) / g.dim
-	if total > 8192 {
+	maxRows := int(C.GLLMEncoderMaxRows)
+	if !causal && len(ends) == 0 {
+		maxRows = int(C.gllm_encoder_max_bidirectional_rows(g.ptr))
+		if sequence != total {
+			maxRows = min(maxRows, int(C.GLLMEncoderMaxRows))
+		}
+	}
+	if sequence > maxRows || total > maxRows || len(phases) != sequence*128 {
 		return false, nil
 	}
 	first := uint32(0)
