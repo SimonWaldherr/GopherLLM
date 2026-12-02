@@ -102,7 +102,10 @@ For complete recent experiments with raw data and reproduction commands, see
   Out-of-core loads fail immediately if an OS mapping is unavailable for the
   model or any shard, avoiding a full read into the Go heap.
   Eligible Qwen3.5-MoE checkpoints group up to 32 prompt tokens by their
-  selected experts on CPU. Set `GOPHERLLM_NO_MOE_PREFILL=1` for serial prefill.
+  selected experts on CPU with F32, F16 or Q8_0 KV caches. The gate buffer
+  also holds the activated input to the down projection, saving four scratch
+  bytes per token, active expert and hidden channel. Set
+  `GOPHERLLM_NO_MOE_PREFILL=1` for serial prefill.
   It intentionally rejects `--metal`, `--prepare-quant`, `--auto`, and byte-backed loads.
   Library users can use
   `gopherllm.WithOutOfCore(true)` and optionally
@@ -111,6 +114,48 @@ For complete recent experiments with raw data and reproduction commands, see
 - Use `--min-p <F>` (e.g. `0.05`) for min-p nucleus sampling; `0` disables it.
 - `--bench-json` and `--kernel-bench-json` are intended for repeatable performance
   comparisons.
+
+## MoE prefill on Apple Silicon
+
+The grouped CPU path reuses gate storage for the input to each expert's down
+projection. It therefore needs one fewer FP32 activation slab. In a 32-token
+chunk with eight active experts and 4,864 hidden channels, the workspace test
+fits in 12.03 MiB. A separate hidden slab would take the total to 16.78 MiB.
+
+On ARM64 with SDOT, Q6_K expert groups of two or three tokens also share one
+weight unpack across the first two positions. A third position uses the
+single-token kernel. Larger groups keep the four-position kernel. These
+paths preserve each token's original block accumulation and router order.
+
+An M2 Max with eight CPU threads ran `BenchmarkMoEConfiguredPrefill` on
+the first sparse layer of Ornith 1.0 35B Q4_K_M. Each operation processed 32
+synthetic token inputs using the real mmap-backed expert banks and Q8
+activations. Four serial, interleaved pairs with warm weights measured a
+median of **12.88 ms → 12.36 ms** after adding the two-position kernel.
+An earlier series for the activation buffer change alone overlapped across
+builds. Its verified gain is the smaller workspace. The layer benchmark
+compares output bits with independently dispatched experts.
+
+The full model also ran out of core with a Q8_0 KV cache, Q8 activations and
+eight CPU threads. Three measured pairs alternated serial and grouped
+prefill after one warmup per setting. Every run generated the same 64
+tokens from the 45-token prompt. Median timings with warm pages were
+`1.609 s → 1.196 s` for prefill and `4.439 s → 4.005 s` for the whole
+request. Median decode times were `2.828 s` and `2.808 s`. The grouped
+workspace retained 3.60 MiB of expert scratch. The first warmup incurred
+686,746 major page faults. Each measured run reported zero major faults.
+
+```sh
+GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
+  GOPHERLLM_Q8_ACTIVATIONS=1 CGO_ENABLED=0 GOMAXPROCS=8 \
+  go test ./internal/engine -run '^$' \
+  -bench '^BenchmarkMoEConfiguredPrefill$/^grouped=true$' -benchmem
+
+GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
+  GOPHERLLM_Q8_ACTIVATIONS=1 GOPHERLLM_KV_I8=1 GOPHERLLM_KV_F16=0 \
+  CGO_ENABLED=0 GOMAXPROCS=8 \
+  go test ./internal/engine -run '^TestMoEConfiguredPrefillParity$' -count=1 -v
+```
 
 ## Metal
 

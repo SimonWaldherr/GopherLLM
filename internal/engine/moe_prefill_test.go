@@ -183,35 +183,48 @@ func TestQwen35MoEPrefillMatchesSerialContinuation(t *testing.T) {
 		for i := range weights.Layers {
 			weights.Layers[i].FFN = Qwen35FFNWeights{MoE: moePrefillFixture(GGMLTypeQ4_K, GGMLTypeQ6_K)}
 		}
-		for _, p := range []int{1, 4, 17, 32} {
-			t.Run(fmt.Sprintf("p=%d", p), func(t *testing.T) {
-				gotCache, wantCache := qwen35BatchCache(cfg, weights, kvF32), qwen35BatchCache(cfg, weights, kvF32)
-				if !qwen35MetalBatchEligible(cfg, weights, gotCache) {
-					t.Fatal("MoE batch declined")
-				}
-				got, want := NewDecodeBuffer(cfg, cfg.HeadDim, cfg.NKVHeads, cfg.ValueDim), NewDecodeBuffer(cfg, cfg.HeadDim, cfg.NKVHeads, cfg.ValueDim)
-				// Resume a nonempty recurrent/attention cache.
-				for i := range 3 {
-					ForwardQwen35BodyInto(cfg, weights, gotCache, got, uint32(i+1), i)
-					ForwardQwen35BodyInto(cfg, weights, wantCache, want, uint32(i+1), i)
-				}
-				tokens := make([]uint32, p)
-				for i := range tokens {
-					tokens[i] = uint32((i*7 + 5) % cfg.VocabSize)
-					ForwardQwen35BodyInto(cfg, weights, wantCache, want, tokens[i], 3+i)
-				}
-				if _, err := forwardQwen35MetalBatchStatesInto(context.Background(), cfg, weights, gotCache, got, tokens, 3); err != nil {
-					t.Fatal(err)
-				}
-				requireMoEPrefillExact(t, got.XN, want.XN)
-				requireQwen35BatchCache(t, gotCache, wantCache, 0, false)
-				for i := range 4 {
-					var a, b []float32
-					ForwardQwen35Into(cfg, weights, gotCache, got, uint32(i+2), p+3+i, &a)
-					ForwardQwen35Into(cfg, weights, wantCache, want, uint32(i+2), p+3+i, &b)
-					requireMoEPrefillExact(t, a, b)
-				}
-			})
+		for _, kv := range []struct {
+			name   string
+			format kvFormat
+		}{
+			{"f32", kvF32}, {"f16", kvF16}, {"q8_0", kvI8},
+		} {
+			for _, p := range []int{1, 4, 17, 32} {
+				t.Run(fmt.Sprintf("kv=%s/p=%d", kv.name, p), func(t *testing.T) {
+					gotCache := qwen35BatchCache(cfg, weights, kv.format)
+					wantCache := qwen35BatchCache(cfg, weights, kv.format)
+					if gotCache.kvFormat() != kv.format || wantCache.kvFormat() != kv.format {
+						t.Fatal("fixture did not select the requested KV format")
+					}
+					if !qwen35MetalBatchEligible(cfg, weights, gotCache) {
+						t.Fatal("MoE batch declined")
+					}
+					got := NewDecodeBuffer(cfg, cfg.HeadDim, cfg.NKVHeads, cfg.ValueDim)
+					want := NewDecodeBuffer(cfg, cfg.HeadDim, cfg.NKVHeads, cfg.ValueDim)
+					// Resume a nonempty recurrent/attention cache.
+					for i := range 3 {
+						ForwardQwen35BodyInto(cfg, weights, gotCache, got, uint32(i+1), i)
+						ForwardQwen35BodyInto(cfg, weights, wantCache, want, uint32(i+1), i)
+					}
+					tokens := make([]uint32, p)
+					for i := range tokens {
+						tokens[i] = uint32((i*7 + 5) % cfg.VocabSize)
+						ForwardQwen35BodyInto(cfg, weights, wantCache, want, tokens[i], 3+i)
+					}
+					if _, err := forwardQwen35MetalBatchStatesInto(context.Background(), cfg, weights, gotCache, got, tokens, 3); err != nil {
+						t.Fatal(err)
+					}
+					requireMoEPrefillExact(t, got.XN, want.XN)
+					requireQwen35BatchCache(t, gotCache, wantCache, 0, false)
+					for i := range 4 {
+						var a, b []float32
+						ForwardQwen35Into(cfg, weights, gotCache, got, uint32(i+2), p+3+i, &a)
+						ForwardQwen35Into(cfg, weights, wantCache, want, uint32(i+2), p+3+i, &b)
+						requireMoEPrefillExact(t, a, b)
+					}
+					requireQwen35BatchCache(t, gotCache, wantCache, 0, true)
+				})
+			}
 		}
 	})
 }
@@ -261,6 +274,23 @@ func TestMoEPrefillAdmissionAndRetainedScratch(t *testing.T) {
 	})
 }
 
+func TestMoEPrefillScratchReusesGateForHidden(t *testing.T) {
+	const tokens, experts, dim, hidden = 32, 8, 1024, 4864
+	w := &SparseMoEWeights{
+		Gate:       ExpertWeight{Input: dim, Output: hidden, Experts: experts, Weight: Weight{Type: GGMLTypeQ4_K}},
+		Down:       ExpertWeight{Weight: Weight{Type: GGMLTypeQ6_K}},
+		ExpertUsed: experts,
+	}
+	var scratch moePrefillScratch
+	scratch.prepare(w, tokens, 256, 256)
+	retained := scratch.bytes()
+	withHiddenSlab := retained + 4*tokens*experts*hidden
+	if retained > moePrefillScratchBytes || withHiddenSlab <= moePrefillScratchBytes {
+		t.Fatalf("scratch uses %d bytes, or %d with a separate hidden slab, against a %d-byte budget",
+			retained, withHiddenSlab, moePrefillScratchBytes)
+	}
+}
+
 func TestQwen35MoEPrefillEligibility(t *testing.T) {
 	t.Setenv("GOPHERLLM_MOE_PREFILL", "")
 	t.Setenv("GOPHERLLM_NO_MOE_PREFILL", "")
@@ -277,12 +307,10 @@ func TestQwen35MoEPrefillEligibility(t *testing.T) {
 			t.Fatal("experimental MoE schedule enabled by default")
 		}
 		t.Setenv("GOPHERLLM_MOE_PREFILL", "1")
-		if !r.canBatchQwen35Metal(cache) || r.canVerifyBlock(cache) {
-			t.Fatal("MoE prefill and speculative verification admission differ from their contracts")
-		}
-		for _, format := range []kvFormat{kvF16, kvI8} {
-			if r.canBatchQwen35Metal(qwen35BatchCache(cfg, weights, format)) {
-				t.Fatal("compressed KV admitted")
+		for _, format := range []kvFormat{kvF32, kvF16, kvI8} {
+			kv := qwen35BatchCache(cfg, weights, format)
+			if !r.canBatchQwen35Metal(kv) || r.canVerifyBlock(kv) {
+				t.Fatalf("KV format %d: grouped prefill must be admitted and speculative verification disabled", format)
 			}
 		}
 		r.outOfCore = true

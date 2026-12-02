@@ -1635,15 +1635,17 @@ reduction order are unchanged, with bit-exact output checks.
 Qwen3.5-MoE/Ornith prefill can group up to 32 tokens by selected
 expert, streams that expert's gate/up/down rows across its matching tokens,
 distributes work by each group's token count, and retains the original router
-order when summing each token's result. It reuses the CPU Q8
-activation kernels, including ARM's four-position Q4_K/Q6_K row kernels.
+order when summing each token's result. It reuses CPU Q8 activation kernels,
+including ARM64's four-position Q4_K/Q6_K kernels and the two-position Q6_K
+kernel for small groups.
 Attention and DeltaNet stay chronological and retain their CPU/Metal choices.
-Additional grouped-expert scratch is limited to 16 MiB per decode workspace;
-expert banks stay mapped and are never copied to Metal or expanded to floats.
-This path requires Q8 activations, F32 KV, Q4_K/Q6_K gate/up, and a supported
-quantized down projection. Compressed KV, unsupported layouts and MTP-enabled
-sparse prefill use the token-by-token path. Eligible `--out-of-core` models
-group by default. Use `GOPHERLLM_MOE_PREFILL=1` to enable grouping on regular
+Grouped-expert scratch is limited to 16 MiB per decode workspace. The gate
+buffer also holds the activated input to the down projection. Expert banks
+stay mapped. This path requires Q8 activations, compatible quantized gate/up
+and down projections, and supports F32, F16 and Q8_0 KV caches. Unsupported
+weight layouts and MTP-enabled sparse prefill use the token-by-token path.
+Eligible `--out-of-core` models group by default.
+Use `GOPHERLLM_MOE_PREFILL=1` to enable grouping on regular
 loads and `GOPHERLLM_NO_MOE_PREFILL=1` to disable it.
 
 Metal loading without `--prepare-quant` skips the separate token embedding

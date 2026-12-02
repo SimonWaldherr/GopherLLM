@@ -11,12 +11,12 @@ const moePrefillScratchBytes = 16 << 20
 // Group only the active (token, expert) pairs. Expert banks remain borrowed
 // from the mmap; no dequantized or GPU copy of the bank is retained.
 type moePrefillScratch struct {
-	gate, up, hidden, down, scales, sums []float32
-	q8                                   []int8
-	gateRows, upRows, downRows           [][]float32
-	choices, inverse, entries, offsets   []int
-	probabilities                        []float32
-	groups                               []moePrefillGroup
+	gate, up, down, scales, sums       []float32
+	q8                                 []int8
+	gateRows, upRows, downRows         [][]float32
+	choices, inverse, entries, offsets []int
+	probabilities                      []float32
+	groups                             []moePrefillGroup
 }
 
 type moePrefillGroup struct{ expert, first, count int }
@@ -48,7 +48,7 @@ func moePrefillReady(w *SparseMoEWeights, p int) bool {
 	// Include all retained slabs and row/index metadata in the admission bound.
 	width := max(dim, hidden)
 	scaleWidth, sumWidth := moePrefillScratchWidths(w, gateBlock, downBlock)
-	perEntry := 4*(3*int64(hidden)+int64(dim)+int64(scaleWidth)+int64(sumWidth)+1) + int64(width) + 128
+	perEntry := 4*(2*int64(hidden)+int64(dim)+int64(scaleWidth)+int64(sumWidth)+1) + int64(width) + 128
 	if int64(n)*perEntry+int64(w.Gate.Experts+1)*8 > moePrefillScratchBytes {
 		return false
 	}
@@ -91,7 +91,7 @@ func moePrefillScratchWidths(w *SparseMoEWeights, gateBlock, downBlock int) (sca
 }
 
 func (s *moePrefillScratch) bytes() int {
-	return 4*(cap(s.gate)+cap(s.up)+cap(s.hidden)+cap(s.down)+cap(s.scales)+cap(s.sums)+cap(s.probabilities)) +
+	return 4*(cap(s.gate)+cap(s.up)+cap(s.down)+cap(s.scales)+cap(s.sums)+cap(s.probabilities)) +
 		cap(s.q8) + 24*(cap(s.gateRows)+cap(s.upRows)+cap(s.downRows)+cap(s.groups)) +
 		8*(cap(s.choices)+cap(s.inverse)+cap(s.entries)+cap(s.offsets))
 }
@@ -102,7 +102,7 @@ func (s *moePrefillScratch) prepare(w *SparseMoEWeights, p, gateBlock, downBlock
 	scaleWidth, sumWidth := moePrefillScratchWidths(w, gateBlock, downBlock)
 	// Allocate exact capacities. When heterogeneous layers trade dimensions,
 	// discard their combined maxima rather than exceeding the scratch budget.
-	retained := 4*(max(cap(s.gate), n*hidden)+max(cap(s.up), n*hidden)+max(cap(s.hidden), n*hidden)+
+	retained := 4*(max(cap(s.gate), n*hidden)+max(cap(s.up), n*hidden)+
 		max(cap(s.down), n*dim)+max(cap(s.scales), n*scaleWidth)+max(cap(s.sums), n*sumWidth)+max(cap(s.probabilities), n)) +
 		max(cap(s.q8), n*width) + 24*(max(cap(s.gateRows), n)+max(cap(s.upRows), n)+max(cap(s.downRows), n)+max(cap(s.groups), n)) +
 		8*(max(cap(s.choices), n)+max(cap(s.inverse), n)+max(cap(s.entries), n)+max(cap(s.offsets), w.Gate.Experts+1))
@@ -112,7 +112,6 @@ func (s *moePrefillScratch) prepare(w *SparseMoEWeights, p, gateBlock, downBlock
 	reuseBatchViews(&s.gate, &s.gateRows, n, hidden)
 	reuseBatchViews(&s.up, &s.upRows, n, hidden)
 	reuseBatchViews(&s.down, &s.downRows, n, dim)
-	ensureLenNoClear(&s.hidden, n*hidden)
 	ensureLenNoClear(&s.q8, n*width)
 	ensureLenNoClear(&s.scales, n*scaleWidth)
 	ensureLenNoClear(&s.sums, n*sumWidth)
@@ -199,7 +198,7 @@ func (t *moePrefillTask) runRows(start, end int) {
 			sums := t.x.sums[group.first*sw : (group.first+group.count)*sw]
 			dst := outs[group.first : group.first+group.count]
 			if t.blockSize == 256 && (batchQ4KRows4(plane, dst, q8, sc, sums, lo, hi) ||
-				batchQ6KRows4(plane, dst, q8, sc, sums, lo, hi) ||
+				batchQ6KRows4(plane, dst, q8, sc, sums, lo, hi) || batchQ6KRows2(plane, dst, q8, sc, sums, lo, hi) ||
 				batchQ8_0Rows4(plane, dst, q8, sc, lo, hi)) {
 				continue
 			}
@@ -287,15 +286,17 @@ func sparseMoEPrefill(ctx context.Context, w *SparseMoEWeights, xs, outs [][]flo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !sparseMoEActivateBatch(w, s.gate, s.up, s.hidden) {
+	// Each gate value is consumed once. Store the hidden activation in its
+	// place and keep the gate rows in the same expert order for down.
+	if !sparseMoEActivateBatch(w, s.gate, s.up, s.gate) {
 		for index, entry := range s.entries {
-			gate, up, hidden := s.gateRows[index], s.upRows[index], s.hidden[index*h:(index+1)*h]
-			sparseMoEActivate(w, s.choices[entry], gate, up, hidden)
+			gate := s.gateRows[index]
+			sparseMoEActivate(w, s.choices[entry], gate, s.upRows[index], gate)
 		}
 	}
 	// Hidden rows are block-aligned and contiguous in expert order. Prepare
 	// their independent Q8 scales and offset sums in one pass over the slab.
-	moePrefillQuantize(s, 0, w.Down.Weight.Type, downBlock, s.hidden)
+	moePrefillQuantize(s, 0, w.Down.Weight.Type, downBlock, s.gate)
 	*task = moePrefillTask{a: w.Down, blockSize: downBlock, groups: s.groups, x: s, aOut: s.downRows}
 	parallelRowsBatchedTask(p*k*dim, task)
 	if err := ctx.Err(); err != nil {

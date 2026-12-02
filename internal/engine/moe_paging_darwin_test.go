@@ -24,6 +24,7 @@ func TestMoEConfiguredPrefillParity(t *testing.T) {
 	if !r.canBatchQwen35Metal(cache) {
 		t.Fatal("configured MoE did not qualify for grouped prefill")
 	}
+	t.Logf("KV cache: %s", [...]string{"f32", "f16", "q8_0"}[cache.kvFormat()])
 	const prompt = "Write a Go function that removes duplicate strings while preserving their original order. Include a small example, handle an empty input, and briefly explain the time and memory complexity."
 	var reference *specABOutput
 	for round := -1; round < 3; round++ {

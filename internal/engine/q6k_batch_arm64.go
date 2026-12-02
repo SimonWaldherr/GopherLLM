@@ -6,10 +6,14 @@ import "math"
 
 // Four prompt positions share the same Q6_K weight unpack. Each SIMD lane
 // keeps one token's original ordered float accumulation independently.
-var q6kBatchAsmOK = hasDotProd && validateQ6KBatchAsm()
+var q6kBatchAsmOK = hasDotProd && validateQ6KBatchAsm(4)
+var q6kBatch2AsmOK = hasDotProd && validateQ6KBatchAsm(2)
 
 //go:noescape
 func q6kRows4Asm(row *byte, q8 *int8, scales, sums, lut *float32, cols, blocks int, out *float32)
+
+//go:noescape
+func q6kRows2Asm(row *byte, q8 *int8, scales, sums, lut *float32, cols, blocks int, out *float32)
 
 func q6kRowBatch4(row []byte, q8 []int8, scales, sums []float32, cols, blocks int) (out [4]float32) {
 	if blocks <= 0 {
@@ -46,7 +50,38 @@ func batchQ6KRows4(w Weight, outs [][]float32, q8 []int8, scales, sums []float32
 	return true
 }
 
-func validateQ6KBatchAsm() bool {
+// Sparse prefill often routes just two or three tokens to a weight plane.
+// Share the unpack across two inputs and use the original dot for an odd tail.
+func batchQ6KRows2(w Weight, outs [][]float32, q8 []int8, scales, sums []float32, start, end int) bool {
+	if !q6kBatch2AsmOK || !q6kDotAsmOK || w.Type != GGMLTypeQ6_K || len(outs) < 2 || len(outs) > 3 {
+		return false
+	}
+	cols, blocks := w.Cols, w.Cols/256
+	stride := blocks * 210
+	for row := start; row < end; row++ {
+		raw := w.Raw[row*stride : (row+1)*stride]
+		values := q6kRowBatch2(raw, q8, scales, sums, cols, blocks)
+		outs[0][row], outs[1][row] = values[0], values[1]
+		if len(outs) == 3 {
+			outs[2][row] = q6kDotQ8KRow(raw, q8[2*cols:], scales[2*blocks:], sums[32*blocks:], blocks)
+		}
+	}
+	return true
+}
+
+func q6kRowBatch2(row []byte, q8 []int8, scales, sums []float32, cols, blocks int) (out [2]float32) {
+	if blocks <= 0 {
+		return
+	}
+	if cols <= 0 || cols%256 != 0 || blocks != cols/256 || blocks > len(row)/210 ||
+		len(q8)/cols < 2 || blocks > len(scales)/2 || blocks > len(sums)/32 {
+		panic("gopherllm: short Q6_K batch buffers")
+	}
+	q6kRows2Asm(&row[0], &q8[0], &scales[0], &sums[0], &f16LUT[0], cols, blocks, &out[0])
+	return
+}
+
+func validateQ6KBatchAsm(tokens int) bool {
 	const blocks, cols = 3, 3 * 256
 	row := q8kSelfCheckBytes(blocks*210, 37, 11)
 	// f16LUT is not initialized yet. A local table tests signed and zero scales.
@@ -67,7 +102,7 @@ func validateQ6KBatchAsm() bool {
 	for b := range blocks {
 		block := row[b*210 : (b+1)*210]
 		block[208], block[209] = byte(b), 0
-		for token := range 4 {
+		for token := range tokens {
 			var dots [16]int32
 			for half := range 2 {
 				for l := range 32 {
@@ -89,11 +124,17 @@ func validateQ6KBatchAsm() bool {
 			want[token] += lut[b] * (scales[token*blocks+b]*float32(dot) - offset)
 		}
 	}
-	q6kRows4Asm(&row[0], &q8[0], &scales[0], &sums[0], &lut[0], cols, blocks, &got[0])
+	name := "Q6_K batch4"
+	if tokens == 2 {
+		name = "Q6_K batch2"
+		q6kRows2Asm(&row[0], &q8[0], &scales[0], &sums[0], &lut[0], cols, blocks, &got[0])
+	} else {
+		q6kRows4Asm(&row[0], &q8[0], &scales[0], &sums[0], &lut[0], cols, blocks, &got[0])
+	}
 	var gotBits, wantBits [4]int32
-	for token := range 4 {
+	for token := range tokens {
 		gotBits[token] = int32(math.Float32bits(got[token]))
 		wantBits[token] = int32(math.Float32bits(want[token]))
 	}
-	return q8kSelfCheck("Q6_K batch4", gotBits[:], wantBits[:])
+	return q8kSelfCheck(name, gotBits[:tokens], wantBits[:tokens])
 }

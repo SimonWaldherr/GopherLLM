@@ -9,8 +9,7 @@ import (
 // canBatchQwen35Metal admits dense Metal FFNs or grouped sparse CPU experts.
 // It selects the mixed execution schedule below. Mixer
 // projections retain their original GPU/CPU arithmetic choices.
-// Dense graphs preserve token-local cache codecs; grouped sparse experts
-// retain their existing F32-KV admission.
+// Both schedules use the same per-token KV codec as serial attention.
 func (r *Runner) canBatchQwen35Metal(cache *KVCache) bool {
 	return r != nil && r.kind == loadedQwen35 &&
 		os.Getenv("GOPHERLLM_NO_BATCH_PREFILL") == "" &&
@@ -21,7 +20,7 @@ func (r *Runner) canBatchQwen35Metal(cache *KVCache) bool {
 
 func qwen35MetalBatchEligible(cfg Config, weights Qwen35Weights, cache *KVCache) bool {
 	if (cfg.Arch != "qwen35" && cfg.Arch != "qwen35moe") || cfg.NLayers <= 0 || len(weights.Layers) != cfg.NLayers ||
-		cache == nil || cfg.Arch == "qwen35moe" && (cache.F16 || cache.I8) || cache.Qwen35 == nil ||
+		cache == nil || cache.Qwen35 == nil ||
 		cache.layerCount() != qwen35AttentionLayerCount(weights) || cache.Qwen35.Layers != qwen35RecurrentLayerCount(weights) ||
 		cache.PerPosKDim != cfg.NKVHeads*cfg.HeadDim || cache.PerPosVDim != cfg.NKVHeads*cfg.ValueDim ||
 		weights.TokenEmbd.GPU != nil || weights.Output.GPU != nil {

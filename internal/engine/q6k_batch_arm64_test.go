@@ -12,7 +12,7 @@ import (
 
 func TestQ6KBatch4BitExact(t *testing.T) {
 	requireDotProd(t)
-	if !q6kBatchAsmOK {
+	if !q6kBatchAsmOK || !q6kBatch2AsmOK {
 		t.Fatal("Q6_K batch startup self-check failed")
 	}
 	rng := rand.New(rand.NewSource(6401))
@@ -64,8 +64,12 @@ func TestQ6KBatch4BitExact(t *testing.T) {
 				}
 			}
 			got := q6kRowBatch4(row, q8, scales, sums, cols, blocks)
+			pair := q6kRowBatch2(row, q8[:2*cols], scales[:2*blocks], sums[:32*blocks], cols, blocks)
 			for token := range 4 {
 				want := q6kDotQ8KRowBlock(row, q8[token*cols:], scales[token*blocks:], sums[token*blocks*16:], blocks)
+				if token < len(pair) && math.Float32bits(pair[token]) != math.Float32bits(want) {
+					t.Fatalf("pair cols=%d trial=%d token=%d: got %08x, want %08x", cols, trial, token, math.Float32bits(pair[token]), math.Float32bits(want))
+				}
 				if math.Float32bits(got[token]) != math.Float32bits(want) {
 					t.Fatalf("cols=%d trial=%d token=%d: got %g (%08x), want %g (%08x)",
 						cols, trial, token, got[token], math.Float32bits(got[token]), want, math.Float32bits(want))
@@ -167,7 +171,7 @@ func TestQ6KBatch4RowsAndTails(t *testing.T) {
 	const rows = 9
 	for _, cols := range []int{256, 3072} {
 		blocks := cols / 256
-		for _, tokens := range []int{4, 5, 7, 8, 9} {
+		for _, tokens := range []int{2, 3, 4, 5, 7, 8, 9} {
 			t.Run(fmt.Sprintf("cols%d/tokens%d", cols, tokens), func(t *testing.T) {
 				raw := make([]byte, 0, rows*blocks*210)
 				for range rows {
@@ -192,7 +196,7 @@ func TestQ6KBatch4RowsAndTails(t *testing.T) {
 					}
 				}
 				w := Weight{Raw: raw, Type: GGMLTypeQ6_K, Rows: rows, Cols: cols}
-				if !batchQ6KRows4(w, outs, q8, scales, sums, 1, rows-1) {
+				if !batchQ6KRows4(w, outs, q8, scales, sums, 1, rows-1) && !batchQ6KRows2(w, outs, q8, scales, sums, 1, rows-1) {
 					t.Fatal("valid Q6_K batch declined")
 				}
 				for token := range tokens {
