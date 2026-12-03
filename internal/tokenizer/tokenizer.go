@@ -65,6 +65,7 @@ type Tokenizer struct {
 	NormalizeNFC      bool
 	EOGIDs            []uint32
 	unigram           *sentencePieceUnigram
+	noSpacePrefix     bool
 }
 
 // TokenizerFromMetadata builds a Tokenizer from a GGUF's tokenizer.* keys:
@@ -236,6 +237,7 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 		RawWordPieceVocab: rawWordPieceVocab,
 		NormalizeNFC:      readBool(false, "tokenizer.ggml.normalizer.nfc"),
 		EOGIDs:            eogIDs,
+		noSpacePrefix:     !readBool(true, "tokenizer.ggml.add_space_prefix"),
 	}
 	if preLower == "teuken" {
 		types, _ := metadata["tokenizer.ggml.token_type"].AsU32Array()
@@ -272,7 +274,10 @@ func (t *Tokenizer) EncodeWithoutBOS(text string) []uint32 {
 		return t.encodeWordPiece(text)
 	}
 	if t.unigram != nil {
-		return t.encodeUnigram(text, true)
+		return t.encodeUnigram(text, !t.noSpacePrefix)
+	}
+	if t.noSpacePrefix {
+		return t.encodeSentencePieceText(text)
 	}
 	return t.encodeSentencePiece(text)
 }

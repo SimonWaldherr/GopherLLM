@@ -49,6 +49,7 @@ func (b ExpertBias) addTo(expert int, dst []float32) {
 // supplies a gated shared expert; GPT-OSS uses the same sparse layout with a
 // slightly different SwiGLU activation and expert biases.
 type SparseMoEWeights struct {
+	ergo       *ergoExpertNorms
 	Router     Weight
 	RouterBias []float32
 	// RouterCorrectionBias is DeepSeek/Kimi's exp_probs_b. It changes only
@@ -603,17 +604,17 @@ func sparseMoERoute(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) ([]Expe
 			groupUsed = w.GroupUsed
 		}
 	}
-	if w == nil || len(x) != w.Gate.Input || w.Gate.Experts <= 0 || w.ExpertUsed <= 0 || w.ExpertUsed > w.Gate.Experts ||
-		w.Gate.Experts != w.Up.Experts || w.Gate.Experts != w.Down.Experts ||
-		(len(w.RouterCorrectionBias) != 0 && len(w.RouterCorrectionBias) != w.Gate.Experts) ||
+	if w == nil || len(x) != w.Up.Input || w.Up.Experts <= 0 || w.ExpertUsed <= 0 || w.ExpertUsed > w.Up.Experts ||
+		(w.ergo == nil && (w.Gate.Experts != w.Up.Experts || w.Gate.Input != w.Up.Input)) || w.Up.Experts != w.Down.Experts ||
+		(len(w.RouterCorrectionBias) != 0 && len(w.RouterCorrectionBias) != w.Up.Experts) ||
 		groupCount <= 0 || groupUsed <= 0 || groupUsed > groupCount ||
-		groupCount > w.Gate.Experts || w.Gate.Experts%groupCount != 0 ||
-		w.ExpertUsed > (w.Gate.Experts/groupCount)*groupUsed ||
+		groupCount > w.Up.Experts || w.Up.Experts%groupCount != 0 ||
+		w.ExpertUsed > (w.Up.Experts/groupCount)*groupUsed ||
 		(groupCount > 1 && !w.RoutingSigmoid) {
 		panic("invalid sparse MoE weights")
 	}
 	w.Router.MatvecInto(x, &buf.RouterLogits)
-	if len(buf.RouterLogits) != w.Gate.Experts {
+	if len(buf.RouterLogits) != w.Up.Experts {
 		panic("sparse MoE router has an invalid shape")
 	}
 	if len(w.RouterBias) != 0 {
@@ -653,6 +654,10 @@ func sparseMoEForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) {
 	selected, routing := sparseMoERoute(w, x, buf)
 	ensureLenNoClear(&buf.Proj, w.Down.Output)
 	clear(buf.Proj[:w.Down.Output])
+	if w.ergo != nil {
+		ergoExpertsForward(w, x, selected, routing, buf)
+		return
+	}
 	out := w.Gate.Output
 	// Every selected expert's gate/up projection reads the same x (unlike the
 	// down projection below, whose input is that expert's own SiLU(gate,up)

@@ -28,18 +28,18 @@ type reasoningStreamSplitter interface {
 // for the buffered agentic path.
 func streamOpenAIChat(w http.ResponseWriter, req *http.Request, logw io.Writer, requestID string, r *gopherllm.Runner, model string, messages []gopherllm.ChatMessage, options gopherllm.GenerationOptions, skills []gopherllm.Skill, tools []gopherllm.AgenticTool, includeUsage bool, generate gopherllm.ChatGenerator) {
 	arch := r.Architecture()
-	var bufferedInkling bool
-	if arch == "inkling2_loop" {
-		_, bufferedInkling = gopherllm.AgenticOptionsForTools(options, skills, tools)
+	var bufferedNative bool
+	if arch == "inkling2_loop" || arch == "ergo" {
+		_, bufferedNative = gopherllm.AgenticOptionsForTools(options, skills, tools)
 	}
-	streamChatWithGenerator(w, req, logw, requestID, arch, model, r.UsesMistralThinkProtocol(), bufferedInkling, options, includeUsage, func(onToken func(string) bool, observe func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+	streamChatWithGenerator(w, req, logw, requestID, arch, model, r.UsesMistralThinkProtocol(), bufferedNative, options, includeUsage, func(onToken func(string) bool, observe func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
 		return gopherllm.RunAgenticChatWithGenerator(generate, messages, options, skills, tools, onToken, observe)
 	})
 }
 
 type chatGenerator func(func(string) bool, func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error)
 
-func streamChatWithGenerator(w http.ResponseWriter, req *http.Request, logw io.Writer, requestID, arch, model string, mistralThink, bufferedInkling bool, options gopherllm.GenerationOptions, includeUsage bool, generate chatGenerator) {
+func streamChatWithGenerator(w http.ResponseWriter, req *http.Request, logw io.Writer, requestID, arch, model string, mistralThink, bufferedNative bool, options gopherllm.GenerationOptions, includeUsage bool, generate chatGenerator) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -63,10 +63,14 @@ func streamChatWithGenerator(w http.ResponseWriter, req *http.Request, logw io.W
 	// themselves.
 	var thinkSplitter reasoningStreamSplitter
 	switch {
-	case bufferedInkling:
+	case bufferedNative:
 		// The agent loop hands off the already-classified answer text.
 	case arch == "inkling2_loop":
 		thinkSplitter = &gopherllm.InklingStreamSplitter{}
+	case arch == "ergo":
+		if !options.JSONObject {
+			thinkSplitter = &gopherllm.ErgoStreamSplitter{}
+		}
 	case mistralThink:
 		// Magistral/Ministral-Reasoning use the native [THINK] protocol
 		// recorded in their GGUF chat template, rather than the <think>

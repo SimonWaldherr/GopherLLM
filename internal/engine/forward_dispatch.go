@@ -189,7 +189,7 @@ func (r *Runner) batchPrefillWeights() (ModelWeights, bool) {
 // canBatchPrefill reports whether the model uses the standard non-fused
 // transformer path that ForwardBatchInto supports.
 func (r *Runner) canBatchPrefill() bool {
-	if r.outOfCore || r.config.UsesMLA {
+	if r.outOfCore || r.config.UsesMLA || r.arch == ergoArch {
 		return false
 	}
 	weights, ok := r.batchPrefillWeights()

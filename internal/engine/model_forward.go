@@ -215,6 +215,10 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 		attnStart := 0
 		if config.layerUsesSWA(l) {
 			attnStart = max(0, pos-config.SlidingWindow)
+			if layer.ergoResidual != nil {
+				// Ergo counts the current token in the window.
+				attnStart = max(0, pos+1-config.SlidingWindow)
+			}
 		}
 		// GQA/MQA query heads share K/V rows. Process each complete group together
 		// so the shared cacheline is fetched once, then parallelize across KV
@@ -237,6 +241,9 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 		if config.ResidualScale != 1 {
 			ScaleF32(buf.Proj, config.ResidualScale)
 		}
+		if layer.ergoResidual != nil {
+			mulScaleF32(buf.X[:dim], layer.ergoResidual.attention, 1, buf.X[:dim])
+		}
 		if config.ParallelResidual {
 			copy(buf.AttnProj[:dim], buf.Proj[:dim])
 		} else {
@@ -254,6 +261,8 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 		}
 		if layer.MoE != nil {
 			sparseMoEForward(layer.MoE, buf.XN2, buf)
+		} else if layer.ergoResidual != nil {
+			ergoDenseFFN(layer.W3, layer.W2, buf.XN2, &buf.Hidden, &buf.Proj)
 		} else {
 			// Decode bottleneck: the selective Metal path previously synchronized and
 			// copied Gate/Up to the CPU for SiLU, then copied Hidden back for Down.
@@ -324,6 +333,9 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 		}
 		if config.ResidualScale != 1 {
 			ScaleF32(buf.Proj, config.ResidualScale)
+		}
+		if layer.ergoResidual != nil {
+			mulScaleF32(buf.X[:dim], layer.ergoResidual.ffn, 1, buf.X[:dim])
 		}
 		addInPlace(buf.X[:dim], buf.Proj)
 		if config.ParallelResidual {

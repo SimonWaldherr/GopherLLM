@@ -262,7 +262,7 @@ var supportedArchitectureList = []string{
 	"kimi_k2", "phi3", "granite", "granitemoe", "exaone", "internlm2", "stablelm",
 	"gpt-oss", "gemma", "gemma2", "gemma3", "gemma4", "nemotron_h", "nemotron_h_moe",
 	"mamba2", "bert", "nomic-bert", inklingArch,
-	"smollm3", "exaone4", "apertus",
+	"smollm3", "exaone4", "apertus", ergoArch,
 	"gpt2", "gptneox", "gptj", "bloom", "mpt", "falcon", "starcoder", "starcoder2",
 	"chatglm", "glm4", "command-r", "minicpm",
 	"olmo2",
@@ -414,12 +414,17 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		}
 		return nil, fmt.Errorf("unsupported architecture: %s; see gopherllm.SupportedArchitectures() or the README's Supported Architectures section for the full list", arch)
 	}
-	if deepSeek2Family(arch) && (len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "") {
+	if (deepSeek2Family(arch) || arch == ergoArch) && (len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "") {
 		return nil, fmt.Errorf("%s supports text inference only; remove the vision projector", arch)
 	}
 	tok, err := TokenizerFromMetadata(gguf.Metadata)
 	if err != nil {
 		return nil, err
+	}
+	if arch == ergoArch {
+		if err := validateErgoTokenizer(tok); err != nil {
+			return nil, err
+		}
 	}
 	r := &Runner{gguf: gguf, arch: arch, tok: tok, outOfCore: options.OutOfCore}
 	if options.UseMetal && borrowQuantized && arch != inklingArch {

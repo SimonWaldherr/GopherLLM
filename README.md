@@ -1500,7 +1500,7 @@ llama, llama2, llama3, mistral, mistral3, mistral4, ministral, mixtral, qwen2, q
 qwen35, qwen35moe,
 deepseek2, kimi_k2,
 phi2, phi3, granite (dense), granitemoe, exaone, exaone4, smollm3, apertus, internlm2, stablelm,
-olmo2, gpt-oss, gemma, gemma2, gemma3, gemma4,
+olmo2, gpt-oss, gemma, gemma2, gemma3, gemma4, ergo,
 nemotron_h, nemotron_h_moe, mamba2, bert, nomic-bert,
 inkling2_loop,
 gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, command-r, minicpm
@@ -1510,6 +1510,24 @@ gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, c
 Metal offload on Apple Silicon. The published IQ4_NL and Unsloth
 UD-Q3_K_XL GGUFs use the fixed-loop layout. See the
 [Inkling 2 Mini guide](docs/inkling2.md) for checkpoints and launch commands.
+
+**Amazon Ergo 1.0** uses the native Go decoder with an `ergo` GGUF.
+GopherLLM can fetch the split weights from Hugging Face and memory-map each
+shard directly in CPU-only out-of-core mode:
+
+```sh
+bin/gopherllm hf:Firworks/Ergo-IQ2_S-GGUF:IQ2_S --out-of-core \
+  --max-tokens 512 --prompt 'How does a Go channel coordinate two goroutines?'
+```
+
+The IQ2_S checkpoint occupies about 361 GB on disk. Amazon's original
+[MXFP4 safetensors checkpoint](https://huggingface.co/Amazon-FMR/Ergo) occupies
+626 GB and requires conversion to Ergo GGUF before opening it in GopherLLM.
+Out-of-core loading keeps routed expert matrices and their output norms
+demand-paged. Expect storage bandwidth to dominate decoding when those
+weights cannot stay resident. The Ergo GGUF header and synthetic CPU decoding
+have been tested. Full-checkpoint generation and throughput are unverified.
+[IQ2_S checkpoint and layout](https://huggingface.co/Firworks/Ergo-IQ2_S-GGUF)
 
 The architecture value is only accepted when its execution graph and expected
 tensor layout are implemented; an unknown GGUF is not treated as Llama merely

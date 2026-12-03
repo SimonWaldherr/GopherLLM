@@ -739,15 +739,21 @@ func printChatStream(r *gopherllm.Runner, options gopherllm.GenerationOptions, s
 		fmt.Print(text)
 		return true
 	}
-	if r.Architecture() != "inkling2_loop" {
+	arch := r.Architecture()
+	if arch != "inkling2_loop" && (arch != "ergo" || options.JSONObject) {
 		return printText
 	}
 	if _, buffered := gopherllm.AgenticOptionsForTools(options, skills, nil); buffered {
 		return printText
 	}
-	var splitter gopherllm.InklingStreamSplitter
+	var inkling gopherllm.InklingStreamSplitter
+	push := inkling.Push
+	if arch == "ergo" {
+		var ergo gopherllm.ErgoStreamSplitter
+		push = ergo.Push
+	}
 	return func(text string) bool {
-		return splitter.Push(text, func(reasoning bool, content string) bool {
+		return push(text, func(reasoning bool, content string) bool {
 			return reasoning || content == "" || printText(content)
 		})
 	}

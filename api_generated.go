@@ -696,6 +696,10 @@ func DiscoverOllamaModelsDefault(logw io.Writer) ([]ModelEntry, error) {
 	return engineimpl.DiscoverOllamaModelsDefault(logw)
 }
 
+// ErgoStreamSplitter separates reasoning from answer text in streamed Ergo
+// output. Tool calls are decoded separately from the completed response.
+type ErgoStreamSplitter = engineimpl.ErgoStreamSplitter
+
 // ClipstralModel maps a Mistral Multimodal Embed checkpoint for local embeddings.
 type ClipstralModel = engineimpl.ClipstralModel
 

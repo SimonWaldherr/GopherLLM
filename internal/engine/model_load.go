@@ -59,6 +59,11 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 		config.Dim, config.NLayers, config.NHeads, config.NKVHeads, config.HiddenDim, config.VocabSize, config.MaxSeqLen)
 	tensorIdx := indexTensors(gguf)
 	inferred := inferTensorSizes(data, gguf)
+	if config.Arch == ergoArch {
+		if err := validateErgoConfig(config, len(tensorIdx)); err != nil {
+			return config, ModelWeights{}, err
+		}
+	}
 	var projections map[string]Weight
 	if littleBit {
 		var err error
@@ -70,6 +75,7 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 	} else {
 		inferAttentionShape(&config, tensorIdx)
 	}
+
 	var apertusActivations []xieluActivation
 	if config.Arch == "apertus" {
 		if config.NLayers > len(gguf.Tensors) || config.HiddenDim <= 0 || config.HeadDim <= 0 || config.HeadDim != config.ValueDim ||
@@ -148,7 +154,7 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 			return config, ModelWeights{}, err
 		}
 	} else {
-		if config.Arch == "olmo2" || config.Arch == "phi2" || config.Arch == "apertus" {
+		if config.Arch == "olmo2" || config.Arch == "phi2" || config.Arch == "apertus" || config.Arch == ergoArch {
 			return config, ModelWeights{}, fmt.Errorf("%s requires output.weight", config.Arch)
 		}
 		fmt.Fprintln(logw, "Note: output tied to embeddings")
@@ -384,7 +390,11 @@ func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string
 	hasGateUp := false
 	var moe *SparseMoEWeights
 	if _, isMoE := tensors[prefix+"ffn_gate_inp.weight"]; isMoE {
-		moe, err = loadSparseMoEWeights(data, dataOffset, prefix, config, tensors, inferred, borrow, prepareQuantized, useMetal, lazyScalarWeights)
+		if config.Arch == ergoArch {
+			moe, err = loadErgoExperts(data, dataOffset, prefix, config, tensors, inferred, borrow, lazyScalarWeights, loadProjection)
+		} else {
+			moe, err = loadSparseMoEWeights(data, dataOffset, prefix, config, tensors, inferred, borrow, prepareQuantized, useMetal, lazyScalarWeights)
+		}
 		if err != nil {
 			return LayerWeights{}, fmt.Errorf("layer %d MoE: %w", l, err)
 		}
@@ -479,7 +489,7 @@ func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string
 		}
 	}
 	bq, bk, bv := loadQKVBias(data, dataOffset, prefix, tensors, inferred, qRows, kRows, vRows)
-	return LayerWeights{
+	layer := LayerWeights{
 		AttnNorm:     attnNorm,
 		AttnNormBias: loadOptionalF32Vec(data, dataOffset, prefix+"attn_norm.bias", tensors, inferred, len(attnNorm)),
 		WQ:           wq,
@@ -510,7 +520,11 @@ func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string
 		PostAttnNorm: postAttnNorm,
 		PostFFNNorm:  postFFNNorm,
 		AttnSinks:    attnSinks,
-	}, nil
+	}
+	if config.Arch == ergoArch {
+		err = loadErgoResiduals(data, dataOffset, l, config, tensors, inferred, &layer)
+	}
+	return layer, err
 }
 
 // loadQKVBias loads Q/K/V projection biases, preferring a single fused

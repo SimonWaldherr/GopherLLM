@@ -205,6 +205,8 @@ func (c Config) layerUsesRoPE(il int) bool {
 		return (il+1)%4 != 0
 	case "exaone4":
 		return c.SlidingWindow <= 0 || c.layerUsesSWA(il)
+	case ergoArch:
+		return c.layerUsesSWA(il)
 	case "gpt2", "bloom", "mpt", "starcoder":
 		// These position tokens via a learned absolute embedding (GPT-2/
 		// StarCoder) or ALiBi (BLOOM/MPT) instead of RoPE.
@@ -309,7 +311,7 @@ func aLiBiSlope(h, nHeads int, maxBias float32) float32 {
 // this family's tanh-approximation GELU.
 func (c Config) usesPlainMLP() bool {
 	switch c.Arch {
-	case "phi2", "gpt2", "gptneox", "gptj", "bloom", "mpt", "starcoder", "starcoder2", "apertus":
+	case "phi2", "gpt2", "gptneox", "gptj", "bloom", "mpt", "starcoder", "starcoder2", "apertus", ergoArch:
 		return true
 	default:
 		return false
@@ -614,7 +616,7 @@ func swaPattern(gguf *GGUFFile, arch, p string, nLayers int) []bool {
 			// attention on odd layers. The generic pattern below marks the first
 			// period-1 layer as local, which is exactly that 1:1 schedule.
 			period = 2
-		case "exaone4":
+		case "exaone4", ergoArch:
 			// EXAONE 4 32B uses three local layers followed by one global layer.
 			// The 1.2B model has no sliding window, so this pattern remains inert.
 			period = 4

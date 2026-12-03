@@ -17,6 +17,9 @@ func (r *Runner) renderMessages(messages []ChatMessage, systemPrompt string, too
 	if r.arch == inklingArch {
 		return r.renderInklingMessages(messages, systemPrompt, tools)
 	}
+	if r.arch == ergoArch {
+		return r.renderErgoMessages(messages, systemPrompt, tools)
+	}
 	if r.arch == "gpt-oss" {
 		return r.renderGptOssMessages(messages, systemPrompt)
 	}

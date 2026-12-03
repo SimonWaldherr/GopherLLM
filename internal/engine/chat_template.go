@@ -26,6 +26,10 @@ func (r *Runner) isStopToken(token uint32) bool {
 		}
 		return false
 	}
+	if r.arch == ergoArch {
+		end, ok := r.tok.SpecialID(ergoTurnEnd)
+		return token == r.tok.EOSID || (ok && token == end)
+	}
 	if r.arch == "gpt-oss" {
 		return token == r.tok.EOSID || token == 200002 || token == 200007
 	}

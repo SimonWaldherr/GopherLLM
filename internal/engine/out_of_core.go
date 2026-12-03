@@ -64,6 +64,9 @@ func effectivePrefaultMode(options LoadOptions) MmapPrefaultMode {
 }
 
 func isSparseExpertTensor(name string, info TensorInfo) bool {
+	if len(info.Dims) == 2 && strings.HasSuffix(name, ".ffn_post_exp_norm.weight") {
+		return true
+	}
 	if len(info.Dims) != 3 {
 		return false
 	}

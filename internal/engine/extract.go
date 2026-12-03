@@ -21,6 +21,8 @@ func (r *Runner) classifyOutput(raw string, tools []ToolDefinition, rng *Rng) (c
 	kind := r.chatTemplateKind()
 	if r.arch == "gpt-oss" {
 		content, reasoning, calls = extractGptOssChannels(raw)
+	} else if r.arch == ergoArch {
+		content, reasoning, calls = extractErgoOutput(raw)
 	} else if kind == "inkling" {
 		content, reasoning, calls = extractInklingOutput(raw)
 	} else {

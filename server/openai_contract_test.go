@@ -264,3 +264,19 @@ func TestObserverCapturesOverloadWithoutPayload(t *testing.T) {
 		t.Fatalf("%+v", observation)
 	}
 }
+
+func TestStreamErgoJSONObject(t *testing.T) {
+	w := httptest.NewRecorder()
+	options := gopherllm.DefaultGenerationOptions()
+	options.JSONObject = true
+	const answer = `{"ok":true}`
+	streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "ergo", "model", false, false, options, false,
+		func(onToken func(string) bool, _ func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+			onToken(answer)
+			return gopherllm.GenerationResult{Text: answer, FinishReason: "stop"}, nil
+		})
+	body := w.Body.String()
+	if !strings.Contains(body, `"content":"{\"ok\":true}"`) || strings.Contains(body, `"reasoning_content"`) {
+		t.Fatalf("expected JSON in a content delta, got %s", body)
+	}
+}
