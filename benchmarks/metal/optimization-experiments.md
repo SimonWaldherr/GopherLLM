@@ -481,6 +481,53 @@ above the `1e-5` acceptance threshold for this experiment. The change
 was dropped after the flat throughput and increased rounding error.
 [Apple guidance on vector loads](https://developer.apple.com/videos/play/wwdc2020/10632/?time=1275)
 
+### 64-position tiles for intermediate decode contexts
+
+The dense Metal decoder can reuse each K/V load across two query heads.
+For the measured 3072-wide, 32-query-head, 8-KV-head geometry it now uses
+64-position tiles between 1,536 and 4,352 visible positions with FP32
+K/V. With FP16 K/V it uses the new tiles from 4,096 to 4,352 positions.
+This keeps the previous short and very long schedules. The existing
+partial buffer also serves the 64-position tiles, which have fewer
+partials than the 32-position schedule. Weight mappings, KV allocation,
+precision and ownership are unchanged.
+
+The M2 Max with 32 GiB ran one warm-up per variant and eight alternating
+A/B pairs for each checkpoint and prefix length. Each timed sample ran
+48 complete Metal decoder steps with fixed input IDs and greedy output
+selection. Both variants read the same prefetched history. Voxtral
+uses fixed token embeddings, so its rates describe the decoder only.
+Every measured token digest matched.
+
+| Checkpoint and KV format | Prefix positions | Control → new, steps/s | Median paired gain | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3B Instruct Q4_K_M, FP32 | 1,536 | 79.77 → 81.22 | 1.44% | 7/8 |
+| Ministral 3B Instruct Q4_K_M, FP32 | 4,096 | 68.57 → 69.61 | 2.09% | 7/8 |
+| Voxtral Mini 4B Realtime Q6_K, FP32 | 1,536 | 71.86 → 73.24 | 1.93% | 8/8 |
+| Voxtral Mini 4B Realtime Q6_K, FP32 | 4,096 | 62.76 → 63.92 | 1.85% | 8/8 |
+| Ministral 3B Instruct Q4_K_M, FP16 | 1,536 | 82.95 → 83.05 | 0.06% | 4/8 |
+| Ministral 3B Instruct Q4_K_M, FP16 | 4,096 | 72.90 → 75.87 | 4.04% | 8/8 |
+
+The FP16 row at 1,536 positions compares the same schedule twice because
+the new tiles are disabled there. Paired gains are medians of the per-pair
+throughput ratios. Across matched samples, logical KV capacity and weight
+copy counts were identical, with zero copied decoder weight bytes and zero
+Mach page-ins during timed decoding. The raw record also provides the
+process-wide RSS and VM windows.
+[Paired timings and memory counters](mid-attention-2026-12-03.json)
+
+```sh
+go test -c -tags metal -o /tmp/gopherllm-mid.test ./internal/engine
+cd internal/engine
+GOPHERLLM_REAL_MAC_KIND=ministral GOPHERLLM_REAL_MAC_MODEL=/path/to/model.gguf \
+  /tmp/gopherllm-mid.test -test.run '^TestRealMacDecodeMidAttention$' -test.v
+```
+
+Use kind `voxtral` for Voxtral. Set `GOPHERLLM_KV_F16=1` to verify the
+explicit FP16 Ministral cache. The test toggles
+`GOPHERLLM_METAL_DENSE_MID_ATTENTION` to obtain the previous schedule
+in the same process.
+
 ### Online softmax and long-span merge
 
 Replacing two exponentials in the online softmax update with one

@@ -479,11 +479,18 @@ static id<MTLComputePipelineState> gllm_dec_pipes[GLLMDecodePipelineCount]={nil}
 static id<MTLComputePipelineState> gllm_dec_q4_reference[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_q4_words[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_parallel_max=nil;
+static id<MTLComputePipelineState> gllm_dec_mid_attention=nil;
 static id<MTLComputePipelineState> gllm_dec_wide_attention=nil;
 static id<MTLComputePipelineState> gllm_dec_half_pipes[GLLMDecodePipelineCount]={nil};
+static id<MTLComputePipelineState> gllm_dec_half_mid_attention=nil;
 static id<MTLComputePipelineState> gllm_dec_half_wide_attention=nil;
-enum { GLLMDecodeWideAttentionSpan=256 };
+enum { GLLMDecodeMidAttentionSpan=64, GLLMDecodeWideAttentionSpan=256 };
 static void gllm_prefill_release(void* ptr);
+static id<MTLComputePipelineState> gllm_decode_kv_specialization(id<MTLLibrary> lib,int index,MTLFunctionConstantValues* options,int threads);
+static id<MTLComputePipelineState> gllm_decode_attention_span(id<MTLLibrary> lib,MTLFunctionConstantValues* options,uint32_t width) {
+ [options setConstantValue:&width type:MTLDataTypeUInt atIndex:3];
+ return gllm_decode_kv_specialization(lib,GLLMDecodePairedAttention,options,128);
+}
 static bool gllm_decode_init(void) {
  if(!gllm_metal_init())return false;
  @synchronized(gllm_queue) {
@@ -535,13 +542,9 @@ static bool gllm_decode_init(void) {
    if([pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=32)gllm_dec_parallel_max=pipe;
    else [pipe release];
    [options reset];
-   uint32_t width=GLLMDecodeWideAttentionSpan;
-   [options setConstantValue:&width type:MTLDataTypeUInt atIndex:3];
-   fn=[lib newFunctionWithName:gllm_dec_names[GLLMDecodePairedAttention] constantValues:options error:NULL];
-   pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:NULL]:nil;
-   [fn release];[options release];
-   if([pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=128)gllm_dec_wide_attention=pipe;
-   else [pipe release];
+   gllm_dec_mid_attention=gllm_decode_attention_span(lib,options,GLLMDecodeMidAttentionSpan);
+   gllm_dec_wide_attention=gllm_decode_attention_span(lib,options,GLLMDecodeWideAttentionSpan);
+   [options release];
   }
   [lib release];
   if(!ok){for(int i=0;i<2;i++)[reference[i] release];for(int i=0;i<GLLMDecodePipelineCount;i++)[pipes[i] release];gllm_set_error(@"decode pipelines unavailable",error);return false;}
@@ -585,11 +588,10 @@ static bool gllm_decode_init_half(void) {
    if(gllm_dec_pipes[GLLMDecodePairedAttention]!=nil){
     gllm_dec_half_pipes[GLLMDecodePairedAttention]=gllm_decode_kv_specialization(lib,GLLMDecodePairedAttention,options,128);
    }
-   if(gllm_dec_wide_attention!=nil){
-    uint32_t width=GLLMDecodeWideAttentionSpan;
-    [options setConstantValue:&width type:MTLDataTypeUInt atIndex:3];
-    gllm_dec_half_wide_attention=gllm_decode_kv_specialization(lib,GLLMDecodePairedAttention,options,128);
-   }
+   if(gllm_dec_mid_attention!=nil)
+    gllm_dec_half_mid_attention=gllm_decode_attention_span(lib,options,GLLMDecodeMidAttentionSpan);
+   if(gllm_dec_wide_attention!=nil)
+    gllm_dec_half_wide_attention=gllm_decode_attention_span(lib,options,GLLMDecodeWideAttentionSpan);
   }else{
    for(int i=0;i<GLLMDecodePipelineCount;i++){[gllm_dec_half_pipes[i] release];gllm_dec_half_pipes[i]=nil;}
    gllm_set_error(@"FP16 KV decode pipelines unavailable",nil);
@@ -942,6 +944,12 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
  id<MTLComputePipelineState> wide_pipe=d->halfKV?gllm_dec_half_wide_attention:gllm_dec_wide_attention;
  bool wide_attention=wide_pipe!=nil &&
   (force_wide || (d->dim==3072 && d->heads==32 && d->kvheads==8 && (setting==NULL || strcmp(setting,"0")!=0)));
+ setting=getenv("GOPHERLLM_METAL_DENSE_MID_ATTENTION");
+ id<MTLComputePipelineState> mid_pipe=d->halfKV?gllm_dec_half_mid_attention:gllm_dec_mid_attention;
+ bool force_mid=setting!=NULL && strcmp(setting,"1")==0;
+ bool mid_attention=mid_pipe!=nil && paired_attention
+  && (force_mid || (d->dim==3072 && d->heads==32 && d->kvheads==8 && (setting==NULL || strcmp(setting,"0")!=0)));
+ uint32_t mid_start=d->halfKV?4096:1536;
  setting=getenv("GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM");
  bool separate=setting==NULL || strcmp(setting,"0")!=0;
  setting=getenv("GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER");
@@ -1023,17 +1031,24 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
    [e setBuffer:d->attn offset:0 atIndex:3];[e setBytes:&ap length:sizeof(ap) atIndex:4];
    [e dispatchThreadgroups:MTLSizeMake(d->heads,1,1) threadsPerThreadgroup:MTLSizeMake(chunks<=4?128:(chunks<=8?256:512),1,1)];
   } else {
-   // The default crossover uses the measured 32:8 geometry and a
-   // long visible span. Keep the existing shorter-context schedule.
    bool paired=paired_attention && chunks>(force_paired?16:128);
    uint32_t visible=pos-start+1;
-   bool wide=paired && !littleBit && wide_attention && (force_wide || visible>=8192);
-   if(wide){
+   id<MTLComputePipelineState> split_pipe;
+   if(paired && !littleBit && wide_attention && (force_wide || visible>=8192)) {
     chunks=(visible+GLLMDecodeWideAttentionSpan-1)/GLLMDecodeWideAttentionSpan;
-    ap.chunks=chunks;
+    split_pipe=wide_pipe;
+   } else if(!littleBit && mid_attention && (force_mid || (visible>=mid_start && visible<=4352))) {
+    // At medium spans, 64 rows per tile reduce dispatch and merge work
+    // while leaving enough SIMD groups active for the 32:8 geometry.
+    chunks=(visible+GLLMDecodeMidAttentionSpan-1)/GLLMDecodeMidAttentionSpan;
+    split_pipe=mid_pipe;
+    paired=true;
+   } else {
+    split_pipe=gllm_decode_kv_pipeline(d,paired?GLLMDecodePairedAttention:4);
    }
+   ap.chunks=chunks;
    uint32_t jobs=(paired?d->heads/2:d->heads)*chunks;
-   [e setComputePipelineState:wide ? wide_pipe : gllm_decode_kv_pipeline(d,paired?GLLMDecodePairedAttention:4)];
+   [e setComputePipelineState:split_pipe];
    [e setBuffer:q offset:0 atIndex:0];[e setBuffer:l->k offset:0 atIndex:1];[e setBuffer:l->v offset:0 atIndex:2];[e setBuffer:d->partial offset:0 atIndex:3];[e setBytes:&ap length:sizeof(ap) atIndex:4];
    [e dispatchThreadgroups:MTLSizeMake((jobs+3)/4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
    gllm_decode_barrier(e,concurrent);
