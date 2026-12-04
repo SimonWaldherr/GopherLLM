@@ -27,6 +27,7 @@ func printUsage(name string) {
 	fmt.Fprintf(os.Stderr, "gopherllm %s\n\n", gopherllm.Version)
 	fmt.Fprintf(os.Stderr, "Usage: %s [model.gguf|model-name|model-dir|hf:owner/repo:quant@revision] [options]\n", name)
 	fmt.Fprintf(os.Stderr, "       %s quantize <input.gguf> <output.gguf> <type> [--threads N]\n", name)
+	fmt.Fprintf(os.Stderr, "       %s merge-lora <model.gguf> <adapter.gguf> <output.gguf>\n", name)
 	fmt.Fprintf(os.Stderr, "       %s ocr [options] <image|pdf>\n", name)
 	fmt.Fprintf(os.Stderr, "       %s timestral --model <dir|hf:repo> [--input <file|->]\n", name)
 	fmt.Fprintf(os.Stderr, "       %s shieldstral --model <gguf|hf:repo> --instruction TEXT --query TEXT [options]\n", name)
@@ -246,6 +247,8 @@ func run() error {
 		switch args[1] {
 		case "quantize":
 			return runQuantize(commandCtx, args[2:], os.Stderr)
+		case "merge-lora":
+			return runMergeLoRA(commandCtx, args[2:], os.Stderr)
 		case "ocr":
 			return runOCR(commandCtx, args[2:], os.Stdout, os.Stderr)
 		case "timestral":

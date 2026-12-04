@@ -108,6 +108,39 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_F16_KV_STEPS=64 \
   go test -tags metal ./internal/engine -run '^TestMetalMinistralF16KV$' -count=2 -v
 ```
 
+### Offline LoRA export and inference
+
+On 2026-12-04, `gopherllm merge-lora` applied a synthetic rank-one adapter to
+`blk.0.attn_output.weight` (Q4_K) and `blk.25.ffn_down.weight` (Q6_K) in the
+LM Studio Community Ministral 3B Instruct 2512 Q4_K_M checkpoint. For each
+target the adapter used alpha 1, with A coefficients `((17*j)%19 - 9)/256`
+for column `j` and B coefficients `((11*i)%23 - 11)/64` for row `i`. All 234
+untouched tensor payloads matched byte for byte. The exporter preserved the
+source metadata and wrote the default GGUF alignment explicitly. The source
+had already been opened in a smoke run, and the OS page cache was left in place.
+
+On the M2 Max with 32 GiB, the merge took 24.81 s. Darwin `time -l` reported
+2.05 GiB peak RSS, 37.3 MiB peak physical footprint, 131,103 process page
+faults and zero process swaps. RSS includes resident pages of the mapped
+source. During the merge, system-wide `vm_stat` counted 146,032 page-ins,
+6 page-outs, 120 swap-ins and zero swap-outs. System swap usage was about
+21.73 GiB at both snapshots.
+
+`gopherllm-eval` compared the base and exported Q4_K_M files over loopback
+with Metal and eight CPU threads. It ran one warm-up and three measured pairs
+per fixture, clearing prefix reuse before every request. All 24 measured
+requests passed the four fixture predicates. Six of twelve pairs had identical
+text. The summary and long-context answers changed while still passing, so
+the result establishes fixture correctness for this synthetic adapter.
+
+Process peak RSS through the end of inference was 587.4 MiB for the base and
+582.9 MiB for the merged model. The servers recorded 46 and 63 Mach page-ins
+during the evaluation window including warm-ups. Inside the measured requests,
+they recorded zero and one respectively. The system-wide window included
+28,394 swap-ins and zero swap-outs. FP16 and BF16 reference tests verify the weight
+arithmetic on synthetic matrices. The real-model run uses direct Q4_K_M
+merge and requantizes only changed blocks.
+
 ## Shared FP32 KV setup
 
 The dense decoder binds page-aligned Go K/V buffers before setting up

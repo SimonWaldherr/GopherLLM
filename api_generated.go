@@ -1190,6 +1190,14 @@ type LittleBitScale = engineimpl.LittleBitScale
 
 type MetalLittleBitWeight = engineimpl.MetalLittleBitWeight
 
+// MergeLoRA applies one dense GGUF LoRA adapter to a single-file Ministral
+// model. The output preserves tensor encodings. Unchanged quantization
+// blocks are copied verbatim, while changed blocks use the RTN encoders.
+// The result is published at a new path only after the GGUF has been verified.
+func MergeLoRA(ctx context.Context, sourcePath, adapterPath, outputPath string) error {
+	return engineimpl.MergeLoRA(ctx, sourcePath, adapterPath, outputPath)
+}
+
 type Mamba2LayerWeights = engineimpl.Mamba2LayerWeights
 
 type Mamba2Weights = engineimpl.Mamba2Weights

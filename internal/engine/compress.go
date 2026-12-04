@@ -294,7 +294,7 @@ func CompressModel(sourcePath, outPath string, opts CompressOptions) error {
 		}
 		before, err := compressionTensorSize(t)
 		if err != nil {
-			return err
+			return fmt.Errorf("compress: %w", err)
 		}
 		if !compressionRangeValid(raw, src.DataOffset, t.Offset, before) {
 			return fmt.Errorf("compress: tensor %q: byte range runs past the end of the source file", t.Name)
@@ -302,7 +302,7 @@ func CompressModel(sourcePath, outPath string, opts CompressOptions) error {
 		outType, doRequant := planner.plan(t)
 		after, err := compressionTensorSize(TensorInfo{Name: t.Name, Dims: t.Dims, DType: outType})
 		if err != nil {
-			return err
+			return fmt.Errorf("compress: %w", err)
 		}
 		planned[i] = PlannedTensor{Name: t.Name, Dims: t.Dims, DType: outType}
 		requantize[i], sourceSizes[i] = doRequant, before
@@ -344,21 +344,7 @@ func CompressModel(sourcePath, outPath string, opts CompressOptions) error {
 			if requantize[i] {
 				return writeCompressedTensor(ctx, dst, t, data, planned[i].DType)
 			}
-			for len(data) > 0 {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				n := min(len(data), 1<<20)
-				written, err := dst.Write(data[:n])
-				if err != nil {
-					return err
-				}
-				if written != n {
-					return io.ErrShortWrite
-				}
-				data = data[n:]
-			}
-			return nil
+			return copyTensorChunks(ctx, dst, data)
 		})
 		if err != nil {
 			return fmt.Errorf("compress: tensor %q: %w", t.Name, err)
@@ -389,27 +375,45 @@ func CompressModel(sourcePath, outPath string, opts CompressOptions) error {
 	return nil
 }
 
+func copyTensorChunks(ctx context.Context, dst io.Writer, src []byte) error {
+	for len(src) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := src[:min(len(src), 1<<20)]
+		n, err := dst.Write(chunk)
+		if err != nil {
+			return err
+		}
+		if n != len(chunk) {
+			return io.ErrShortWrite
+		}
+		src = src[n:]
+	}
+	return nil
+}
+
 // compressionTensorSize checks dimensions before using unchecked Numel/DataSize
 // arithmetic. Sizing one block first avoids overflow in DataSize's products.
 func compressionTensorSize(t TensorInfo) (int, error) {
 	maxInt := int(^uint(0) >> 1)
 	numel := 1
 	if len(t.Dims) == 0 {
-		return 0, fmt.Errorf("compress: tensor %q: missing dimensions", t.Name)
+		return 0, fmt.Errorf("tensor %q: missing dimensions", t.Name)
 	}
 	for _, d := range t.Dims {
 		if d == 0 || d > uint64(maxInt/numel) {
-			return 0, fmt.Errorf("compress: tensor %q: invalid or overflowing dimensions", t.Name)
+			return 0, fmt.Errorf("tensor %q: invalid or overflowing dimensions", t.Name)
 		}
 		numel *= int(d)
 	}
 	block := t.DType.BlockSize()
 	bytes, ok := t.DType.DataSize(block)
 	if !ok || bytes <= 0 {
-		return 0, fmt.Errorf("compress: tensor %q: unsupported type %s", t.Name, t.DType)
+		return 0, fmt.Errorf("tensor %q: unsupported type %s", t.Name, t.DType)
 	}
 	if t.Dims[0]%uint64(block) != 0 || numel/block > maxInt/bytes {
-		return 0, fmt.Errorf("compress: tensor %q: invalid row length or overflowing byte size for %s", t.Name, t.DType)
+		return 0, fmt.Errorf("tensor %q: invalid row length or overflowing byte size for %s", t.Name, t.DType)
 	}
 	return numel / block * bytes, nil
 }
@@ -460,27 +464,34 @@ func verifyCompressedOutput(outPath string, planned []PlannedTensor) error {
 		return fmt.Errorf("compress: wrote %s but could not reopen it to verify: %w", outPath, err)
 	}
 	defer mmap.Close()
-	got, err := ParseGGUF(mmap.Bytes())
+	if err := verifyGGUFLayout(mmap.Bytes(), planned); err != nil {
+		return fmt.Errorf("compress: verify %s: %w", outPath, err)
+	}
+	return nil
+}
+
+func verifyGGUFLayout(raw []byte, planned []PlannedTensor) error {
+	got, err := ParseGGUF(raw)
 	if err != nil {
-		return fmt.Errorf("compress: wrote %s but it does not parse back as GGUF: %w", outPath, err)
+		return err
 	}
 	if len(got.Tensors) != len(planned) {
-		return fmt.Errorf("compress: wrote %s but it has %d tensors, planned %d", outPath, len(got.Tensors), len(planned))
+		return fmt.Errorf("found %d tensors, planned %d", len(got.Tensors), len(planned))
 	}
 	for i, want := range planned {
 		gotT := got.Tensors[i]
 		if gotT.Name != want.Name || gotT.DType != want.DType {
-			return fmt.Errorf("compress: wrote %s but tensor %d is %q/%s, planned %q/%s", outPath, i, gotT.Name, gotT.DType, want.Name, want.DType)
+			return fmt.Errorf("tensor %d is %q/%s, planned %q/%s", i, gotT.Name, gotT.DType, want.Name, want.DType)
 		}
 		if !slices.Equal(gotT.Dims, want.Dims) {
-			return fmt.Errorf("compress: wrote %s but tensor %q has dimensions %v, planned %v", outPath, want.Name, gotT.Dims, want.Dims)
+			return fmt.Errorf("tensor %q has dimensions %v, planned %v", want.Name, gotT.Dims, want.Dims)
 		}
 		size, err := compressionTensorSize(gotT)
 		if err != nil {
 			return err
 		}
-		if !compressionRangeValid(mmap.Bytes(), got.DataOffset, gotT.Offset, size) {
-			return fmt.Errorf("compress: wrote %s but tensor %q's byte range runs past the end of the file", outPath, want.Name)
+		if !compressionRangeValid(raw, got.DataOffset, gotT.Offset, size) {
+			return fmt.Errorf("tensor %q's byte range runs past the end of the file", want.Name)
 		}
 	}
 	return nil

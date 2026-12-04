@@ -117,6 +117,8 @@ and optionally runs Ministral for task suggestions and row explanations.
 - `quantize` / `--compress`: convert local GGUF weights to Q8_0/Q4_0/Q2_K/Q3_K/
   Q4_K/Q5_K/Q6_K or mixed Q4_K_M/Q5_K_M presets, writing an independently loadable file (see
   [Model Compression](#model-compression)).
+- Merge a local GGUF LoRA adapter into a dense Ministral checkpoint with
+  `merge-lora` and export a standalone model.
 - Native Laya and compatible ModernBERT/mmBERT decision checkpoints: Hugging
   Face downloads, `choice`/`score`/`noul` classification, and a Jev-style
   `/v1/systemone` API, CSV stdin/stdout filters and browser uploads, with no Python runtime ([workflow and examples](docs/laya.md)).
@@ -1178,6 +1180,25 @@ The library API is `CompressModel(source, output, options)`.
 `ParseCompressOptions("Q4_K_M")` retains the mixed preset in
 `CompressOptions.Preset`; the older `ParseCompressFormat` returns only its
 base GGML type. Set `CompressOptions.Context` for cancellation.
+
+### Offline LoRA merge for Ministral
+
+```sh
+bin/gopherllm merge-lora ministral-base.gguf adapter.gguf ministral-merged.gguf
+```
+
+Use the checkpoint the adapter was built for. The merge validates the GGUF
+architecture, target names and matrix dimensions. It accepts a single-file
+dense Ministral checkpoint and one standard LoRA GGUF with F32, F16 or BF16
+factors. Target matrices can use F32, F16, BF16, Q4_K or Q6_K. Embedding
+adapters and activated LoRA are outside this command's scope.
+
+The merge maps both inputs read-only and writes rows into a separate GGUF.
+It copies untouched tensor data and untouched quantization blocks verbatim.
+Changed quantization blocks use the native RTN encoders. When a full-precision
+checkpoint is available, merge there and quantize once afterward. The output
+path must be new. The library function is `MergeLoRA(ctx, base, adapter, output)`.
+[Ministral 3B export and inference measurements](benchmarks/metal/ministral-decode.md#offline-lora-export-and-inference)
 
 ## LittleBit and LittleBit-2
 
