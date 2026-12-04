@@ -140,7 +140,7 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 	enc, dec := buildByteMaps()
 	bosID, eosID, unkID, sepID := uint32(1), uint32(2), uint32(0), uint32(2)
 	addBOS, addEOS, addSEP := true, false, false
-	if preLower == "inkling2" || preLower == "teuken" {
+	if preLower == "inkling2" || preLower == "teuken" || preLower == "qwen4" {
 		addBOS = false
 	}
 	sepFromVocab := false
@@ -510,7 +510,7 @@ func (t *Tokenizer) encodeGPT2BPE(text string) []uint32 {
 		if mapped == "" {
 			continue
 		}
-		if t.Pre == "inkling2" {
+		if t.Pre == "inkling2" || t.Pre == "qwen4" {
 			// The released tokenizer sets ignore_merges. Some vocabulary
 			// entries cannot be assembled by any registered BPE merge.
 			if id, ok := t.TokenToID[mapped]; ok {
@@ -587,6 +587,8 @@ func (t *Tokenizer) pretokenize(text string) []string {
 		return pretokenizeLlamaQwenBPE(text, 3)
 	case "qwen3":
 		return pretokenizeLlamaQwenBPE(text, 1)
+	case "qwen4":
+		return pretokenizeQwen35Pattern(text, true)
 	}
 	if strings.Contains(t.Pre, "qwen35") {
 		return pretokenizeQwen35(text)
@@ -608,6 +610,10 @@ func (t *Tokenizer) pretokenize(text string) []string {
 // their word and emits each numeric rune as a piece. Both details affect BPE
 // merge boundaries and therefore prompt token IDs.
 func pretokenizeQwen35(text string) []string {
+	return pretokenizeQwen35Pattern(text, false)
+}
+
+func pretokenizeQwen35Pattern(text string, splitInteriorSpaces bool) []string {
 	r := []rune(text)
 	pieces := make([]string, 0, len(r)/3+1)
 	for i := 0; i < len(r); {
@@ -633,6 +639,11 @@ func pretokenizeQwen35(text string) []string {
 		}
 		if unicode.IsSpace(r[i]) {
 			end := qwen35WhitespaceEnd(r, i)
+			// With text ahead, the negative lookahead backtracks by one
+			// whitespace rune. The next match can attach that rune to a word.
+			if splitInteriorSpaces && end > i+1 && end < len(r) && !unicode.IsSpace(r[end]) && r[end-1] != '\r' && r[end-1] != '\n' {
+				end--
+			}
 			pieces = append(pieces, string(r[i:end]))
 			i = end
 			continue

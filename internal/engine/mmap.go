@@ -2,6 +2,8 @@ package engine
 
 import (
 	"fmt"
+	"io"
+	"os"
 
 	"github.com/SimonWaldherr/GopherLLM/internal/mmapfile"
 )
@@ -18,14 +20,50 @@ func OpenMmap(path string) (*MmapFile, error) {
 }
 
 func openModelMapping(path string, outOfCore bool) (*MmapFile, error) {
-	if !outOfCore {
-		return OpenMmap(path)
-	}
 	mapped, err := mmapfile.OpenMapped(path)
-	if err != nil {
+	if err == nil {
+		return mapped, nil
+	}
+	if outOfCore {
 		return nil, fmt.Errorf("out-of-core loading requires an OS memory map: %w", err)
 	}
-	return mapped, nil
+	if qwen4NeedsMappedModel(path) {
+		return nil, fmt.Errorf("Qwen4 requires mapped weights: %w", err)
+	}
+	return OpenMmap(path)
+}
+
+// Inspect the GGUF header after a failed mmap, before the generic fallback
+// could read a Qwen4 shard into the Go heap. Only the first shard declares
+// the architecture.
+func qwen4NeedsMappedModel(path string) bool {
+	readHeader := func(path string) *GGUFFile {
+		file, err := os.Open(path)
+		if err != nil {
+			return nil
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, 16<<20))
+		if err != nil {
+			return nil
+		}
+		header, _ := ParseGGUFQuiet(data)
+		return header
+	}
+	header := readHeader(path)
+	if header == nil {
+		return false
+	}
+	if no, count, ok := splitInfo(header); ok && no != 0 && count <= 99999 {
+		if prefix, ok := splitPathPrefix(path); ok {
+			header = readHeader(splitShardPath(prefix, 1, count))
+		}
+	}
+	if header == nil {
+		return false
+	}
+	arch, _ := header.GetString("general.architecture")
+	return arch == qwen4Arch
 }
 
 type mmapByteRange struct {

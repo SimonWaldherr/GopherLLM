@@ -148,11 +148,9 @@ and optionally runs Ministral for task suggestions and row explanations.
 
 ## Tested models
 
-Recorded checkpoint tests through **2026-10-31**. Each entry links to its evidence;
-the final table identifies component and synthetic-reference coverage. The
-broader [architecture list](#supported-architectures) describes implementation
-support rather than a successful run of every pretrained checkpoint. Results
-apply to the recorded formats, backends and workloads.
+Each recorded checkpoint test links to its evidence. Results apply to the
+recorded formats, backends and workloads. The final table lists component and
+synthetic-reference tests. See also the [architecture list](#supported-architectures).
 
 ### Text generation
 
@@ -163,6 +161,7 @@ apply to the recorded formats, backends and workloads.
 | Qwen 4B | Q8_0 | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Complete serial/prompt-lookup generation comparisons](#speculative-decoding); the historical record does not identify the checkpoint revision |
 | Qwen3.5-4B with native MTP | Q4_K_M, prithivMLmods conversion | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Paired complete generation with identical tokens, using the linked pinned GGUF](#speculative-decoding) |
 | Qwen3.8-27B | Q4_K_M, `qwen35` architecture | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Complete prefill/decode requests and live-state parity](benchmarks/metal/qwen-worker-norm.md#complete-qwen38-27b-q4_k_m-model) |
+| Qwen4-35B-A3B | UD-IQ4_XS | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Full local CPU and Metal text generation, tokenizer and llama.cpp comparison](docs/qwen4.md#validation-status). Experimental. |
 | Ornith-1.0-35B | Q4_K_M | [Ornith / DeepReinforce](https://huggingface.co/ornith-ai/Ornith-1.0-35B) | [64-token generation comparisons and all 40 routed FFNs checked with CPU/Metal loading](#supported-architectures) |
 | Gemma 4 E2B-it | Q4_K_M | Google DeepMind · [@google-deepmind](https://github.com/google-deepmind) | [Complete generation, output/state parity and packed lookup-table checks](benchmarks/metal/model-priorities-2026-10.md) |
 | Gemma 4 26B-A4B-it | Q4_K_M | Google DeepMind · [@google-deepmind](https://github.com/google-deepmind) | [Complete generation and fixed-input vocabulary-selection parity](benchmarks/metal/model-priorities-2026-10.md) |
@@ -1240,6 +1239,9 @@ The result is **cached per model + hardware** under the user cache directory, so
 only the first run pays for calibration. It applies to one-shot generation,
 `--repl`, and `--bench`.
 
+Qwen4 uses a [request-aware Metal policy](docs/qwen4.md#metal-decode-experiments)
+and skips startup calibration.
+
 | Flag | Effect |
 | --- | --- |
 | `--auto` | Tune (or reuse a cached tuning) before generating |
@@ -1518,7 +1520,7 @@ before ever calling `Open`, e.g. to grey it out in a picker):
 
 ```text
 llama, llama2, llama3, mistral, mistral3, mistral4, ministral, mixtral, qwen2, qwen2moe, qwen3, qwen3moe,
-qwen35, qwen35moe,
+qwen35, qwen35moe, qwen4exp,
 deepseek2, kimi_k2,
 phi2, phi3, granite (dense), granitemoe, exaone, exaone4, smollm3, apertus, internlm2, stablelm,
 olmo2, gpt-oss, gemma, gemma2, gemma3, gemma4, ergo,
@@ -1526,6 +1528,10 @@ nemotron_h, nemotron_h_moe, mamba2, bert, nomic-bert,
 inkling2_loop,
 gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, command-r, minicpm
 ```
+
+**Qwen4-35B-A3B** has a native experimental text path for the split
+`qwen4exp` GGUF. See the [Qwen4 guide](docs/qwen4.md) for both shards,
+the Engram and K/V cache controls, and the llama.cpp comparison commands.
 
 **Inkling 2 Mini** runs locally in the native Go text decoder, with optional
 Metal offload on Apple Silicon. The published IQ4_NL and Unsloth

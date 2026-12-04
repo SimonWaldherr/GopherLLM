@@ -2,7 +2,10 @@
 
 package mmapfile
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
 // File is the js/wasip1 variant of the Unix/Windows types: the same
 // immutable byte-slice API shape, but there is no OS mapping and no
@@ -24,3 +27,6 @@ func (m *File) Bytes() []byte  { return nil }
 func (m *File) Len() int       { return 0 }
 func (m *File) IsMapped() bool { return false }
 func (m *File) Close() error   { return nil }
+func (m *File) mappedInfo() os.FileInfo {
+	return nil
+}

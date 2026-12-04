@@ -178,6 +178,25 @@ func TestStreamInklingBufferedAnswerPreservesLiteralMarkers(t *testing.T) {
 	}
 }
 
+func TestStreamQwen4ReasoningAndAnswer(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		w := httptest.NewRecorder()
+		streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", "qwen4exp", "model", false, buffered, gopherllm.DefaultGenerationOptions(), false,
+			func(onToken func(string) bool, _ func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+				if !buffered {
+					onToken("reasoning</th")
+					onToken("ink>")
+				}
+				onToken("answer")
+				return gopherllm.GenerationResult{Text: "answer", FinishReason: "stop", ReasoningText: "reasoning"}, nil
+			})
+		body := w.Body.String()
+		if strings.Count(body, `"reasoning_content":"reasoning"`) != 1 || strings.Count(body, `"content":"answer"`) != 1 || strings.Contains(body, "</think>") {
+			t.Errorf("buffered=%t, expected separate reasoning and answer, got %s", buffered, body)
+		}
+	}
+}
+
 func TestAdmissionRejectsWithoutQueueAndReleases(t *testing.T) {
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}

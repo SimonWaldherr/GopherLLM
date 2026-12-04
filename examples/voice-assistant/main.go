@@ -128,7 +128,7 @@ func run() error {
 			splitter = &s
 		} else {
 			arch := runner.Architecture()
-			s := gopherllm.NewThinkStreamSplitter(arch == "nemotron_h_moe" || arch == "qwen35" || arch == "qwen35moe")
+			s := gopherllm.NewThinkStreamSplitter(arch == "nemotron_h_moe" || arch == "qwen35" || arch == "qwen35moe" || arch == "qwen4exp")
 			splitter = &s
 		}
 		content := func(reasoning bool, text string) bool {

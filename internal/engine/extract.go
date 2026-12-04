@@ -30,6 +30,10 @@ func (r *Runner) classifyOutput(raw string, tools []ToolDefinition, rng *Rng) (c
 			// Ministral-3-Reasoning's native template uses bracketed markers,
 			// rather than the <think> tags used by DeepSeek and Qwen.
 			content, reasoning = extractMistralThink(raw)
+		} else if r.arch == qwen4Arch {
+			// The prompt already opened the reasoning turn. Treat a short
+			// completion that never closes it as reasoning too.
+			content, reasoning = extractThink("<think>" + raw)
 		} else {
 			content, reasoning = extractThink(raw)
 		}
@@ -44,7 +48,7 @@ func (r *Runner) classifyOutput(raw string, tools []ToolDefinition, rng *Rng) (c
 			switch {
 			case strings.Contains(content, "[TOOL_CALLS]"):
 				content, calls = extractToolCallsMistral(content)
-			case qwen35Family(r.arch):
+			case qwen35Family(r.arch) || r.arch == qwen4Arch:
 				content, calls = extractToolCallsQwen35(content)
 			case kind == "mistral-inst":
 				content, calls = extractToolCallsMistral(content)

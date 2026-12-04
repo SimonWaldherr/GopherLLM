@@ -1,14 +1,15 @@
-// One sparse Inkling FFN encoded entirely against GPU buffers. The graph
+// A sparse FFN encoded entirely against GPU buffers. The graph
 // owns one scratch allocation and reuses it after each layer barrier.
 typedef struct {
     uint32_t dim, experts, count;
     float scale;
-    uint32_t batch;
+    uint32_t batch, raw_logits;
 } GLLMInklingRouterParams;
 
 typedef struct {
     const GLLMInklingExperts* bank;
     id<MTLBuffer> routing;
+    NSUInteger routing_offset;
     id<MTLComputePipelineState> group_gate_up, group_down; // Borrowed from the expert pipeline cache.
     GLLMInklingRouterParams params;
 } GLLMInklingGraphMoE;
@@ -34,7 +35,7 @@ static GLLMInklingGraphMoE* gllm_inkling_graph_moe_new(const GLLMInklingExperts*
         moe->bank = bank;
         moe->group_gate_up = gllm_inkling_expert_pipeline(bank->params.gate_up_type, false, true);
         moe->group_down = gllm_inkling_expert_pipeline(bank->params.down_type, true, true);
-        moe->params = (GLLMInklingRouterParams){bank->params.dim, bank->experts, top_k, scale, 1};
+        moe->params = (GLLMInklingRouterParams){bank->params.dim, bank->experts, top_k, scale, 1, 0};
         float* packed = [moe->routing contents];
         memcpy(packed, router, router_elems * sizeof(float));
         float* corr = packed + router_elems;
@@ -45,6 +46,24 @@ static GLLMInklingGraphMoE* gllm_inkling_graph_moe_new(const GLLMInklingExperts*
             gate[i] = gate_scales != NULL ? gate_scales[i] : 1.0f;
             down[i] = down_scales != NULL ? down_scales[i] : 1.0f;
         }
+        return moe;
+    }
+}
+
+// The published Qwen4 router has no correction, expert bias or separate
+// quantization scales. Its F32 router matrix can alias the original GGUF.
+static GLLMInklingGraphMoE* gllm_qwen4_graph_moe_new(const GLLMInklingExperts* bank,
+        const float* router, bool borrow, uint32_t top_k, float scale) {
+    @autoreleasepool {
+        if (bank == NULL || bank->separate_up == nil || router == NULL || top_k == 0 || top_k > bank->experts ||
+            top_k > GLLM_INKLING_MAX_EXPERTS || !isfinite(scale)) return NULL;
+        GLLMInklingGraphMoE* moe = calloc(1, sizeof(*moe));
+        if (moe == NULL) return NULL;
+        NSUInteger bytes = (NSUInteger)bank->params.dim * bank->experts * sizeof(float);
+        moe->routing = gllm_metal_new_weight_buffer(router, bytes, borrow, &moe->routing_offset);
+        if (moe->routing == nil) { free(moe); return NULL; }
+        moe->bank = bank;
+        moe->params = (GLLMInklingRouterParams){bank->params.dim, bank->experts, top_k, scale, 1, 1};
         return moe;
     }
 }
@@ -164,14 +183,14 @@ static bool gllm_inkling_graph_moe_encode_rows(id<MTLComputeCommandEncoder> enc,
         output_offset % sizeof(float) != 0 || output_offset > [output length] || bytes > [output length] - output_offset) return false;
     route.batch = batch;
     [enc setComputePipelineState:batch == 1 ? gllm_inkling_router_scores : gllm_inkling_router_scores_batch];
-    [enc setBuffer:moe->routing offset:0 atIndex:0];
+    [enc setBuffer:moe->routing offset:moe->routing_offset atIndex:0];
     [enc setBuffer:input offset:input_offset atIndex:1];
     [enc setBuffer:s->scores offset:0 atIndex:2];
     [enc setBytes:&route length:sizeof(route) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake((route.experts + 3) / 4, (batch+3)/4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [enc setComputePipelineState:gllm_inkling_router_choices];
-    [enc setBuffer:moe->routing offset:0 atIndex:0];
+    [enc setBuffer:moe->routing offset:moe->routing_offset atIndex:0];
     [enc setBuffer:s->scores offset:0 atIndex:1];
     [enc setBuffer:s->choices offset:0 atIndex:2];
     [enc setBytes:&route length:sizeof(route) atIndex:3];
@@ -182,7 +201,7 @@ static bool gllm_inkling_graph_moe_encode_rows(id<MTLComputeCommandEncoder> enc,
     experts.shared_gate_up = shared_gate_up;
     experts.paired_down = paired_down && batch > 1 && experts.dim % 2 == 0 &&
         (experts.down_type == 20 || experts.down_type == 40);
-    if (batch == 1) {
+    if (batch == 1 || route.raw_logits != 0) {
         gllm_inkling_encode_packed_experts(enc, moe->bank, &experts, input, input_offset, s->choices, s->hidden,
             s->down, output, output_offset);
     } else {
@@ -196,4 +215,46 @@ static bool gllm_inkling_graph_moe_encode(id<MTLComputeCommandEncoder> enc,
         const GLLMInklingGraphMoE* moe, const GLLMInklingGraphMoEScratch* s,
         id<MTLBuffer> input, NSUInteger input_offset, id<MTLBuffer> output, NSUInteger output_offset) {
     return gllm_inkling_graph_moe_encode_rows(enc, moe, s, input, input_offset, output, output_offset, 1, false, false);
+}
+
+// Small standalone entry point for parity tests. Resident callers own and
+// reuse their encoder, router handle and scratch across the graph instead.
+static bool gllm_qwen4_routed_expert_matvec(const void* handle, const float* router,
+        uint32_t top_k, float scale, const float* x, uint32_t batch, float* out) {
+    @autoreleasepool {
+        const GLLMInklingExperts* bank = handle;
+        if (bank == NULL || router == NULL || x == NULL || out == NULL || batch == 0) return false;
+        GLLMInklingGraphMoE* moe = gllm_qwen4_graph_moe_new(bank, router, false, top_k, scale);
+        if (moe == NULL) return false;
+        GLLMInklingGraphMoEScratch* s = gllm_inkling_graph_moe_scratch_new(bank->params.dim,
+            bank->params.hidden, bank->experts, top_k, batch);
+        const NSUInteger bytes = (NSUInteger)bank->params.dim * batch * sizeof(float);
+        // Include nonzero offsets to exercise the views used by a graph.
+        const NSUInteger in_offset = 256, out_offset = in_offset + bytes;
+        id<MTLBuffer> io = s != NULL ? [gllm_device newBufferWithLength:out_offset + bytes
+            options:MTLResourceStorageModeShared] : nil;
+        bool ok = false;
+        if (io != nil) {
+            memcpy((char*)[io contents] + in_offset, x, bytes);
+            @synchronized(gllm_queue) {
+                id<MTLCommandBuffer> cb = gllm_metal_new_command_buffer();
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                if (enc != nil) {
+                    ok = gllm_inkling_graph_moe_encode_rows(enc, moe, s, io, in_offset, io, out_offset, batch, false, false);
+                    [enc endEncoding];
+                    if (ok) {
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        ok = [cb status] == MTLCommandBufferStatusCompleted;
+                        if (!ok) gllm_set_error(@"Qwen4 resident expert dispatch failed", [cb error]);
+                    }
+                }
+            }
+            if (ok) memcpy(out, (char*)[io contents] + out_offset, bytes);
+            [io release];
+        }
+        gllm_inkling_graph_moe_scratch_release(s);
+        gllm_inkling_graph_moe_release(moe);
+        return ok;
+    }
 }

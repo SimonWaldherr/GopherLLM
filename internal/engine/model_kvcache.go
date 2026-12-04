@@ -7,14 +7,16 @@ package engine
 // length) and reused by Runner when capacity permits. Ergo may retain only a
 // sliding window for its local layers, while its global layers hold every row.
 type KVCache struct {
-	inkling    *inklingCache
-	ergoWindow int
-	ergoLocal  []bool
-	K          [][]float32
-	V          [][]float32
-	PerPosKDim int
-	PerPosVDim int
-	MaxLen     int
+	qwen4               *qwen4State
+	qwen4DeviceDisabled bool
+	inkling             *inklingCache
+	ergoWindow          int
+	ergoLocal           []bool
+	K                   [][]float32
+	V                   [][]float32
+	PerPosKDim          int
+	PerPosVDim          int
+	MaxLen              int
 	// F16 selects half-precision row storage: K16/V16 replace K/V entirely
 	// and attention converts rows in-register (see kv_f16.go). Halves the
 	// cache's memory footprint and the bytes attention streams per token.

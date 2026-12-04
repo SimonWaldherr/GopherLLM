@@ -43,7 +43,7 @@ func expertDownBatchReady(w ExpertWeight, selected []ExpertScore) bool {
 				return false
 			}
 		case GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeMXFP4,
-			GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+			GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 			if w.Input%256 != 0 {
 				return false
 			}
@@ -119,7 +119,7 @@ func (t *expertDownTask) runRows(start, end int) {
 			dotQ4KRowsWithXSums(plane.Raw, x, sums, cols, t.rowBytes, lo, hi, out)
 		case GGMLTypeQ6_K:
 			dotQ6KRowsWithXSums(plane.Raw, x, sums, cols, t.rowBytes, lo, hi, out)
-		case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+		case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 			dotIQRows(plane, x, lo, hi, out)
 		default:
 			for row := lo; row < hi; row++ {
@@ -159,6 +159,8 @@ func expertDownBatchInto(w ExpertWeight, selected []ExpertScore, scratch *moeDow
 		switch {
 		case dtype == GGMLTypeNVFP4 || iqBlockDecoderFor(dtype) != nil:
 			// These formats use the same float-activation kernel as the single expert.
+		case w.Weight.fp32Input:
+			lease = task.prepareInputs(&scratch.sums)
 		case dtype == GGMLTypeIQ4_NL || dtype == GGMLTypeQ8_0 && cols%256 != 0:
 			task.useQ8 = dtype == GGMLTypeIQ4_NL && useIQ4NLQ8(cols) ||
 				dtype == GGMLTypeQ8_0 && useQ8_0Block32(cols)

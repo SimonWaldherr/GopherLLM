@@ -71,7 +71,31 @@ func makeInklingMetalExperts(w *SparseMoEWeights, borrow bool) *inklingMetalExpe
 }
 
 func releaseInklingMetalExperts(w *inklingMetalExpertWeight) {
-	metalbackend.ReleaseInklingExperts(w.bank)
+	if w != nil {
+		metalbackend.ReleaseInklingExperts(w.bank)
+	}
+}
+
+func prepareQwen4MetalExperts(w *SparseMoEWeights, borrow bool) *inklingMetalExpertWeight {
+	if w == nil || w.ergo != nil || w.OAIActivation || w.SituGateCap != 0 || w.SituUpCap != 0 ||
+		len(w.GateBias.Values) != 0 || len(w.UpBias.Values) != 0 || len(w.DownBias.Values) != 0 {
+		return nil
+	}
+	g, u, d := w.Gate, w.Up, w.Down
+	if w.ExpertUsed <= 0 || w.ExpertUsed > 32 || w.ExpertUsed > g.Experts ||
+		g.Weight.Type != GGMLTypeIQ4_XS || u.Weight.Type != GGMLTypeIQ4_XS ||
+		g.storageRows() != g.Output || u.storageRows() != u.Output || d.storageRows() != d.Output ||
+		g.RowOffset != 0 || u.RowOffset != 0 || d.RowOffset != 0 ||
+		u.Input != g.Input || u.Output != g.Output || u.Experts != g.Experts ||
+		d.Experts != g.Experts || d.Input != g.Output || d.Output != g.Input ||
+		(len(w.GateUpScale) != 0 && len(w.GateUpScale) != g.Experts) || (len(w.DownScale) != 0 && len(w.DownScale) != g.Experts) {
+		return nil
+	}
+	bank := metalbackend.PrepareQwen4Experts(g.Weight.Raw, u.Weight.Raw, d.Weight.Raw, uint32(d.Weight.Type), g.Input, g.Output, g.Experts, borrow)
+	if bank == nil {
+		return nil
+	}
+	return &inklingMetalExpertWeight{bank: bank}
 }
 
 func inklingMetalRoute(moe *SparseMoEWeights, x []float32, buf *DecodeBuffer, choices []metalbackend.InklingExpertChoice) {

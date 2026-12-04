@@ -11,6 +11,7 @@ type qwen35DeltaTask struct {
 	out, recall             []float32
 	norm, gate              []float32
 	eps                     float32
+	sigmoidGate             bool
 }
 
 func (t *qwen35DeltaTask) runRows(start, end int) {
@@ -30,7 +31,15 @@ func (t *qwen35DeltaTask) runRows(start, end int) {
 		ss := DotF32(out, out)
 		scale := float32(1 / math.Sqrt(float64(ss/float32(n)+t.eps)))
 		mulScaleF32(out, t.norm[:n], scale, out)
-		qwen35DeltaGate(t.gate[h*n:(h+1)*n], out)
+		gate := t.gate[h*n : (h+1)*n]
+		if t.sigmoidGate {
+			// Qwen4 multiplies the normalized recurrent output by sigmoid(z).
+			for i, v := range gate {
+				out[i] *= sigmoid(v)
+			}
+		} else {
+			qwen35DeltaGate(gate, out)
+		}
 	}
 }
 

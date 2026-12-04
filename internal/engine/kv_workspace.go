@@ -65,6 +65,9 @@ func (r *Runner) cacheDims() (int, int, int, int, int) {
 // K/V for every decoder layer wastes three quarters of the cache for the
 // standard every-fourth-layer schedule.
 func (r *Runner) kvCacheLayerCount() int {
+	if r.kind == loadedQwen4 {
+		return 0 // The indexed attention owns paged K/V independently.
+	}
 	if r.kind == loadedQwen35 {
 		return qwen35AttentionLayerCount(r.qwen35)
 	}
@@ -99,6 +102,22 @@ func kvCacheStorageBytes(cache *KVCache) int64 {
 		var bytes int64
 		for _, visit := range cache.inkling.visits {
 			bytes += 4 * (int64(cap(visit.key)) + int64(cap(visit.value)) + int64(cap(visit.conv)))
+		}
+		return bytes
+	}
+	if cache.qwen4 != nil {
+		var bytes int64
+		for i := range cache.qwen4.qsa {
+			layer := &cache.qwen4.qsa[i]
+			bytes += int64(len(layer.tail)) * 4
+			for _, pages := range [][][]float32{layer.pages, layer.indexPages} {
+				for _, page := range pages {
+					bytes += int64(len(page)) * 4
+				}
+			}
+			for _, page := range layer.pages16 {
+				bytes += int64(len(page)) * 2
+			}
 		}
 		return bytes
 	}
@@ -206,7 +225,7 @@ func (r *Runner) prefixCacheSupportedWithMTP(cache *KVCache, useMTP bool) bool {
 	}
 	// Nemotron-H's recurrent state has no prefix snapshot yet. Reusing only
 	// its attention K/V rows (or none at all for pure Mamba2) would be wrong.
-	return r.kind != loadedNemotronH && r.kind != loadedMamba2 && r.kind != loadedInkling
+	return r.kind != loadedNemotronH && r.kind != loadedMamba2 && r.kind != loadedInkling && r.kind != loadedQwen4
 }
 
 // prefixReuse returns the exact number of resident KV positions that match.
@@ -273,6 +292,14 @@ func (r *Runner) generationChatWorkspace(cacheLen int, enableMTP bool) (*KVCache
 func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool, enableMTP ...bool) (*KVCache, *DecodeBuffer) {
 	if r.kind == loadedInkling {
 		return r.inklingWorkspace(cacheLen)
+	}
+	if r.kind == loadedQwen4 {
+		if r.workspaceCache == nil {
+			r.workspaceCache = new(KVCache)
+			r.workspaceBuf = new(DecodeBuffer)
+		}
+		r.workspaceCache.MaxLen = cacheLen
+		return r.workspaceCache, r.workspaceBuf
 	}
 	useMTP := len(enableMTP) > 0 && enableMTP[0] && r.kind == loadedQwen35 && r.qwen35.MTP != nil
 	kDim, vDim, maxHead, maxKV, maxVal := r.cacheDims()

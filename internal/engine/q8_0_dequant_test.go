@@ -3,6 +3,8 @@ package engine
 import (
 	"encoding/binary"
 	"math"
+	"math/rand"
+	"strconv"
 	"testing"
 )
 
@@ -41,4 +43,60 @@ func TestDequantRowQ8_0CompleteBlocks(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestDotQ8_0F32MatchesScalarBits(t *testing.T) {
+	for _, cols := range []int{32, 64, 256, 512, 2048, 8192} {
+		for seed := range 12 {
+			row, x := q8_0F32DotFixture(cols, int64(seed))
+			for _, shape := range []struct{ bytes, cols int }{
+				{len(row), cols},
+				{len(row) - 1, cols},
+				{len(row), cols - 1},
+			} {
+				raw := row[:shape.bytes]
+				want := dotQ8_0F32Scalar(raw, x, shape.cols)
+				got := DotQ8_0F32(raw, x, shape.cols)
+				if math.Float32bits(got) != math.Float32bits(want) {
+					t.Fatalf("shape %+v seed %d: dot %#08x, scalar %#08x", shape, seed, math.Float32bits(got), math.Float32bits(want))
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkDotQ8_0F32Kernels(b *testing.B) {
+	for _, cols := range []int{512, 2048, 8192} {
+		row, x := q8_0F32DotFixture(cols, 1)
+		for _, kernel := range []struct {
+			name string
+			dot  func([]byte, []float32, int) float32
+		}{
+			{"scalar", dotQ8_0F32Scalar},
+			{"dispatch", DotQ8_0F32},
+		} {
+			b.Run(strconv.Itoa(cols)+"/"+kernel.name, func(b *testing.B) {
+				b.SetBytes(int64(len(row) + 4*len(x)))
+				b.ReportAllocs()
+				for b.Loop() {
+					kernel.dot(row, x, cols)
+				}
+			})
+		}
+	}
+}
+
+func q8_0F32DotFixture(cols int, seed int64) ([]byte, []float32) {
+	rng := rand.New(rand.NewSource(seed))
+	row := make([]byte, 1+34*(cols/32))[1:]
+	x := make([]float32, cols)
+	for b := range cols / 32 {
+		scale := uint16(rng.Intn(0x7c00)) | uint16(rng.Intn(2))<<15
+		binary.LittleEndian.PutUint16(row[b*34:], scale)
+		for i := range 32 {
+			row[b*34+2+i] = byte(rng.Intn(256))
+			x[b*32+i] = rng.Float32()*2 - 1
+		}
+	}
+	return row, x
 }

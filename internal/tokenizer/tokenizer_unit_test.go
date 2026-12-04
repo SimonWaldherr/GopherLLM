@@ -94,6 +94,20 @@ func TestPretokenizeDispatch(t *testing.T) {
 	}
 }
 
+func TestQwen4PretokenizerAndWholePieceVocabulary(t *testing.T) {
+	enc, _ := buildByteMaps()
+	vox := &Tokenizer{Mode: TokenizerGPT2BPE, Pre: "qwen4", ByteEncoder: enc}
+	input := "a  word\r\n\tz12"
+	want := []string{"a", " ", " word", "\r\n", "\tz", "1", "2"}
+	if got := vox.pretokenize(input); !reflect.DeepEqual(got, want) {
+		t.Fatalf("pretokenize(%q) = %q, want %q", input, got, want)
+	}
+	vox.TokenToID = map[string]uint32{"w": 1, "o": 2, "r": 3, "d": 4, "word": 42}
+	if got := vox.Encode("word"); !reflect.DeepEqual(got, []uint32{42}) {
+		t.Fatalf("whole vocabulary piece without merge ranks = %v, want [42]", got)
+	}
+}
+
 // Long prompts and unspaced scripts are what the merge heap exists for: both
 // used to be quadratic in the symbol run, so a chat turn paid seconds of
 // tokenizer time before the first token was even embedded.

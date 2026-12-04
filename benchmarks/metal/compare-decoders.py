@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -46,6 +47,9 @@ TUNING_VARIABLES = (
     "GOPHERLLM_METAL_DENSE_FUSED_ATTENTION", "GOPHERLLM_METAL_DENSE_FUSED_GATE", "GOPHERLLM_METAL_DENSE_FUSED_ROPE_KV",
     "GOPHERLLM_METAL_DENSE_ROWS_PER_GROUP",
     "GOPHERLLM_NO_GREEDY_ARGMAX", "GOPHERLLM_QWEN_OVERLAP_INPUTS",
+    "GOPHERLLM_QWEN4_CACHE_MIB", "GOPHERLLM_QWEN4_PLE_CACHE_MIB",
+    "GOPHERLLM_QWEN4_PLE_READ_AT", "GOPHERLLM_QWEN4_METAL_EXPERTS",
+    "GOPHERLLM_QWEN4_RESIDENT", "GOPHERLLM_QWEN4_RESIDENCY",
 )
 
 
@@ -70,6 +74,7 @@ def parse_args():
     parser.add_argument("--context", type=positive, default=256)
     parser.add_argument("--warm-repeats", type=positive, default=3)
     parser.add_argument("--readout", choices=("greedy", "logits"), default="greedy")
+    parser.add_argument("--kv-format", choices=("f32", "f16"), help="request the same K/V precision in both engines")
     parser.add_argument("--llama-prefix", type=Path, default=install / "llama.cpp" if install.name == "opt" else install)
     parser.add_argument("--ggml-prefix", type=Path, default=install / "ggml" if install.name == "opt" else install)
     parser.add_argument("--go-binary", type=Path, help="use an already-built decoder comparison test binary")
@@ -155,7 +160,7 @@ def build(args, output):
         return reference, args.go_binary.resolve(strict=True)
     native = output / "gopherllm-decoder-compare.test"
     metal = args.backend == "metal"
-    tags = ["-tags", "metal"] if metal else []
+    tags = ["-tags", "metal,benchusage" if metal else "benchusage"]
     env = dict(os.environ, CGO_ENABLED="1") if metal else None
     logged(["go", "test", *tags, "-c", "-o", native, "./internal/engine"], output / "gopherllm-build.log", env)
     return reference, native
@@ -181,6 +186,15 @@ def digest(path):
         return h.hexdigest()
 
 
+def checkpoint_files(path):
+    match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf", path.name)
+    if not match:
+        return [path]
+    stem, _, shard_count = match.groups()
+    return [path.with_name(f"{stem}-{i:05d}-of-{shard_count}.gguf").resolve(strict=True)
+            for i in range(1, int(shard_count) + 1)]
+
+
 def compare(args, model, folder, reference, native, workload):
     folder.mkdir()
     ids = folder / "workload.ids"
@@ -189,7 +203,8 @@ def compare(args, model, folder, reference, native, workload):
                    str(args.context), str(args.threads), str(runs), args.backend]
     print(f"{model.name} · llama.cpp", flush=True)
     llama_before = host_state()
-    logged(ref_command, folder / "llama.log")
+    settings = {"GOPHERLLM_COMPARE_KV_FORMAT": args.kv_format or ""}
+    logged(ref_command, folder / "llama.log", dict(os.environ, **settings))
     llama_after = host_state()
 
     env = {
@@ -199,6 +214,7 @@ def compare(args, model, folder, reference, native, workload):
         "GOPHERLLM_COMPARE_PROMPT": str(args.prompt_tokens), "GOPHERLLM_COMPARE_DECODE": str(args.decode_tokens),
         "GOPHERLLM_COMPARE_CONTEXT": str(args.context), "GOPHERLLM_COMPARE_THREADS": str(args.threads),
         "GOPHERLLM_COMPARE_RUNS": str(runs), "GOPHERLLM_NO_METAL_WARMUP": "1",
+        **settings,
     }
     go_command = [native, "-test.run", "^TestDecoderComparison$", "-test.v"]
     print(f"{model.name} · GopherLLM", flush=True)
@@ -211,8 +227,14 @@ def compare(args, model, folder, reference, native, workload):
     expected = 1 + args.decode_tokens
     if any(len(row.get("predictions", ())) != expected for row in lhs + rhs):
         raise ValueError("engine did not report every token prediction")
+    if args.kv_format and (lhs_setup["key_format"] != args.kv_format or lhs_setup["value_format"] != args.kv_format or
+                           any(row["kv_format"] != args.kv_format for row in rhs)):
+        raise ValueError(f"engines did not both use requested KV format {args.kv_format}")
+    model_files = checkpoint_files(model)
     result = {
-        "model": str(model), "model_bytes": model.stat().st_size, "model_mtime_ns": model.stat().st_mtime_ns,
+        "model": str(model), "model_bytes": sum(file.stat().st_size for file in model_files),
+        "model_mtime_ns": max(file.stat().st_mtime_ns for file in model_files),
+        "model_files": [{"path": str(file), "bytes": file.stat().st_size} for file in model_files],
         "workload_ids": str(ids), "workload_sha256": digest(ids),
         "prediction_matches_by_repetition": [sum(x == y for x, y in zip(a["predictions"], b["predictions"])) for a, b in zip(lhs, rhs)],
         "predictions_per_repetition": expected,
@@ -224,8 +246,16 @@ def compare(args, model, folder, reference, native, workload):
     }
     for engine, setup, samples in (("llama", lhs_setup, lhs), ("gopherllm", rhs_setup, rhs)):
         warm = samples[1:]
+        previous = setup
+        for sample in samples:
+            for key in ("major_faults", "block_input_ops", "disk_read_bytes"):
+                if key in previous and key in sample:
+                    sample[f"{key}_during_sample"] = sample[key] - previous[key]
+            previous = sample
         result[engine] = {
             "setup": setup, "samples": samples,
+            "first_ttft_ns": samples[0]["prefill_ns"],
+            "warm_ttft_ns": statistics.median(row["prefill_ns"] for row in warm),
             "warm_prefill_tokens_s": statistics.median(args.prompt_tokens * 1e9 / row["prefill_ns"] for row in warm),
             "warm_decode_tokens_s": statistics.median(args.decode_tokens * 1e9 / row["decode_ns"] for row in warm),
             "warm_predictions_repeat_first": all(row["predictions"] == samples[0]["predictions"] for row in warm),
@@ -262,7 +292,7 @@ def main(args):
         "workspace_git_head": head, "workspace_git_status": tool_output(["git", "status", "--short"]),
         "go_source_ref": args.go_source_ref if args.go_binary else head,
         "llama_binary_sha256": digest(reference), "gopherllm_binary_sha256": digest(native),
-        "backend": args.backend, "threads": args.threads, "context": args.context,
+        "backend": args.backend, "threads": args.threads, "context": args.context, "kv_format": args.kv_format,
         "prompt_tokens": args.prompt_tokens, "decode_tokens": args.decode_tokens, "warm_repeats": args.warm_repeats,
         "readout": args.readout, "inherited_gopherllm_env": {key: os.environ[key] for key in TUNING_VARIABLES if key in os.environ},
         "models": [],
@@ -278,8 +308,11 @@ def main(args):
         report["models"].append(compare(args, model, folder, reference, native, workload))
         save()
     if args.sha256:
-        for model, entry in zip(models, report["models"]):
-            entry["model_sha256"] = digest(model)
+        for entry in report["models"]:
+            for file in entry["model_files"]:
+                file["sha256"] = digest(Path(file["path"]))
+            if len(entry["model_files"]) == 1:
+                entry["model_sha256"] = entry["model_files"][0]["sha256"]
         save()
 
 

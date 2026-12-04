@@ -124,7 +124,10 @@ func (r *Runner) prepareChatContext(messages []ChatMessage, options GenerationOp
 
 	if mode == ContextWindowFull {
 		info.PromptBudget = r.config.MaxSeqLen
-		tokens := r.renderMessages(messages, options.SystemPrompt, options.ActiveTools())
+		tokens, err := r.renderChatText(messages, options.SystemPrompt, options.ActiveTools())
+		if err != nil {
+			return nil, info, err
+		}
 		info.PromptTokens = len(tokens)
 		info.RetainedMessages = len(messages)
 		if renderedTokens != nil {
@@ -163,7 +166,10 @@ func (r *Runner) prepareChatContext(messages []ChatMessage, options GenerationOp
 	tools := options.ActiveTools()
 	originalTokens := 0
 	if mode == ContextWindowAutoCompress || tryFullChatContextProbe(messages, info.PromptBudget) {
-		originalRendered := r.renderMessages(messages, options.SystemPrompt, tools)
+		originalRendered, err := r.renderChatText(messages, options.SystemPrompt, tools)
+		if err != nil {
+			return nil, info, err
+		}
 		originalTokens = len(originalRendered)
 		if originalTokens <= info.PromptBudget {
 			info.PromptTokens, info.RetainedMessages = originalTokens, len(messages)
@@ -182,7 +188,10 @@ func (r *Runner) prepareChatContext(messages []ChatMessage, options GenerationOp
 			// The full compressed history may fit without any turn selection,
 			// but avoid tokenizing discarded old text just to test that shortcut.
 			if tryFullChatContextProbe(compressed, info.PromptBudget) {
-				compressedRendered := r.renderMessages(compressed, options.SystemPrompt, tools)
+				compressedRendered, err := r.renderChatText(compressed, options.SystemPrompt, tools)
+				if err != nil {
+					return nil, info, err
+				}
 				compressedTokens := len(compressedRendered)
 				if compressedTokens < originalTokens && compressedTokens <= info.PromptBudget {
 					info.CompressedMessages = changed
@@ -238,14 +247,20 @@ func (r *Runner) prepareChatContext(messages []ChatMessage, options GenerationOp
 			}
 		}
 		candidate := scratch[suffixStart-len(pinned):]
-		tokens := r.renderMessages(candidate, options.SystemPrompt, tools)
+		tokens, err := r.renderChatText(candidate, options.SystemPrompt, tools)
+		if err != nil {
+			return nil, info, err
+		}
 		useCompressed := false
 		if changedInSuffix > 0 {
 			// Savings must hold for the candidate actually being selected. A
 			// shorter string can tokenize to more tokens, even if other changed
 			// turns made the complete compressed history smaller overall.
 			original := originalScratch[suffixStart-len(pinned):]
-			originalTokens := r.renderMessages(original, options.SystemPrompt, tools)
+			originalTokens, err := r.renderChatText(original, options.SystemPrompt, tools)
+			if err != nil {
+				return nil, info, err
+			}
 			if len(tokens) < len(originalTokens) {
 				useCompressed = true
 			} else {

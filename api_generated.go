@@ -1270,9 +1270,10 @@ func ProbeMetal(path string, base LoadOptions, tokens int) (MetalProbe, error) {
 	return engineimpl.ProbeMetal(path, base, tokens)
 }
 
-// ProbeMetalOrCached returns a cached verdict when one exists for this
-// model+machine, otherwise measures and caches a new one. refresh forces a
-// re-measurement. The bool reports whether the result came from the cache.
+// ProbeMetalOrCached reuses or measures the Metal verdict for a model and
+// machine. For Qwen4 it evaluates the residency prerequisites on each call.
+// refresh forces a new measurement for models that use calibration. The bool
+// reports whether the result came from the cache.
 func ProbeMetalOrCached(path string, base LoadOptions, tokens int, refresh bool) (MetalProbe, bool, error) {
 	return engineimpl.ProbeMetalOrCached(path, base, tokens, refresh)
 }

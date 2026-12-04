@@ -777,7 +777,7 @@ func loadWeight(data []byte, dataOffset int, name string, tensors map[string]Ten
 	case GGMLTypeQ8_0, GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_1, GGMLTypeQ8_K,
 		GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeTQ1_0, GGMLTypeTQ2_0,
 		GGMLTypeMXFP4, GGMLTypeQ1_0, GGMLTypeQ2_0, GGMLTypeNVFP4, GGMLTypeIQ4_NL,
-		GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+		GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 		if forceF32 {
 			f, ok := dequantTensor(info.DType, raw, numel)
 			if !ok {
@@ -828,7 +828,7 @@ func dequantTensor(t GGMLType, raw []byte, numel int) ([]float32, bool) {
 		f := make([]float32, numel)
 		dequantRowIQ4NLInto(raw, numel, f)
 		return f, true
-	case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+	case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 		f := make([]float32, numel)
 		dequantIQRow(t, raw, numel, f)
 		return f, true

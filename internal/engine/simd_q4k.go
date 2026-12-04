@@ -18,12 +18,16 @@ func (t *q4KQ8RowsTask) runRows(start, end int) {
 var q4KQ8RowsTaskPool = sync.Pool{New: func() any { return new(q4KQ8RowsTask) }}
 
 func MatvecQ4KInto(data []byte, x []float32, rows, cols int, out *[]float32) {
+	matvecQ4KInto(data, x, rows, cols, out, true)
+}
+
+func matvecQ4KInto(data []byte, x []float32, rows, cols int, out *[]float32, quantizeInput bool) {
 	rowBytes := (cols / 256) * 144
 	ensureLenNoClear(out, rows)
 	if cols > 0 && cols%256 == 0 && len(data) >= rows*rowBytes && len(x) >= cols {
 		scratch := xsumsScratchPool.Get().(*[]float32)
 		xs := fillQ4KXSums(x, cols, scratch)
-		if useQ8Activations.Load() {
+		if quantizeInput && useQ8Activations.Load() {
 			q8, xsc, lease := acquireQ8(x, cols)
 			task := q4KQ8RowsTaskPool.Get().(*q4KQ8RowsTask)
 			task.data, task.q8, task.xscale, task.xsums, task.out = data, q8, xsc, xs, *out

@@ -17,6 +17,12 @@ func (r *Runner) forwardTokenInto(cache *KVCache, buf *DecodeBuffer, token uint3
 		ForwardNemotronHInto(r.config, r.nemotronH, cache, buf, token, pos, logits)
 	case loadedMamba2:
 		ForwardMamba2Into(r.config, r.mamba2, cache, buf, token, pos, logits)
+	case loadedQwen4:
+		if _, ok := r.tryQwen4Resident(cache, buf, token, pos, nil, 1, logits); ok {
+			return
+		}
+		r.forwardQwen4Body(cache, buf, token, pos)
+		ProjectLogitsInto(r.config, ModelWeights{Output: r.qwen4.output}, buf, logits)
 	case loadedQwen35:
 		ForwardQwen35Into(r.config, r.qwen35, cache, buf, token, pos, logits)
 	case loadedGptOss:
@@ -43,8 +49,12 @@ func (r *Runner) mtpDraftTokenCount(options GenerationOptions) (int, error) {
 	if options.MTPDraftTokens == 0 {
 		return 0, nil
 	}
-	if r.kind != loadedQwen35 || r.qwen35.MTP == nil {
-		return 0, fmt.Errorf("mtp_draft_tokens requires a Qwen3.5/3.6/3.8 GGUF with a loaded NextN/MTP draft layer")
+	if r.kind == loadedQwen4 {
+		if r.qwen4.draft == nil || options.MTPDraftTokens != 1 {
+			return 0, fmt.Errorf("Qwen4 requires a NextN block and mtp_draft_tokens=1")
+		}
+	} else if r.kind != loadedQwen35 || r.qwen35.MTP == nil {
+		return 0, fmt.Errorf("mtp_draft_tokens requires a Qwen GGUF with a loaded NextN/MTP draft layer")
 	}
 	if options.Sampler.Temperature >= 1e-6 && options.Sampler.TopK != 1 {
 		return 0, fmt.Errorf("mtp_draft_tokens requires greedy sampling (temperature 0 or top_k 1) to preserve exact output")
@@ -72,6 +82,12 @@ func (r *Runner) greedyOutputToken(buf *DecodeBuffer, recent []uint32, repeatPen
 			return next, true
 		}
 		ProjectLogitsInto(r.config, ModelWeights{Output: r.mamba2.Output}, buf, logits)
+	case loadedQwen4:
+		output := ModelWeights{Output: r.qwen4.output}
+		if next, ok := argmaxOutputTokenPenalizedInto(r.config, output, buf, recent, repeatPenalty, logits); ok {
+			return next, true
+		}
+		ProjectLogitsInto(r.config, output, buf, logits)
 	case loadedQwen35:
 		if next, ok := argmaxOutputTokenPenalizedInto(r.config, ModelWeights{Output: r.qwen35.Output}, buf, recent, repeatPenalty, logits); ok {
 			return next, true
@@ -118,6 +134,11 @@ func (r *Runner) forwardGreedyToken(cache *KVCache, buf *DecodeBuffer, token uin
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:
 		ForwardMamba2BodyInto(r.config, r.mamba2, cache, buf, token, pos)
+	case loadedQwen4:
+		if next, ok := r.tryQwen4Resident(cache, buf, token, pos, recent, repeatPenalty, nil); ok {
+			return next, true
+		}
+		r.forwardQwen4Body(cache, buf, token, pos)
 	case loadedQwen35:
 		ForwardQwen35BodyInto(r.config, r.qwen35, cache, buf, token, pos)
 	case loadedGptOss:
@@ -142,6 +163,8 @@ func (r *Runner) forwardHiddenToken(cache *KVCache, buf *DecodeBuffer, token uin
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:
 		ForwardMamba2BodyInto(r.config, r.mamba2, cache, buf, token, pos)
+	case loadedQwen4:
+		r.forwardQwen4Body(cache, buf, token, pos)
 	case loadedQwen35:
 		ForwardQwen35BodyInto(r.config, r.qwen35, cache, buf, token, pos)
 	case loadedGptOss:
@@ -380,6 +403,8 @@ func (r *Runner) forwardPrefillToken(cache *KVCache, buf *DecodeBuffer, token ui
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:
 		ForwardMamba2BodyInto(r.config, r.mamba2, cache, buf, token, pos)
+	case loadedQwen4:
+		r.forwardQwen4Body(cache, buf, token, pos)
 	case loadedQwen35:
 		ForwardQwen35BodyInto(r.config, r.qwen35, cache, buf, token, pos)
 	case loadedGptOss:

@@ -130,6 +130,58 @@ q4k_step:
 	CBNZ  R3, q4k_step
 	RET
 
+// Eight FP32 dots for a Q5_K block. qh holds the high bit for all eight
+// groups. Consume two bit planes per packed low/high-nibble pair.
+TEXT ·q5kQDots8(SB), NOSPLIT|NOFRAME, $0-32
+	MOVD q+0(FP), R0
+	MOVD qh+8(FP), R4
+	MOVD x+16(FP), R1
+	MOVD qdots+24(FP), R2
+	VLD1 (R4), [V4.B16, V5.B16]
+	VMOVI $15, V31.B16
+	VMOVI $16, V30.B16
+	MOVD $4, R3
+
+q5k_step:
+	VLD1.P 32(R0), [V16.B16, V17.B16]
+	VAND  V31.B16, V16.B16, V18.B16
+	VAND  V31.B16, V17.B16, V19.B16
+	VUSHR $4, V16.B16, V20.B16
+	VUSHR $4, V17.B16, V21.B16
+	VSHL  $4, V4.B16, V6.B16
+	VSHL  $4, V5.B16, V7.B16
+	VSHL  $3, V4.B16, V8.B16
+	VSHL  $3, V5.B16, V9.B16
+	VAND  V30.B16, V6.B16, V6.B16
+	VAND  V30.B16, V7.B16, V7.B16
+	VAND  V30.B16, V8.B16, V8.B16
+	VAND  V30.B16, V9.B16, V9.B16
+	VORR  V6.B16, V18.B16, V18.B16
+	VORR  V7.B16, V19.B16, V19.B16
+	VORR  V8.B16, V20.B16, V20.B16
+	VORR  V9.B16, V21.B16, V21.B16
+	VUSHR $2, V4.B16, V4.B16
+	VUSHR $2, V5.B16, V5.B16
+	VEOR  V0.B16, V0.B16, V0.B16
+	VEOR  V1.B16, V1.B16, V1.B16
+	VEOR  V2.B16, V2.B16, V2.B16
+	VEOR  V3.B16, V3.B16, V3.B16
+
+	QGROUP(V18, V0, V1)
+	QGROUP(V19, V0, V1)
+	QGROUP(V20, V2, V3)
+	QGROUP(V21, V2, V3)
+
+	WORD  $0x4E21D400 // fadd  v0.4s, v0.4s, v1.4s
+	WORD  $0x4E23D442 // fadd  v2.4s, v2.4s, v3.4s
+	WORD  $0x6E22D400 // faddp v0.4s, v0.4s, v2.4s
+	WORD  $0x6E20D400 // faddp v0.4s, v0.4s, v0.4s
+	FMOVD F0, (R2)
+	ADD   $8, R2
+	SUB   $1, R3
+	CBNZ  R3, q5k_step
+	RET
+
 // func q4kDotPrepared(q *byte, x *float32, scales *float32, mins *float32, xsums *float32, blocks int) float32
 //
 // q points at the first block's 128 packed nibble bytes (row block + 16).

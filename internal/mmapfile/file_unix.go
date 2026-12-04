@@ -13,8 +13,9 @@ import (
 // (loadWeight's borrow mode), so it must stay open for the Runner's lifetime;
 // Runner.Close unmaps it.
 type File struct {
-	data   []byte
-	mapped bool
+	data     []byte
+	mapped   bool
+	identity os.FileInfo
 }
 
 func open(path string, requireMapping bool) (*File, error) {
@@ -34,7 +35,7 @@ func open(path string, requireMapping bool) (*File, error) {
 
 	data, err := syscall.Mmap(int(f.Fd()), 0, int(st.Size()), syscall.PROT_READ, syscall.MAP_PRIVATE)
 	if err == nil {
-		return &File{data: data, mapped: true}, nil
+		return &File{data: data, mapped: true, identity: st}, nil
 	}
 	if requireMapping {
 		return nil, &os.PathError{Op: "mmap", Path: path, Err: err}
@@ -50,6 +51,9 @@ func open(path string, requireMapping bool) (*File, error) {
 func (m *File) Bytes() []byte  { return m.data }
 func (m *File) Len() int       { return len(m.data) }
 func (m *File) IsMapped() bool { return m.mapped }
+func (m *File) mappedInfo() os.FileInfo {
+	return m.identity
+}
 func (m *File) Close() error {
 	if len(m.data) == 0 {
 		return nil
@@ -58,6 +62,7 @@ func (m *File) Close() error {
 	m.data = nil
 	if m.mapped {
 		m.mapped = false
+		m.identity = nil
 		return syscall.Munmap(data)
 	}
 	return nil

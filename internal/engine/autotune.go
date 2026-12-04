@@ -155,6 +155,7 @@ type AutoTuneResult struct {
 	Key     string `json:"key"`
 	Model   string `json:"model"`
 	Host    string `json:"host"`
+	Policy  string `json:"policy,omitempty"`
 
 	Threads               int  `json:"threads"`
 	Q8Activations         bool `json:"q8_activations"`
@@ -207,6 +208,9 @@ func (r AutoTuneResult) PrefillSpeedup() float64 {
 // requests. Runner.AutoTune and Runner.AutoTuneOrCached hold the generation lock
 // and are safe to call at any time; prefer those.
 func (r AutoTuneResult) Apply() {
+	if r.Policy != "" {
+		return
+	}
 	tuningApplyMu.Lock()
 	defer tuningApplyMu.Unlock()
 	if r.Threads > 0 {
@@ -395,6 +399,9 @@ func (r *Runner) AutoTune(opts AutoTuneOptions) (AutoTuneResult, error) {
 	defer r.releaseModelLease()
 	r.genLock.Lock()
 	defer r.genLock.Unlock()
+	if r.kind == loadedQwen4 {
+		return r.qwen4AutoTuneResult(), nil
+	}
 	// Calibration writes probe tokens into the shared KV workspace and can also
 	// change its f16 representation. A chat prefix must be rebuilt afterward.
 	r.clearPrefixCache()
@@ -487,6 +494,19 @@ func (r *Runner) AutoTune(opts AutoTuneOptions) (AutoTuneResult, error) {
 	// Pin the winners so nothing later re-derives a default.
 	res.Apply()
 	return res, nil
+}
+
+func (r *Runner) qwen4AutoTuneResult() AutoTuneResult {
+	// The generic probe repeatedly writes one KV position. Qwen4 must
+	// advance its recurrent state sequentially and handles Metal per request.
+	settings := captureTunerConfig(r.config)
+	return AutoTuneResult{
+		Version: 1, Key: r.autoTuneKey(), Model: r.arch, Host: hostFingerprint(),
+		Policy:  "Qwen4 uses request-aware decoding and its native prefill schedule",
+		Threads: settings.threads, Q8Activations: settings.q8, KVCacheF16: r.qwen4.qsa.CacheF16,
+		OversubscribeDispatch: settings.oversubscribe, PrefillChunk: qwen4PLEPrefetchSpan,
+		MetalActive: r.qwen4.resident != nil || r.qwen4.output.Metal != nil,
+	}
 }
 
 // finalizeDecode makes the authoritative decode decision. It measures, in ONE
@@ -1127,6 +1147,10 @@ func AutoTuneOptionsForEffort(effort string) AutoTuneOptions {
 func (r *Runner) AutoTuneOrCached(opts AutoTuneOptions, refresh bool) (AutoTuneResult, bool, error) {
 	if r.outOfCore {
 		return AutoTuneResult{}, false, fmt.Errorf("auto-tuning is disabled for out-of-core models because calibration streams the full model")
+	}
+	if r.kind == loadedQwen4 {
+		res, err := r.AutoTune(opts)
+		return res, false, err
 	}
 	if !refresh {
 		if res, ok := r.LoadAutoTune(); ok {

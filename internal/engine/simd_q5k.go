@@ -1,11 +1,15 @@
 package engine
 
 func MatvecQ5KInto(data []byte, x []float32, rows, cols int, out *[]float32) {
+	matvecQ5KInto(data, x, rows, cols, out, true)
+}
+
+func matvecQ5KInto(data []byte, x []float32, rows, cols int, out *[]float32, quantizeInput bool) {
 	rowBytes := (cols / 256) * 176
 	ensureLenNoClear(out, rows)
 	// Q5_K shares Q4_K's per-sub-block scale/min structure, so the same
 	// per-32-element activation sums feed its dmin term.
-	if useQ8Activations.Load() && cols > 0 && cols%256 == 0 && len(data) >= rows*rowBytes && len(x) >= cols {
+	if quantizeInput && useQ8Activations.Load() && cols > 0 && cols%256 == 0 && len(data) >= rows*rowBytes && len(x) >= cols {
 		scratch := xsumsScratchPool.Get().(*[]float32)
 		xs := fillQ4KXSums(x, cols, scratch)
 		q8, xsc, lease := acquireQ8(x, cols)
@@ -17,10 +21,18 @@ func MatvecQ5KInto(data []byte, x []float32, rows, cols int, out *[]float32) {
 		xsumsScratchPool.Put(scratch)
 		return
 	}
+	if !quantizeInput {
+		matvecQ5KF32Rows(data, x, *out, rows, cols, rowBytes)
+		return
+	}
+	matvecQ5KF32Scalar(data, x, *out, rows, cols, rowBytes)
+}
+
+func matvecQ5KF32Scalar(data []byte, x, out []float32, rows, cols, rowBytes int) {
 	parallelRows(rows, func(start, end int) {
 		for r := start; r < end; r++ {
 			off := r * rowBytes
-			(*out)[r] = DotQ5KF32(data[off:min(off+rowBytes, len(data))], x, cols)
+			out[r] = DotQ5KF32(data[off:min(off+rowBytes, len(data))], x, cols)
 		}
 	})
 }

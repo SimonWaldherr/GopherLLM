@@ -41,14 +41,14 @@ func (t *q6KRowsTask) runRows(start, end int) {
 
 var q6KRowsTaskPool = sync.Pool{New: func() any { return new(q6KRowsTask) }}
 
-func dispatchQ6KMatvecRows(aData, bData, cData []byte, x, xsums []float32, aRows, bRows, cRows, cols int, aOut, bOut, cOut []float32) {
+func dispatchQ6KMatvecRows(aData, bData, cData []byte, x, xsums []float32, aRows, bRows, cRows, cols int, aOut, bOut, cOut []float32, quantizeInput bool) {
 	task := q6KRowsTaskPool.Get().(*q6KRowsTask)
 	task.aData, task.bData, task.cData, task.x = aData, bData, cData, x
 	task.xsums = xsums
 	task.aOut, task.bOut, task.cOut = aOut, bOut, cOut
 	task.aRows, task.abRows, task.totalRows = aRows, aRows+bRows, aRows+bRows+cRows
 	task.cols, task.rowBytes = cols, (cols/256)*210
-	if useQ8Activations.Load() {
+	if quantizeInput && useQ8Activations.Load() {
 		q8, scales, lease := acquireQ8(x, cols)
 		task.q8, task.xscale, task.useQ8 = q8, scales, true
 		parallelRowsTask(task.totalRows, task)
@@ -61,13 +61,17 @@ func dispatchQ6KMatvecRows(aData, bData, cData []byte, x, xsums []float32, aRows
 }
 
 func MatvecQ6KInto(data []byte, x []float32, rows, cols int, out *[]float32) {
+	matvecQ6KInto(data, x, rows, cols, out, true)
+}
+
+func matvecQ6KInto(data []byte, x []float32, rows, cols int, out *[]float32, quantizeInput bool) {
 	rowBytes := (cols / 256) * 210
 	ensureLenNoClear(out, rows)
 	if cols > 0 && cols%256 == 0 && len(data) >= rows*rowBytes && len(x) >= cols {
 		scratch := xsumsScratchPool.Get().(*[]float32)
 		xs := fillQ6KXSums16(x, cols, scratch)
 		ScaleF32(xs, 32)
-		dispatchQ6KMatvecRows(data, nil, nil, x, xs, rows, 0, 0, cols, *out, nil, nil)
+		dispatchQ6KMatvecRows(data, nil, nil, x, xs, rows, 0, 0, cols, *out, nil, nil, quantizeInput)
 		*scratch = xs
 		xsumsScratchPool.Put(scratch)
 		return

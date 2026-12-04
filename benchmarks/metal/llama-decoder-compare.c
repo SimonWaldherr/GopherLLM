@@ -11,6 +11,10 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <unistd.h>
+#endif
 
 #include "ggml-backend.h"
 #include "llama.h"
@@ -34,13 +38,33 @@ static uint64_t monotonic_ns(void) {
     return (uint64_t) t.tv_sec * 1000000000u + (uint64_t) t.tv_nsec;
 }
 
-static uint64_t peak_rss(void) {
+static void report_usage(void) {
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage)) fail("getrusage failed");
+    uint64_t rss = (uint64_t) usage.ru_maxrss;
+#ifndef __APPLE__
+    rss *= 1024;
+#endif
+    printf(",\"peak_rss_bytes\":%" PRIu64 ",\"major_faults\":%" PRIu64 ",\"block_input_ops\":%" PRIu64,
+           rss, (uint64_t) usage.ru_majflt, (uint64_t) usage.ru_inblock);
 #ifdef __APPLE__
-    return (uint64_t) usage.ru_maxrss;
-#else
-    return (uint64_t) usage.ru_maxrss * 1024;
+    struct rusage_info_v2 info = {0};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *) &info) == 0) {
+        printf(",\"disk_read_bytes\":%" PRIu64, (uint64_t) info.ri_diskio_bytesread);
+    }
+#elif defined(__linux__)
+    FILE *io = fopen("/proc/self/io", "r");
+    if (io) {
+        char line[128];
+        uint64_t bytes;
+        while (fgets(line, sizeof(line), io)) {
+            if (sscanf(line, "read_bytes: %" SCNu64, &bytes) == 1) {
+                printf(",\"disk_read_bytes\":%" PRIu64, bytes);
+                break;
+            }
+        }
+        fclose(io);
+    }
 #endif
 }
 
@@ -137,11 +161,19 @@ int main(int argc, char **argv) {
         cp.type_k = cp.type_v = GGML_TYPE_F32;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
+    const char *kv_format = getenv("GOPHERLLM_COMPARE_KV_FORMAT");
+    if (kv_format && *kv_format) {
+        if (strcmp(kv_format, "f32") == 0) cp.type_k = cp.type_v = GGML_TYPE_F32;
+        else if (strcmp(kv_format, "f16") == 0) cp.type_k = cp.type_v = GGML_TYPE_F16;
+        else fail("invalid comparison KV format");
+    }
     struct llama_context *ctx = llama_init_from_model(model, cp);
     if (!ctx) fail("could not allocate llama.cpp context");
-    printf("COMPARE_JSON {\"phase\":\"setup\",\"ns\":%" PRIu64 ",\"peak_rss_bytes\":%" PRIu64
-           ",\"key_format\":\"%s\",\"value_format\":\"%s\",\"gpu_layers_requested\":%" PRId32 "}\n",
-            monotonic_ns() - start, peak_rss(), ggml_type_name(cp.type_k), ggml_type_name(cp.type_v), mp.n_gpu_layers);
+    printf("COMPARE_JSON {\"phase\":\"setup\",\"ns\":%" PRIu64
+           ",\"key_format\":\"%s\",\"value_format\":\"%s\",\"gpu_layers_requested\":%" PRId32,
+            monotonic_ns() - start, ggml_type_name(cp.type_k), ggml_type_name(cp.type_v), mp.n_gpu_layers);
+    report_usage();
+    puts("}");
     const struct llama_vocab *vocab = llama_model_get_vocab(model);
     const int32_t vocab_size = llama_vocab_n_tokens(vocab);
     llama_token *tokens = workload(vocab, argv[2], prompt + decode);
@@ -169,8 +201,9 @@ int main(int argc, char **argv) {
         }
         const uint64_t generation = monotonic_ns() - start;
         printf("COMPARE_JSON {\"phase\":\"sample\",\"rep\":%" PRId32 ",\"prefill_ns\":%" PRIu64
-               ",\"decode_ns\":%" PRIu64 ",\"peak_rss_bytes\":%" PRIu64 ",\"predictions\":[",
-                rep, prefill, generation, peak_rss());
+               ",\"decode_ns\":%" PRIu64, rep, prefill, generation);
+        report_usage();
+        fputs(",\"predictions\":[", stdout);
         for (int32_t i = 0; i <= decode; i++) printf("%s%" PRId32, i ? "," : "", predicted[i]);
         puts("]}");
         fflush(stdout);

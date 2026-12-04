@@ -422,9 +422,7 @@ func run() error {
 		}
 		fmt.Fprintln(os.Stderr, "Metal: enabled (selective projection offload)")
 	} else if metalAvailable && cfg.autoTune {
-		// Saying "pass --metal" here would be wrong: --auto is about to decide
-		// it by measurement, and may well turn it on.
-		fmt.Fprintln(os.Stderr, "Metal: available (--auto will measure whether to use it)")
+		fmt.Fprintln(os.Stderr, "Metal: available (backend selection via --auto)")
 	} else if metalAvailable {
 		fmt.Fprintln(os.Stderr, "Metal: available (disabled; pass --metal or --auto to measure)")
 	} else {
@@ -474,10 +472,8 @@ func run() error {
 			fmt.Fprintf(os.Stderr, "Vision: automatically paired %s\n", filepath.Base(paired))
 		}
 	}
-	// Metal is fixed when the weights load, so auto-tuning (which runs against
-	// an already-loaded Runner) cannot reach it. Decide it here instead, by
-	// actually measuring both ways. An explicit --metal is the operator's call
-	// and is never second-guessed.
+	// Select the load-time Metal backend before tuning the loaded runner.
+	// Explicit --metal takes precedence over automatic backend selection.
 	if cfg.autoTune && !cfg.metalExplicit && metalAvailable {
 		base := gopherllm.LoadOptions{PrepareQuantized: cfg.prepareQuant, Prefault: cfg.prefault}
 		probe, cached, probeErr := gopherllm.ProbeMetalOrCached(modelPath, base, 0, cfg.autoTuneRefresh)
@@ -717,7 +713,9 @@ func runAutoTune(runner *gopherllm.Runner, cfg cliConfig) (gopherllm.AutoTuneRes
 		enc.SetIndent("", "  ")
 		return res, true, enc.Encode(res)
 	}
-	if cached {
+	if res.Policy != "" {
+		fmt.Fprintf(os.Stderr, "Auto: %s\n", res.Policy)
+	} else if cached {
 		fmt.Fprintf(os.Stderr, "Auto: reusing tuning measured %s (--auto-refresh re-measures)\n",
 			res.MeasuredAt.Local().Format("2006-01-02 15:04"))
 	} else {
@@ -743,17 +741,25 @@ func printChatStream(r *gopherllm.Runner, options gopherllm.GenerationOptions, s
 		return true
 	}
 	arch := r.Architecture()
-	if arch != "inkling2_loop" && (arch != "ergo" || options.JSONObject) {
+	if options.JSONObject && arch != "inkling2_loop" {
+		return printText
+	}
+	var push func(string, func(bool, string) bool) bool
+	switch arch {
+	case "inkling2_loop":
+		var inkling gopherllm.InklingStreamSplitter
+		push = inkling.Push
+	case "ergo":
+		var ergo gopherllm.ErgoStreamSplitter
+		push = ergo.Push
+	case "qwen4exp":
+		think := gopherllm.NewThinkStreamSplitter(true)
+		push = think.Push
+	default:
 		return printText
 	}
 	if _, buffered := gopherllm.AgenticOptionsForTools(options, skills, nil); buffered {
 		return printText
-	}
-	var inkling gopherllm.InklingStreamSplitter
-	push := inkling.Push
-	if arch == "ergo" {
-		var ergo gopherllm.ErgoStreamSplitter
-		push = ergo.Push
 	}
 	return func(text string) bool {
 		return push(text, func(reasoning bool, content string) bool {

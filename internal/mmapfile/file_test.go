@@ -34,11 +34,21 @@ func TestOpenMmapReadsBytesAndCloses(t *testing.T) {
 			t.Fatal("expected a real OS mapping on this platform, got the read-copy fallback")
 		}
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mapped.IsMapped() && !mapped.SameFile(info) {
+		t.Fatal("mapping did not recognize the original file")
+	}
 	if err := mapped.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if mapped.Len() != 0 {
 		t.Fatalf("len after close = %d, want 0", mapped.Len())
+	}
+	if mapped.SameFile(info) {
+		t.Fatal("closed mapping still reports the original file")
 	}
 	if err := mapped.Close(); err != nil {
 		t.Fatalf("second close: %v", err)

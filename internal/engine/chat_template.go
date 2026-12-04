@@ -33,6 +33,11 @@ func (r *Runner) isStopToken(token uint32) bool {
 	if r.arch == "gpt-oss" {
 		return token == r.tok.EOSID || token == 200002 || token == 200007
 	}
+	if r.arch == qwen4Arch {
+		end, ok := r.tok.SpecialID("<|endoftext|>")
+		turn, hasTurn := r.tok.SpecialID("<|im_end|>")
+		return token == r.tok.EOSID || ok && token == end || hasTurn && token == turn
+	}
 	if r.chatTemplateKind() == "kimi-chat" {
 		// Kimi K2 declares [EOS] as its tokenizer EOS, but its instruct
 		// generation configuration ends an assistant turn with <|im_end|>.
@@ -114,6 +119,9 @@ func (r *Runner) chatTemplateKind() string {
 	}
 	if r.arch == inklingArch {
 		return "inkling"
+	}
+	if r.arch == qwen4Arch {
+		return "qwen4-chat"
 	}
 	if r.arch == "apertus" {
 		if _, ok := r.apertusChatProtocol(); ok {

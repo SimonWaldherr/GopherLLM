@@ -14,9 +14,10 @@ import (
 // on demand instead of being read up front. If mapping fails for a specific
 // file, it falls back to a full os.ReadFile copy, preserving the API.
 type File struct {
-	data   []byte
-	mapped bool
-	addr   uintptr
+	data     []byte
+	mapped   bool
+	addr     uintptr
+	identity os.FileInfo
 }
 
 // The mapping-object and file handles are closed before returning. A view keeps the
@@ -51,7 +52,7 @@ func open(path string, requireMapping bool) (*File, error) {
 			var base unsafe.Pointer
 			*(*uintptr)(unsafe.Pointer(&base)) = addr
 			data := unsafe.Slice((*byte)(base), size)
-			return &File{data: data, mapped: true, addr: addr}, nil
+			return &File{data: data, mapped: true, addr: addr, identity: st}, nil
 		}
 	}
 	if requireMapping {
@@ -68,6 +69,9 @@ func open(path string, requireMapping bool) (*File, error) {
 func (m *File) Bytes() []byte  { return m.data }
 func (m *File) Len() int       { return len(m.data) }
 func (m *File) IsMapped() bool { return m.mapped }
+func (m *File) mappedInfo() os.FileInfo {
+	return m.identity
+}
 func (m *File) Close() error {
 	if len(m.data) == 0 {
 		return nil
@@ -75,6 +79,7 @@ func (m *File) Close() error {
 	m.data = nil
 	if m.mapped {
 		m.mapped = false
+		m.identity = nil
 		addr := m.addr
 		m.addr = 0
 		return syscall.UnmapViewOfFile(addr)

@@ -85,7 +85,10 @@ func (r *Runner) PrepareChatGeneration(messages []ChatMessage, options Generatio
 		}
 	}
 	if data.tokens == nil {
-		data.tokens = r.renderMessages(selected, options.SystemPrompt, options.ActiveTools())
+		data.tokens, err = r.renderChatText(selected, options.SystemPrompt, options.ActiveTools())
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := options.generationContext().Err(); err != nil {
 		return nil, err

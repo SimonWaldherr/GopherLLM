@@ -67,6 +67,7 @@ const (
 	loadedMamba2
 	loadedBERT
 	loadedQwen35
+	loadedQwen4
 	loadedInkling
 )
 
@@ -90,6 +91,7 @@ type Runner struct {
 	mamba2    Mamba2Weights
 	bert      BERTWeights
 	qwen35    Qwen35Weights
+	qwen4     qwen4Weights
 	inkling   inklingWeights
 	// modelMu protects the lifecycle of all CPU/GPU weight storage. The
 	// lock order for resource-consuming work is modelMu, then genLock, then
@@ -258,7 +260,7 @@ func (r *Runner) HasVision() bool {
 // depend on it.
 var supportedArchitectureList = []string{
 	"llama", "llama2", "llama3", "mistral", "mistral3", "mistral4", "ministral", "mixtral",
-	"qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "deepseek2",
+	"qwen2", "qwen2moe", "qwen3", "qwen3moe", "qwen35", "qwen35moe", qwen4Arch, "deepseek2",
 	"kimi_k2", "phi3", "granite", "granitemoe", "exaone", "internlm2", "stablelm",
 	"gpt-oss", "gemma", "gemma2", "gemma3", "gemma4", "nemotron_h", "nemotron_h_moe",
 	"mamba2", "bert", "nomic-bert", inklingArch,
@@ -464,6 +466,16 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 			return nil, err
 		}
 		r.config, r.mamba2, r.kind = config, weights, loadedMamba2
+	case qwen4Arch:
+		if options.VisionProjectorPath != "" || len(options.VisionProjectorBytes) != 0 {
+			return nil, fmt.Errorf("Qwen4 currently supports text inference only")
+		}
+		config, weights, err := loadQwen4(data, gguf, borrowQuantized, options.UseMetal)
+		if err != nil {
+			return nil, fmt.Errorf("Qwen4: %w", err)
+		}
+		r.config, r.qwen4, r.kind = config, weights, loadedQwen4
+		fmt.Fprintf(logw, "Qwen4: %d layers, %d residual streams, %d-token memory budget\n", config.NLayers, weights.streams, config.MaxSeqLen)
 	case "qwen35", "qwen35moe":
 		// Text-only decode and the optional exact-greedy MTP draft head are
 		// implemented and covered by focused graph tests. Keep the remaining
@@ -591,7 +603,12 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 		}
 		return r, LoadInfo{FileSizeBytes: int(modelBytes), LoadTime: time.Since(t0), OutOfCore: options.OutOfCore}, nil
 	}
-	if mmap.IsMapped() {
+	arch, _ := ResolveArchitecture(header)
+	if arch == qwen4Arch && !mmap.IsMapped() {
+		_ = mmap.Close()
+		return nil, LoadInfo{}, fmt.Errorf("Qwen4 requires mapped weights")
+	}
+	if mmap.IsMapped() && arch != qwen4Arch {
 		prefaultMappedModel(mmap.Bytes(), header, options)
 	}
 	// Quantized weights borrow sub-slices of the file buffer instead of
@@ -607,6 +624,13 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 		return nil, LoadInfo{}, err
 	}
 	r.mappedFile = mmap
+	if arch == qwen4Arch && r.qwen4.ple.enabled() && qwen4PLESSDEnabled() {
+		table := indexTensors(header)[qwen4PLETableName]
+		if err := r.qwen4.ple.openSSD(path, int64(header.DataOffset)+int64(table.Offset), mmap); err != nil {
+			_ = r.Close()
+			return nil, LoadInfo{}, err
+		}
+	}
 	r.prepareInklingMetal(options)
 	return r, LoadInfo{FileSizeBytes: mmap.Len(), LoadTime: time.Since(t0), OutOfCore: options.OutOfCore}, nil
 }
@@ -735,6 +759,11 @@ func (r *Runner) releaseMetalWeights() {
 		releaseNemotronHMetalWeights(&r.nemotronH)
 	case loadedMamba2:
 		releaseMamba2MetalWeights(&r.mamba2)
+	case loadedQwen4:
+		if r.workspaceCache != nil && r.workspaceCache.qwen4 != nil {
+			r.workspaceCache.qwen4.device.reset()
+		}
+		r.qwen4.release()
 	case loadedQwen35:
 		releaseQwen35MetalWeights(&r.qwen35)
 	default:
@@ -757,5 +786,6 @@ func (r *Runner) clearWeightContainers() {
 	r.mamba2 = Mamba2Weights{}
 	r.bert = BERTWeights{}
 	r.qwen35 = Qwen35Weights{}
+	r.qwen4 = qwen4Weights{}
 	r.inkling = inklingWeights{}
 }

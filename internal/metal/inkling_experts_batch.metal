@@ -19,9 +19,11 @@ kernel void inkling_router_scores_batch(const device float* weights [[buffer(0)]
     }
     float4 logits(simd_sum(sums.x), simd_sum(sums.y), simd_sum(sums.z), simd_sum(sums.w));
     if (lane == 0) {
-        float4 z = precise::exp(-abs(logits));
-        float4 probabilities = select(z, float4(1), logits >= float4(0)) / (1.0f + z);
-        for (uint i = 0; i < count; ++i) scores[i * p.experts + expert] = probabilities[i];
+        if (!p.raw_logits) {
+            float4 z = precise::exp(-abs(logits));
+            logits = select(z, float4(1), logits >= float4(0)) / (1.0f + z);
+        }
+        for (uint i = 0; i < count; ++i) scores[i * p.experts + expert] = logits[i];
     }
 }
 

@@ -81,6 +81,7 @@ type Qwen35DeltaNetWeights struct {
 	Out        Weight
 	// Prism leaves this rotated matrix's input columns in key-group order.
 	groupedOutput bool
+	sigmoidGate   bool
 }
 
 type Qwen35FFNWeights struct {
@@ -1105,7 +1106,7 @@ func qwen35DeltaNetStep(cfg Config, w Qwen35DeltaNetWeights, state *Qwen35Cache,
 		q:     buf.MambaB, k: buf.MambaC, v: buf.MambaX,
 		alpha: alphaInput, beta: betaInput, a: w.A, dt: w.DTBias,
 		out: buf.MambaY, recall: buf.MambaRecall,
-		norm: w.Norm, gate: gate, eps: cfg.RMSNormEps,
+		norm: w.Norm, gate: gate, eps: cfg.RMSNormEps, sigmoidGate: w.sigmoidGate,
 	}
 	if nHeads >= 8 && headDim >= 64 {
 		parallelChunksTask(nHeads, task)

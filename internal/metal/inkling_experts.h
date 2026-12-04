@@ -16,16 +16,18 @@ typedef struct {
 } GLLMInklingChoice;
 
 typedef struct {
-    id<MTLBuffer> gate_up, down;
+    id<MTLBuffer> gate_up, down, separate_up;
     id<MTLBuffer> gate_up_table, down_table;
     id<MTLComputePipelineState> gate_up_pipeline, down_pipeline; // Borrowed from the process-wide cache.
-    NSUInteger gate_up_offset, down_offset;
+    NSUInteger gate_up_offset, down_offset, separate_up_offset;
     GLLMInklingParams params;
     uint32_t experts;
 } GLLMInklingExperts;
 
 static id<MTLComputePipelineState> gllm_inkling_gate_up = nil;
 static id<MTLComputePipelineState> gllm_inkling_down = nil;
+static id<MTLComputePipelineState> gllm_qwen4_gate_up = nil;
+static id<MTLComputePipelineState> gllm_qwen4_down = nil;
 static id<MTLLibrary> gllm_inkling_library = nil;
 static id<MTLComputePipelineState> gllm_inkling_specialized[2][2][41];
 static id<MTLComputePipelineState> gllm_inkling_reduce = nil;
@@ -134,6 +136,7 @@ static void gllm_metal_release_inkling(void* handle) {
     if (w == NULL) return;
     [w->gate_up release];
     [w->down release];
+    [w->separate_up release];
     [w->gate_up_table release];
     [w->down_table release];
     free(w);
@@ -159,6 +162,40 @@ static void* gllm_metal_new_inkling(const void* gate_up, long gate_up_len, const
         }
         w->gate_up_pipeline = gllm_inkling_expert_pipeline(params->gate_up_type, false, false);
         w->down_pipeline = gllm_inkling_expert_pipeline(params->down_type, true, false);
+        return w;
+    }
+}
+
+static void* gllm_metal_new_qwen4_experts(const void* gate, const void* up, long gate_len,
+        const void* down, long down_len, uint32_t experts, const GLLMInklingParams* params, bool no_copy) {
+    @autoreleasepool {
+        if (gllm_inkling_library == nil || up == NULL) return NULL;
+        @synchronized(gllm_inkling_library) {
+            if (gllm_qwen4_gate_up == nil) {
+                NSError* error = nil;
+                NSString* names[] = {@"qwen4_gate_up", @"qwen4_down"};
+                id<MTLComputePipelineState> states[2] = {nil, nil};
+                for (int i = 0; i < 2; i++) {
+                    id<MTLFunction> fn = [gllm_inkling_library newFunctionWithName:names[i]];
+                    if (fn != nil) states[i] = [gllm_device newComputePipelineStateWithFunction:fn error:&error];
+                    [fn release];
+                    if ([states[i] threadExecutionWidth] != 32 || [states[i] maxTotalThreadsPerThreadgroup] < 128) {
+                        for (int j = 0; j <= i; j++) [states[j] release];
+                        gllm_set_error(@"failed to create Qwen4 expert pipeline", error);
+                        return NULL;
+                    }
+                }
+                gllm_qwen4_gate_up = states[0];
+                gllm_qwen4_down = states[1];
+            }
+        }
+        GLLMInklingExperts* w = gllm_metal_new_inkling(gate, gate_len, down, down_len,
+            NULL, 0, NULL, 0, experts, params, no_copy);
+        if (w == NULL) return NULL;
+        w->separate_up = gllm_metal_new_weight_buffer(up, gate_len, no_copy, &w->separate_up_offset);
+        if (w->separate_up == nil) { gllm_metal_release_inkling(w); return NULL; }
+        w->gate_up_pipeline = gllm_qwen4_gate_up;
+        w->down_pipeline = gllm_qwen4_down;
         return w;
     }
 }
@@ -199,6 +236,7 @@ static void gllm_inkling_encode_expert_reduction(id<MTLComputeCommandEncoder> en
 static void gllm_inkling_encode_packed_experts(id<MTLComputeCommandEncoder> enc, const GLLMInklingExperts* w,
         const GLLMInklingParams* p, id<MTLBuffer> x, NSUInteger x_offset, id<MTLBuffer> choices,
         id<MTLBuffer> hidden, id<MTLBuffer> down, id<MTLBuffer> out, NSUInteger out_offset) {
+    if (w->separate_up != nil) [enc setBuffer:w->separate_up offset:w->separate_up_offset atIndex:6];
     gllm_inkling_encode_projection(enc, w->gate_up_pipeline, w->gate_up, w->gate_up_offset,
         x, x_offset, hidden, choices, w->gate_up_table, p, p->hidden);
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];

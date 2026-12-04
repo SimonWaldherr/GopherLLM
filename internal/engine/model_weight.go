@@ -22,6 +22,7 @@ type Weight struct {
 	Metal     *MetalWeight
 	LittleBit *LittleBitWeight
 	hadamard  *weightHadamard
+	fp32Input bool // Do not requantize CPU activations for this packed weight.
 	// Packed Phonon encoder matrices are consumed by parakeetMatvecBatch.
 	phononProjection *phonon.Tensor
 	// GPU is this tensor's WebGPU-resident copy (Q4_K/Q6_K only), non-nil
@@ -76,7 +77,7 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 		if matvecMetalQ8_0Into(w.Metal, x, w.Rows, w.Cols, out) {
 			return
 		}
-		MatvecQ8_0Into(w.Raw, x, w.Rows, w.Cols, out)
+		matvecQ8_0Into(w.Raw, x, w.Rows, w.Cols, out, !w.fp32Input)
 	case GGMLTypeQ4_0:
 		MatvecQ4_0Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeQ4_1:
@@ -86,7 +87,7 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 		MatvecQ4_1Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeIQ4_NL:
 		matvecIQ4NLInto(w.Raw, x, w.Rows, w.Cols, out)
-	case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+	case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 		matvecIQInto(w, x, out)
 	case GGMLTypeNVFP4:
 		matvecNVFP4Into(w.Raw, x, w.Rows, w.Cols, out)
@@ -112,12 +113,12 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 		if MatvecPreparedQ4KInto(w.Raw, w.Prepared, x, w.Rows, w.Cols, out) {
 			return
 		}
-		MatvecQ4KInto(w.Raw, x, w.Rows, w.Cols, out)
+		matvecQ4KInto(w.Raw, x, w.Rows, w.Cols, out, !w.fp32Input)
 	case GGMLTypeQ5_K:
 		if matvecMetalQ5KInto(w.Metal, x, w.Rows, w.Cols, out) {
 			return
 		}
-		MatvecQ5KInto(w.Raw, x, w.Rows, w.Cols, out)
+		matvecQ5KInto(w.Raw, x, w.Rows, w.Cols, out, !w.fp32Input)
 	case GGMLTypeQ6_K:
 		if matvecMetalQ6KInto(w.Metal, x, w.Rows, w.Cols, out) {
 			return
@@ -128,7 +129,7 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 		if MatvecPreparedQ6KInto(w.Raw, w.Prepared, x, w.Rows, w.Cols, out) {
 			return
 		}
-		MatvecQ6KInto(w.Raw, x, w.Rows, w.Cols, out)
+		matvecQ6KInto(w.Raw, x, w.Rows, w.Cols, out, !w.fp32Input)
 	case GGMLTypeMXFP4:
 		MatvecMXFP4Into(w.Raw, x, w.Rows, w.Cols, out)
 	case GGMLTypeTQ1_0:
@@ -186,7 +187,7 @@ func (w Weight) ArgmaxMatvec(x []float32) (uint32, bool) {
 	if token, ok := w.rawScalarArgmaxMatvec(x); ok {
 		return token, true
 	}
-	if w.Rows <= 0 || w.Cols != len(x) {
+	if w.fp32Input || w.Rows <= 0 || w.Cols != len(x) {
 		return 0, false
 	}
 	switch w.Type {
@@ -572,7 +573,7 @@ func (w Weight) RowInto(row, cols int, out *[]float32) {
 	case GGMLTypeIQ4_NL:
 		rowBytes := cols / iq4NLBlockSize * iq4NLBlockBytes
 		dequantRowIQ4NLInto(w.Raw[row*rowBytes:(row+1)*rowBytes], cols, *out)
-	case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+	case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 		rowBytes, _ := w.Type.DataSize(cols)
 		dequantIQRow(w.Type, w.Raw[row*rowBytes:(row+1)*rowBytes], cols, *out)
 	case GGMLTypeNVFP4:

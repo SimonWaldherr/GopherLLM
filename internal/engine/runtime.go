@@ -104,9 +104,17 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	if err := options.Validate(); err != nil {
 		return GenerationResult{}, err
 	}
+	if r.kind == loadedQwen4 && options.PromptLookupTokens > 0 {
+		return GenerationResult{}, fmt.Errorf("prompt_lookup_tokens is not supported by Qwen4")
+	}
 	mtpDraftTokens, err := r.mtpDraftTokenCount(options)
 	if err != nil {
 		return GenerationResult{}, err
+	}
+	var qwen4Draft *qwen4DraftState
+	if r.kind == loadedQwen4 && mtpDraftTokens > 0 {
+		qwen4Draft = new(qwen4DraftState)
+		mtpDraftTokens = 0 // The legacy workspace and verifier use Qwen3.x state.
 	}
 	if len(messages) == 0 {
 		return GenerationResult{}, fmt.Errorf("no prompt provided")
@@ -168,6 +176,16 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	}
 	cacheLen := generationCacheLen(r.config.MaxSeqLen, len(tokens), options.MaxTokens)
 	cache, buf := r.generationChatWorkspace(cacheLen, mtpDraftTokens > 0)
+	if r.kind == loadedQwen4 {
+		w := &r.qwen4
+		cache.qwen4DeviceDisabled = qwen4Draft != nil || options.MaxTokens <= 1 ||
+			!w.residentContextFits(cacheLen) || !w.resident.admitsRequest()
+		defer func() {
+			if ctx.Err() != nil && cache.qwen4 != nil {
+				cache.qwen4.device.reset()
+			}
+		}()
+	}
 	if r.kind == loadedInkling {
 		defer releaseInklingDecode(cache)
 	}
@@ -395,15 +413,30 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 			if prefillErr != nil {
 				return GenerationResult{}, prefillErr
 			}
+		} else if r.kind == loadedQwen4 && qwen4Draft == nil {
+			var output *[]float32
+			if !greedyFastPath {
+				output = &logits
+			}
+			if err := r.prefillQwen4(ctx, cache, buf, tokens, output); err != nil {
+				return GenerationResult{}, err
+			}
 		} else {
 			for pos := prefillOffset; pos < len(tokens); pos++ {
 				if err := ctx.Err(); err != nil {
 					return GenerationResult{}, err
 				}
+				r.prefetchQwen4Prompt(cache, tokens, pos)
+				if qwen4Draft != nil {
+					qwen4Draft.step(r, tokens[pos], pos)
+				}
 				if pos == len(tokens)-1 && !greedyFastPath {
 					r.forwardTokenInto(cache, buf, tokens[pos], pos, &logits)
 				} else {
 					r.forwardPrefillToken(cache, buf, tokens[pos], pos)
+				}
+				if qwen4Draft != nil {
+					copy(qwen4Draft.pending, buf.qwen4.residual)
 				}
 				if mtpDraftTokens > 0 {
 					qwen35MTPProcess(r.config, r.qwen35.MTP, cache.Qwen35MTP, tokens[pos], buf.XN, pos)
@@ -419,6 +452,9 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 				promptHasGreedyToken = true
 			}
 		}
+	}
+	if r.kind == loadedQwen4 && options.MaxTokens > 1 && ctx.Err() == nil && (!haveInitialNextToken || !r.isStopToken(initialNextToken)) {
+		r.prepareQwen4GPUDecode(cache)
 	}
 	if cacheEligible {
 		ensureLenNoClear(&promptLogits, len(logits))
@@ -478,7 +514,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	lookupWindow := newSpeculativeWindow(options.PromptLookupTokens)
 	var serialPerToken time.Duration
 	var speculation *SpeculationStats
-	if mtpDraftTokens > 0 || options.PromptLookupTokens > 0 {
+	if mtpDraftTokens > 0 || qwen4Draft != nil || options.PromptLookupTokens > 0 {
 		speculation = new(SpeculationStats)
 	}
 	// This runs before the resident-prefix defer: an interrupted speculative
@@ -638,6 +674,23 @@ decode:
 		}
 		if len(generated) >= options.MaxTokens || pos >= cacheLen {
 			break
+		}
+		if qwen4Draft != nil {
+			began := time.Now()
+			qwen4Draft.step(r, token, pos)
+			candidate := qwen4Draft.predict(r, recent, options.Sampler.RepeatPenalty)
+			speculation.DraftTime += time.Since(began)
+			speculation.Blocks++
+			speculation.DraftedTokens++
+			began = time.Now()
+			nextToken = verifyToken(token, false)
+			speculation.VerificationTime += time.Since(began)
+			copy(qwen4Draft.pending, buf.qwen4.residual)
+			if candidate == nextToken {
+				speculation.AcceptedTokens++
+			}
+			haveNextToken = true
+			continue
 		}
 		serialMTPDraftLimit := mtpDraftTokens
 		if (mtpDraftTokens > 0 || options.PromptLookupTokens > 0) && r.canVerifyBlock(cache) {

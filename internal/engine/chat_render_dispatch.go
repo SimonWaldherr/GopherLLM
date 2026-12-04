@@ -6,8 +6,15 @@ import (
 	"strings"
 )
 
+func (r *Runner) renderChatText(messages []ChatMessage, systemPrompt string, tools []ToolDefinition) ([]uint32, error) {
+	if r.arch == qwen4Arch {
+		return r.renderQwen4Messages(messages, systemPrompt, tools)
+	}
+	return r.renderMessages(messages, systemPrompt, tools), nil
+}
+
 // renderMessages renders the conversation (and, if any, the tool listing) into
-// tokens using the active chat template. Mistral, Llama 3.1, and Kimi get
+// tokens using the active chat template. Mistral, Llama 3.1 and Kimi get
 // their native tool conventions; every other template (and gpt-oss, for
 // which tool calling is not yet implemented) uses the generic <tool_call>
 // JSON convention, applied uniformly by flattening tool listings and

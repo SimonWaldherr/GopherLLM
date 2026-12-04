@@ -785,7 +785,7 @@ func sparseMoESharedForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer)
 // projections to share activation quantization and one worker dispatch. Keep
 // accelerated/prepared weights on their original kernels and rounding path.
 func moeSharedGateUpInto(gate, up Weight, x []float32, buf *DecodeBuffer) bool {
-	if gate.GPU != nil || up.GPU != nil || gate.Prepared != nil || up.Prepared != nil ||
+	if gate.fp32Input || up.fp32Input || gate.GPU != nil || up.GPU != nil || gate.Prepared != nil || up.Prepared != nil ||
 		metalWeightUsesDirect(gate.Metal) || metalWeightUsesDirect(up.Metal) {
 		return false
 	}
@@ -830,7 +830,8 @@ func expertMatvec2Into(a, b ExpertWeight, expert int, x []float32, q4Sums *[]flo
 		})
 		return true
 	}
-	if a.Weight.F32 != nil || b.Weight.F32 != nil || a.Weight.Type != b.Weight.Type {
+	if a.Weight.F32 != nil || b.Weight.F32 != nil || a.Weight.Type != b.Weight.Type ||
+		a.Weight.fp32Input || b.Weight.fp32Input {
 		return false
 	}
 	aPlane, okA := expertPlaneWeight(a, expert)
@@ -872,7 +873,7 @@ func expertPlaneWeight(w ExpertWeight, expert int) (Weight, bool) {
 	}
 	// Prepared and Metal descriptors refer to the complete rank-3 tensor's
 	// first plane, so a selected expert must use this raw 2-D view instead.
-	return Weight{Raw: w.Weight.Raw[start : start+planeBytes], Type: w.Weight.Type, Rows: w.Output, Cols: w.Input}, true
+	return Weight{Raw: w.Weight.Raw[start : start+planeBytes], Type: w.Weight.Type, Rows: w.Output, Cols: w.Input, fp32Input: w.Weight.fp32Input}, true
 }
 
 // expertMatvecInto computes one expert plane against x. Quantized GGUF

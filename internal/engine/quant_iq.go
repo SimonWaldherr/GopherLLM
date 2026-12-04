@@ -23,6 +23,8 @@ func iqBlockDecoderFor(typ GGMLType) iqBlockDecoder {
 		return decodeIQ3XXSBlock
 	case GGMLTypeIQ3_S:
 		return decodeIQ3SBlock
+	case GGMLTypeIQ4_XS:
+		return decodeIQ4XSBlock
 	}
 	return nil
 }
@@ -195,10 +197,16 @@ func matvecIQInto(w Weight, x []float32, out *[]float32) {
 }
 
 func dotIQRows(w Weight, x []float32, lo, hi int, out []float32) {
-	decode := iqBlockDecoderFor(w.Type)
 	blockBytes, _ := w.Type.DataSize(iqBlockSize)
 	blocks := w.Cols / iqBlockSize
 	rowBytes := blocks * blockBytes
+	if w.Type == GGMLTypeIQ4_XS {
+		for row := lo; row < hi; row++ {
+			out[row] = dotIQ4XSRow(w.Raw[row*rowBytes:(row+1)*rowBytes], x, w.Cols)
+		}
+		return
+	}
+	decode := iqBlockDecoderFor(w.Type)
 	// Keep the packed matrix in the mapping. Only one block per worker
 	// is decoded at a time, and DotF32 uses the host SIMD when available.
 	var scratch [iqBlockSize]float32

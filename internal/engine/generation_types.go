@@ -214,8 +214,8 @@ type GenerationStats struct {
 	PrefillTime     time.Duration
 	DecodeTime      time.Duration
 	TotalTime       time.Duration
-	// Speculation reports block verification work when drafting is enabled.
-	// Serial fallback leaves Blocks at zero; ordinary generation leaves nil.
+	// Speculation reports drafting and verification work. Ordinary generation
+	// leaves it nil.
 	Speculation *SpeculationStats `json:",omitempty"`
 }
 

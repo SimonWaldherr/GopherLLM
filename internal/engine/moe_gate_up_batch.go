@@ -71,7 +71,7 @@ func (t *expertGateUpTask) runRows(start, end int) {
 			for row := lo; row < hi; row++ {
 				dst[row] = dotNVFP4Row(plane.Raw[row*t.rowBytes:(row+1)*t.rowBytes], t.x, cols)
 			}
-		case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S:
+		case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 			dotIQRows(plane, t.x, lo, hi, dst)
 		}
 	}
@@ -132,10 +132,11 @@ func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, 
 			}
 		}
 	}
-	if !f32 && (kQuant || q8Weight && cols%256 == 0) && useQ8Activations.Load() {
+	quantizeInput := !f32 && !gate.Weight.fp32Input && !up.Weight.fp32Input
+	if quantizeInput && (kQuant || q8Weight && cols%256 == 0) && useQ8Activations.Load() {
 		task.useQ8 = true
 		task.q8, task.scales, lease = acquireQ8(x, cols)
-	} else if !f32 && (q8Weight && useQ8_0Block32(cols) || dtype == GGMLTypeIQ4_NL && useIQ4NLQ8(cols)) {
+	} else if quantizeInput && (q8Weight && useQ8_0Block32(cols) || dtype == GGMLTypeIQ4_NL && useIQ4NLQ8(cols)) {
 		task.useQ8 = true
 		task.q8, task.scales, lease = acquireQ8Block32(x)
 	}

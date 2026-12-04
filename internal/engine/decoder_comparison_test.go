@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/benchmetrics"
 )
 
 // TestDecoderComparison is the GopherLLM side of benchmarks/metal/compare-decoders.py.
@@ -36,6 +38,17 @@ func TestDecoderComparison(t *testing.T) {
 		t.Fatal("prompt and decode exceed comparison context")
 	}
 	setPerformanceThreads(t, threads)
+	switch format := os.Getenv("GOPHERLLM_COMPARE_KV_FORMAT"); format {
+	case "f32":
+		t.Setenv("GOPHERLLM_KV_I8", "0")
+		t.Setenv("GOPHERLLM_KV_F16", "0")
+	case "f16":
+		t.Setenv("GOPHERLLM_KV_I8", "0")
+		t.Setenv("GOPHERLLM_KV_F16", "1")
+	case "":
+	default:
+		t.Fatalf("invalid comparison KV format %q", format)
+	}
 	useMetal := os.Getenv("GOPHERLLM_COMPARE_METAL") == "1"
 	if useMetal && !MetalAvailable() {
 		t.Fatalf("Metal unavailable: %s", MetalError())
@@ -72,12 +85,19 @@ func TestDecoderComparison(t *testing.T) {
 		cache, buf := r.generationWorkspace(contextLen)
 		logits := buf.Logits[:0]
 		predictions := make([]uint32, 1+decode)
+		var beforeHits, beforeMisses uint64
+		if q := cache.qwen4; q != nil {
+			beforeHits, beforeMisses = q.ple.hits, q.ple.misses
+		}
 		started = time.Now()
 		predictions[0], err = comparisonPrefill(r, cache, buf, tokens[:prompt], greedy, &logits)
-		prefill := time.Since(started)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if r.kind == loadedQwen4 {
+			r.prepareQwen4GPUDecode(cache)
+		}
+		prefill := time.Since(started)
 		residentPrefill, residentDecode := 0, 0
 		layerBatched, moeBatched := 0, 0
 		if cache.inkling != nil {
@@ -118,12 +138,31 @@ func TestDecoderComparison(t *testing.T) {
 		elapsed := time.Since(started)
 		releaseInklingDecode(cache)
 		releaseTransientMetalCache(buf, cache, r.workspaceCache)
-		comparisonRecord(t, map[string]any{
+		record := map[string]any{
 			"phase": "sample", "rep": rep, "prefill_ns": prefill.Nanoseconds(), "decode_ns": elapsed.Nanoseconds(),
 			"predictions": predictions, "cpu_kv_bytes": kvCacheStorageBytes(cache), "kv_format": [...]string{"f32", "f16", "q8_0"}[cache.kvFormat()],
 			"inkling_resident_prefill_tokens": residentPrefill, "inkling_resident_decode_tokens": residentDecode,
 			"inkling_layer_batched_tokens": layerBatched, "inkling_moe_batched_tokens": moeBatched,
-		})
+		}
+		if q := cache.qwen4; q != nil {
+			record["qwen4_resident_decode_tokens"] = q.device.count()
+			q.device.benchmarkStats(record)
+			if useMetal && os.Getenv("GOPHERLLM_QWEN4_RESIDENT") == "1" && q.device.count() != decode {
+				t.Errorf("Qwen4 resident decoder ran %d of %d decode steps", q.device.count(), decode)
+			}
+			if r.qwen4.qsa.CacheF16 {
+				record["kv_format"] = "f16"
+			}
+			record["qwen4_recurrent_bytes"] = q.delta.bytes()
+			if r.qwen4.ple.enabled() {
+				hits, misses := q.ple.hits-beforeHits, q.ple.misses-beforeMisses
+				record["qwen4_ple_hits"], record["qwen4_ple_misses"] = hits, misses
+				if hits+misses != 0 {
+					record["qwen4_ple_hit_rate"] = float64(hits) / float64(hits+misses)
+				}
+			}
+		}
+		comparisonRecord(t, record)
 	}
 }
 
@@ -139,10 +178,13 @@ func comparisonPrefill(r *Runner, cache *KVCache, buf *DecodeBuffer, tokens []ui
 		err = r.prefillQwen35At(ctx, cache, buf, tokens, 0, output)
 	case r.kind == loadedInkling:
 		err = r.prefillInklingAt(ctx, cache, buf, tokens, 0, output)
+	case r.kind == loadedQwen4:
+		err = r.prefillQwen4(ctx, cache, buf, tokens, output)
 	case r.canBatchPrefill() || r.canBatchNativeGemma4():
 		err = r.prefillBatchedAt(ctx, cache, buf, tokens, 0, output)
 	default:
 		for pos, token := range tokens {
+			r.prefetchQwen4Prompt(cache, tokens, pos)
 			if pos == len(tokens)-1 && !greedy {
 				r.forwardTokenInto(cache, buf, token, pos, logits)
 			} else {
@@ -182,6 +224,11 @@ func comparisonRecord(t *testing.T, record map[string]any) {
 		rss *= 1024
 	}
 	record["peak_rss_bytes"] = rss
+	record["major_faults"] = usage.Majflt
+	record["block_input_ops"] = usage.Inblock
+	if bytes, ok := benchmetrics.DiskReadBytes(); ok {
+		record["disk_read_bytes"] = bytes
+	}
 	data, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)

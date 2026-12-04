@@ -127,7 +127,7 @@ func MatvecQ6K2Into(aData []byte, aRows, aCols int, bData []byte, bRows, bCols i
 	scratch := xsumsScratchPool.Get().(*[]float32)
 	xs := fillQ6KXSums16(x, aCols, scratch)
 	ScaleF32(xs, 32)
-	dispatchQ6KMatvecRows(aData, bData, nil, x, xs, aRows, bRows, 0, aCols, *aOut, *bOut, nil)
+	dispatchQ6KMatvecRows(aData, bData, nil, x, xs, aRows, bRows, 0, aCols, *aOut, *bOut, nil, true)
 	*scratch = xs
 	xsumsScratchPool.Put(scratch)
 	return true
@@ -147,7 +147,7 @@ func MatvecQ6K3Into(aData []byte, aRows, aCols int, bData []byte, bRows, bCols i
 	scratch := xsumsScratchPool.Get().(*[]float32)
 	xs := fillQ6KXSums16(x, aCols, scratch)
 	ScaleF32(xs, 32)
-	dispatchQ6KMatvecRows(aData, bData, cData, x, xs, aRows, bRows, cRows, aCols, *aOut, *bOut, *cOut)
+	dispatchQ6KMatvecRows(aData, bData, cData, x, xs, aRows, bRows, cRows, aCols, *aOut, *bOut, *cOut, true)
 	*scratch = xs
 	xsumsScratchPool.Put(scratch)
 	return true

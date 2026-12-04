@@ -1543,10 +1543,25 @@ static void gllm_metal_release_weight(void* handle) {
 #include "inkling_experts.h"
 #include "inkling_graph_moe.h"
 #include "bf16_head.h"
+#include "qwen4_ple.h"
 #include "inkling_attention.h"
 #include "inkling_graph.h"
+#include "qwen4_delta.h"
+#include "qwen4_hc.h"
+#include "qwen4_head.h"
+#include "qwen4_qsa.h"
+#include "qwen4_graph.h"
 #include "decode.h"
 #include "geglu.h"
+
+static bool gllm_qwen4_residency_available(void) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+	if (@available(macOS 15.0, *)) {
+		return gllm_metal_available() && [gllm_device hasUnifiedMemory];
+	}
+#endif
+	return false;
+}
 
 // gllm_metal_ensure_batch_qkv_buffers sizes the shared workspace for a fused
 // Q/K/V prefill projection: one input slab (the post-attention-norm hidden
@@ -1800,6 +1815,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -1960,6 +1976,34 @@ func PrepareInklingExperts(banks InklingExpertBanks, noCopy bool) *InklingExpert
 	return w
 }
 
+// PrepareQwen4Experts uses independent IQ4_XS gate and up tensors and the
+// model's packed down tensor. The same routed scratch and reduction are shared
+// with the adjacent expert backend. Borrowed weights stay file-backed.
+func PrepareQwen4Experts(gate, up, down []byte, downType uint32, dim, hidden, experts int, noCopy bool) *InklingExperts {
+	if dim <= 0 || dim > 16384 || hidden <= 0 || hidden > 32768 || experts <= 0 || experts > 4096 || downType != 12 {
+		return nil
+	}
+	gateRows := hidden * experts
+	gate = quantizedWeightData(gate, gateRows, dim, 256, 136)
+	up = quantizedWeightData(up, gateRows, dim, 256, 136)
+	down = quantizedWeightData(down, dim*experts, hidden, 256, 144)
+	if len(gate) == 0 || len(up) == 0 || len(down) == 0 || !inklingExpertsInit() {
+		return nil
+	}
+	p := C.GLLMInklingParams{
+		dim: C.uint32_t(dim), hidden: C.uint32_t(hidden),
+		gate_up_row_bytes: C.uint32_t(dim / 256 * 136), down_row_bytes: C.uint32_t(hidden / 256 * 144),
+	}
+	ptr := C.gllm_metal_new_qwen4_experts(unsafe.Pointer(&gate[0]), unsafe.Pointer(&up[0]), C.long(len(gate)),
+		unsafe.Pointer(&down[0]), C.long(len(down)), C.uint32_t(experts), &p, C.bool(noCopy))
+	if ptr == nil {
+		return nil
+	}
+	w := &InklingExperts{ptr: ptr, dim: dim, hidden: hidden, experts: experts}
+	runtime.SetFinalizer(w, ReleaseInklingExperts)
+	return w
+}
+
 func ReleaseInklingExperts(w *InklingExperts) {
 	if w == nil || w.ptr == nil {
 		return
@@ -2006,6 +2050,392 @@ func MatvecInklingExperts(w *InklingExperts, x []float32, batch, expertsUsed int
 		(*C.float)(unsafe.Pointer(&out[0])))
 	runtime.KeepAlive(w)
 	return bool(ok)
+}
+
+// MatvecQwen4RoutedExperts exercises the resident router and expert encoder.
+func MatvecQwen4RoutedExperts(w *InklingExperts, router, in []float32, batch, topK int, scale float32, out []float32) bool {
+	if !w.CanBatch(batch, topK) || topK > w.experts || len(router) != w.dim*w.experts || len(in) != w.dim*batch || len(out) < len(in) {
+		return false
+	}
+	ok := C.gllm_qwen4_routed_expert_matvec(w.ptr, floatPtr(router), C.uint32_t(topK), C.float(scale), floatPtr(in), C.uint32_t(batch), floatPtr(out))
+	runtime.KeepAlive(w)
+	return bool(ok)
+}
+
+//go:embed qwen4_delta.metal
+var qwen4DeltaSource string
+
+var qwen4DeltaInit = sync.OnceValue(func() bool {
+	source := C.CString(qwen4DeltaSource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_qwen4_delta_init(source))
+})
+
+type Qwen4Delta struct {
+	ptr             unsafe.Pointer
+	channels, heads int
+}
+
+func PrepareQwen4Delta(conv, a, dt, norm []float32, heads, groups int, eps float32) *Qwen4Delta {
+	if heads <= 0 || heads > 256 || groups <= 0 || heads%groups != 0 || !(eps > 0) || math.IsInf(float64(eps), 0) {
+		return nil
+	}
+	channels := 128 * (heads + 2*groups)
+	if len(conv) != 4*channels || len(a) != heads || len(dt) != heads || len(norm) != 128 || !qwen4DeltaInit() {
+		return nil
+	}
+	ptr := C.gllm_qwen4_delta_new(floatPtr(conv), floatPtr(a), floatPtr(dt), floatPtr(norm), C.uint32_t(heads), C.uint32_t(groups), C.float(eps))
+	if ptr == nil {
+		return nil
+	}
+	w := &Qwen4Delta{ptr: ptr, channels: channels, heads: heads}
+	runtime.SetFinalizer(w, ReleaseQwen4Delta)
+	return w
+}
+
+func ReleaseQwen4Delta(w *Qwen4Delta) {
+	if w != nil && w.ptr != nil {
+		C.gllm_qwen4_delta_release(w.ptr)
+		w.ptr = nil
+		runtime.SetFinalizer(w, nil)
+	}
+}
+
+func Qwen4DeltaStep(w *Qwen4Delta, qkv, gate, alpha, beta, out []float32) (time.Duration, bool) {
+	if w == nil || w.ptr == nil || len(qkv) != w.channels || len(gate) != 128*w.heads || len(out) != len(gate) || len(alpha) != w.heads || len(beta) != w.heads {
+		return 0, false
+	}
+	var elapsed C.double
+	ok := C.gllm_qwen4_delta_step(w.ptr, floatPtr(qkv), floatPtr(gate), floatPtr(alpha), floatPtr(beta), floatPtr(out), &elapsed)
+	runtime.KeepAlive(w)
+	return time.Duration(float64(elapsed) * float64(time.Second)), bool(ok)
+}
+
+func ReadQwen4DeltaState(w *Qwen4Delta, conv, state []float32) bool {
+	if w == nil || w.ptr == nil || len(conv) != 3*w.channels || len(state) != 128*128*w.heads {
+		return false
+	}
+	ok := C.gllm_qwen4_delta_state(w.ptr, floatPtr(conv), floatPtr(state))
+	runtime.KeepAlive(w)
+	return bool(ok)
+}
+
+//go:embed qwen4_ple.metal
+var qwen4PLESource string
+
+var qwen4PLEInit = sync.OnceValue(func() bool {
+	source := C.CString(qwen4PLESource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_qwen4_ple_init(source))
+})
+
+type Qwen4PLE struct {
+	ptr                unsafe.Pointer
+	key, value         *Weight
+	dim, streams, ring int
+}
+
+func NewQwen4PLE(dim, streams, kernel, dilation int, eps float32, normKey, normQuery, normConv, conv []float32, key, value *Weight) *Qwen4PLE {
+	if dim <= 0 || dim > 8192 || streams <= 0 || streams > 16 || kernel <= 0 || kernel > 16 ||
+		dilation <= 0 || dilation > 16 || key == nil || value == nil || !(eps > 0) || math.IsInf(float64(eps), 0) {
+		return nil
+	}
+	wide := dim * streams
+	if len(normKey) != wide || len(normQuery) != wide || len(normConv) != wide || len(conv) != wide*kernel || !qwen4PLEInit() {
+		return nil
+	}
+	ptr := C.gllm_qwen4_ple_new_handle(key.ptr, value.ptr, C.uint32_t(dim), C.uint32_t(streams), C.uint32_t(kernel), C.uint32_t(dilation),
+		C.float(eps), floatPtr(normKey), floatPtr(normQuery), floatPtr(normConv), floatPtr(conv))
+	if ptr == nil {
+		return nil
+	}
+	return &Qwen4PLE{ptr: ptr, key: key, value: value, dim: dim, streams: streams, ring: (kernel - 1) * dilation * wide}
+}
+
+func (h *Qwen4PLE) Close() {
+	if h != nil && h.ptr != nil {
+		C.gllm_qwen4_ple_release(h.ptr)
+		h.ptr = nil
+		h.key, h.value = nil, nil
+	}
+}
+
+func (h *Qwen4PLE) Run(embeddings, rows []float32, start int, prefix []float32) bool {
+	if h == nil || h.ptr == nil || start < 0 || uint64(start) > math.MaxUint32 || len(embeddings) == 0 ||
+		len(embeddings)%h.dim != 0 || (start != 0 || len(prefix) != 0) && len(prefix) != h.ring {
+		return false
+	}
+	count := len(embeddings) / h.dim
+	if uint64(start)+uint64(count) > math.MaxUint32 || len(rows)%(h.dim*h.streams) != 0 || len(rows)/(h.dim*h.streams) != count {
+		return false
+	}
+	ok := C.gllm_qwen4_ple_run(h.ptr, floatPtr(embeddings), floatPtr(rows), C.uint32_t(count), C.uint32_t(start), floatPtr(prefix))
+	runtime.KeepAlive(h)
+	return bool(ok)
+}
+
+//go:embed qwen4_hc.metal
+var qwen4HCSource string
+
+var qwen4HCInit = sync.OnceValue(func() bool {
+	source := C.CString(qwen4HCSource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_qwen4_hc_init(source))
+})
+
+//go:embed qwen4_head.metal
+var qwen4HeadSource string
+
+var qwen4HeadInit = sync.OnceValue(func() bool {
+	source := C.CString(qwen4HeadSource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_qwen4_head_init(source))
+})
+
+func Qwen4HeadProject(w *Weight, x, out []float32, candidate bool) (float64, bool) {
+	if w == nil || w.ptr == nil || len(x) != 2048 || w.cols != len(x) || len(out) != w.rows || !qwen4HeadInit() {
+		return 0, false
+	}
+	var seconds C.double
+	ok := C.gllm_qwen4_head_project(w.ptr, floatPtr(x), floatPtr(out), C.bool(candidate), &seconds)
+	runtime.KeepAlive(w)
+	return float64(seconds), bool(ok)
+}
+
+type Qwen4HC struct {
+	ptr          unsafe.Pointer
+	down, up     *Weight
+	dim, streams int
+}
+
+func NewQwen4HC(dim, streams int, eps float32, gamma []float32, down, up *Weight, upType uint32) *Qwen4HC {
+	if dim <= 0 || streams <= 0 || streams > 16 || dim > math.MaxInt32/streams || len(gamma) != dim*streams ||
+		down == nil || up == nil || !qwen4HCInit() {
+		return nil
+	}
+	ptr := C.gllm_qwen4_hc_new(down.ptr, up.ptr, C.uint32_t(upType), C.uint32_t(dim), C.uint32_t(streams), C.float(eps), floatPtr(gamma))
+	if ptr == nil {
+		return nil
+	}
+	return &Qwen4HC{ptr: ptr, down: down, up: up, dim: dim, streams: streams}
+}
+
+func (h *Qwen4HC) Step(residual, mixed, update []float32) (float64, bool) {
+	if h == nil || h.ptr == nil || len(residual) != h.dim*h.streams || len(mixed) != h.dim || len(update) != 0 && len(update) != h.dim {
+		return 0, false
+	}
+	var seconds C.double
+	ok := C.gllm_qwen4_hc_step(h.ptr, floatPtr(residual), floatPtr(mixed), floatPtr(update), &seconds)
+	runtime.KeepAlive(h)
+	return float64(seconds), bool(ok)
+}
+
+func (h *Qwen4HC) Close() {
+	if h != nil && h.ptr != nil {
+		C.gllm_qwen4_hc_release(h.ptr)
+		h.ptr = nil
+		h.down, h.up = nil, nil
+	}
+}
+
+//go:embed qwen4_qsa.metal
+var qwen4AttentionSource string
+
+var qwen4AttentionInit = sync.OnceValue(func() bool {
+	source := C.CString(qwen4AttentionSource)
+	defer C.free(unsafe.Pointer(source))
+	return bool(C.gllm_qwen4_attention_init(source))
+})
+
+// Qwen4Attention uses the dense path while every QSA index block is visible.
+// The cache holds position-major K and V rows. Only its final row is written.
+func Qwen4Attention(heads, kvHeads, width int, epsilon, scale float32, q, k, v, cache, norm, rope, out []float32) bool {
+	if heads <= 0 || heads > 64 || kvHeads <= 0 || heads%kvHeads != 0 || width < 4 || width > 256 || width%4 != 0 ||
+		len(q) != 2*heads*width || len(k) != kvHeads*width || len(v) != len(k) || len(cache)%(2*len(k)) != 0 ||
+		len(norm) != 2*width || len(rope) > width || len(rope)%2 != 0 || len(out) != heads*width {
+		return false
+	}
+	positions := len(cache) / (2 * len(k))
+	if positions < 1 || positions > 2048 || !(epsilon > 0) || !(scale > 0) || !qwen4AttentionInit() {
+		return false
+	}
+	p := C.GLLMQwen4Attention{heads: C.uint32_t(heads), kv_heads: C.uint32_t(kvHeads), width: C.uint32_t(width),
+		positions: C.uint32_t(positions), rope_pairs: C.uint32_t(len(rope) / 2), epsilon: C.float(epsilon), scale: C.float(scale)}
+	if len(rope) == 0 {
+		rope = []float32{1, 0}
+	}
+	return bool(C.gllm_qwen4_attention_run(&p, floatPtr(q), floatPtr(k), floatPtr(v), floatPtr(cache), floatPtr(norm), floatPtr(rope), floatPtr(out)))
+}
+
+// Qwen4GraphConfig describes the published fused layout. The graph covers
+// dense visibility up to the point where QSA starts pruning old blocks.
+type Qwen4GraphConfig struct {
+	Dim, Streams, Rank, Layers, RecurrentSlots, AttentionSlots  int
+	Heads, KVHeads, HeadDim, RopePairs, DeltaHeads, DeltaGroups int
+	Epsilon, QSAScale                                           float32
+	PLELayer                                                    int
+}
+
+type Qwen4GraphWeight struct {
+	Weight *Weight
+	Type   uint32
+}
+
+type Qwen4Graph struct {
+	ptr            unsafe.Pointer
+	cfg            Qwen4GraphConfig
+	vocab, pleRing int
+}
+
+func NewQwen4Graph(cfg Qwen4GraphConfig, headDown, headUp Qwen4GraphWeight, gamma []float32, output Qwen4GraphWeight, ple *Qwen4PLE) *Qwen4Graph {
+	if cfg.Dim <= 0 || cfg.Dim > 8192 || cfg.Streams <= 0 || cfg.Streams > 16 || len(gamma) != cfg.Dim*cfg.Streams ||
+		headDown.Weight == nil || headUp.Weight == nil || output.Weight == nil || !inklingGraphInit() ||
+		!qwen4HCInit() || !qwen4DeltaInit() || !qwen4AttentionInit() || !bool(C.gllm_qwen4_graph_init()) {
+		return nil
+	}
+	if output.Type == 14 && output.Weight.cols == 2048 {
+		qwen4HeadInit()
+	}
+	p := C.GLLMQwen4GraphConfig{
+		dim: C.uint32_t(cfg.Dim), streams: C.uint32_t(cfg.Streams), rank: C.uint32_t(cfg.Rank), layers: C.uint32_t(cfg.Layers),
+		recurrent_slots: C.uint32_t(cfg.RecurrentSlots), attention_slots: C.uint32_t(cfg.AttentionSlots),
+		heads: C.uint32_t(cfg.Heads), kv_heads: C.uint32_t(cfg.KVHeads), head_dim: C.uint32_t(cfg.HeadDim), rope_pairs: C.uint32_t(cfg.RopePairs),
+		delta_heads: C.uint32_t(cfg.DeltaHeads), delta_groups: C.uint32_t(cfg.DeltaGroups), epsilon: C.float(cfg.Epsilon),
+		qsa_scale: C.float(cfg.QSAScale), ple_layer: C.int32_t(cfg.PLELayer),
+	}
+	var plePtr unsafe.Pointer
+	var pleRing int
+	if ple != nil {
+		plePtr, pleRing = ple.ptr, ple.ring
+	}
+	ptr := C.gllm_qwen4_graph_new(&p, headDown.Weight.ptr, headUp.Weight.ptr, C.uint32_t(headUp.Type), floatPtr(gamma), output.Weight.ptr, C.uint32_t(output.Type), plePtr)
+	if ptr == nil {
+		return nil
+	}
+	return &Qwen4Graph{ptr: ptr, cfg: cfg, vocab: output.Weight.rows, pleRing: pleRing}
+}
+
+func (g *Qwen4Graph) SetLayer(i int, recurrent bool, slot int, weights [12]Qwen4GraphWeight, normals, constants []float32, bank *InklingExperts,
+	router []float32, routerBorrow bool, topK int, routeScale float32) bool {
+	if g == nil || g.ptr == nil || i < 0 || i >= g.cfg.Layers || slot < 0 || bank == nil || len(normals) != 2*g.cfg.Dim*g.cfg.Streams || len(router) != bank.dim*bank.experts {
+		return false
+	}
+	expectedConstants := 2 * g.cfg.HeadDim
+	if recurrent {
+		expectedConstants = 4*128*(g.cfg.DeltaHeads+2*g.cfg.DeltaGroups) + 2*g.cfg.DeltaHeads + 128
+	}
+	if len(constants) != expectedConstants || topK <= 0 || topK > bank.experts {
+		return false
+	}
+	var ptrs [12]unsafe.Pointer
+	var types [12]C.uint32_t
+	for j, w := range weights {
+		if w.Weight != nil {
+			ptrs[j], types[j] = w.Weight.ptr, C.uint32_t(w.Type)
+		}
+	}
+	ok := C.gllm_qwen4_graph_layer(g.ptr, C.uint32_t(i), C.bool(recurrent), C.uint32_t(slot), &ptrs[0], &types[0], floatPtr(normals), floatPtr(constants),
+		bank.ptr, floatPtr(router), C.bool(routerBorrow), C.uint32_t(topK), C.float(routeScale))
+	runtime.KeepAlive(weights)
+	runtime.KeepAlive(bank)
+	return bool(ok)
+}
+
+func (g *Qwen4Graph) Close() {
+	if g != nil && g.ptr != nil {
+		C.gllm_qwen4_graph_release(g.ptr)
+		g.ptr = nil
+	}
+}
+
+type Qwen4GraphState struct {
+	ptr      unsafe.Pointer
+	graph    *Qwen4Graph
+	capacity int
+}
+
+type Qwen4GraphStats struct {
+	EncodeMS, WaitMS, GPUMS, ResidencySetupMS float64
+	ResidencyBytes                            uint64
+	Steps                                     int
+}
+
+func (s *Qwen4GraphState) Stats() Qwen4GraphStats {
+	var result Qwen4GraphStats
+	var c C.GLLMQwen4GraphStats
+	if s == nil || s.ptr == nil || !bool(C.gllm_qwen4_graph_stats(s.ptr, &c)) {
+		return result
+	}
+	return Qwen4GraphStats{EncodeMS: float64(c.encode_ms), WaitMS: float64(c.wait_ms), GPUMS: float64(c.gpu_ms),
+		ResidencySetupMS: float64(c.residency_setup_ms), ResidencyBytes: uint64(c.residency_bytes), Steps: int(c.steps)}
+}
+
+func (g *Qwen4Graph) NewState(capacity int) *Qwen4GraphState {
+	if g == nil || g.ptr == nil || capacity <= 0 || capacity > 2048 {
+		return nil
+	}
+	ptr := C.gllm_qwen4_graph_state_new(g.ptr, C.uint32_t(capacity))
+	if ptr == nil {
+		return nil
+	}
+	return &Qwen4GraphState{ptr: ptr, graph: g, capacity: capacity}
+}
+
+func (s *Qwen4GraphState) Close() {
+	if s != nil && s.ptr != nil {
+		C.gllm_qwen4_graph_state_release(s.ptr)
+		s.ptr = nil
+	}
+}
+
+func (s *Qwen4GraphState) Rewind() bool {
+	return s != nil && s.ptr != nil && bool(C.gllm_qwen4_graph_state_rewind(s.ptr))
+}
+
+func (s *Qwen4GraphState) RefreshResidency() bool {
+	return s != nil && s.ptr != nil && bool(C.gllm_qwen4_graph_refresh_residency(s.ptr))
+}
+
+func (s *Qwen4GraphState) UploadDelta(conv, state []float32) bool {
+	c := s.graph.cfg
+	if s.ptr == nil || len(conv) != 3*128*(c.DeltaHeads+2*c.DeltaGroups)*c.RecurrentSlots || len(state) != 128*128*c.DeltaHeads*c.RecurrentSlots {
+		return false
+	}
+	return bool(C.gllm_qwen4_graph_upload_delta(s.ptr, floatPtr(conv), floatPtr(state)))
+}
+
+func (s *Qwen4GraphState) UploadAttention(slot, position int, kv []float32) bool {
+	c := s.graph.cfg
+	width := 2 * c.KVHeads * c.HeadDim
+	if s.ptr == nil || slot < 0 || slot >= c.AttentionSlots || position < 0 || position >= s.capacity || len(kv)%width != 0 || len(kv)/width > s.capacity-position {
+		return false
+	}
+	return bool(C.gllm_qwen4_graph_upload_attention(s.ptr, C.uint32_t(slot), C.uint32_t(position), C.uint32_t(len(kv)/width), floatPtr(kv)))
+}
+
+func (s *Qwen4GraphState) UploadPLE(conv []float32) bool {
+	if s.ptr == nil || s.graph.pleRing == 0 || len(conv) != s.graph.pleRing {
+		return false
+	}
+	return bool(C.gllm_qwen4_graph_upload_ple(s.ptr, floatPtr(conv)))
+}
+
+func (s *Qwen4GraphState) SetPosition(pos int) bool {
+	return s.ptr != nil && pos >= 0 && pos < s.capacity && bool(C.gllm_qwen4_graph_position(s.ptr, C.uint32_t(pos)))
+}
+
+func (s *Qwen4GraphState) Step(pos int, embedding, pleEmbedding, rope []float32, recent []uint32, repeatPenalty float32, logits []float32) (uint32, bool) {
+	g := s.graph
+	if s.ptr == nil || pos < 0 || pos >= s.capacity || len(embedding) != g.cfg.Dim || len(rope) != 2*g.cfg.RopePairs ||
+		g.cfg.PLELayer >= 0 && len(pleEmbedding) != g.cfg.Dim || len(logits) != 0 && len(logits) != g.vocab {
+		return 0, false
+	}
+	recent = recent[max(0, len(recent)-int(C.GLLM_REPEAT_WINDOW)):]
+	var id C.uint32_t
+	ok := C.gllm_qwen4_graph_step(g.ptr, s.ptr, C.uint32_t(pos), floatPtr(embedding), floatPtr(pleEmbedding), floatPtr(rope),
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(recent))), C.uint32_t(len(recent)), C.float(repeatPenalty), &id, floatPtr(logits))
+	runtime.KeepAlive(s)
+	return uint32(id), bool(ok)
 }
 
 //go:embed inkling_graph.metal
@@ -2106,7 +2536,7 @@ func NewInklingGraph(cfg InklingGraphConfig, head *Weight, headType uint32, fina
 		hidden: C.uint32_t(cfg.Hidden), experts: C.uint32_t(cfg.Experts), top_k: C.uint32_t(cfg.TopK),
 		vocab: C.uint32_t(cfg.Vocab), epsilon: C.float(cfg.Epsilon), qk_clip: C.float(cfg.QKClip), rel_clip: C.float(cfg.RelClip),
 	}
-	ptr := C.gllm_ig_new(&p, head.ptr, C.uint32_t(headType), inklingFloatPtr(finalWeights))
+	ptr := C.gllm_ig_new(&p, head.ptr, C.uint32_t(headType), floatPtr(finalWeights))
 	if ptr == nil {
 		return nil
 	}
@@ -2115,7 +2545,7 @@ func NewInklingGraph(cfg InklingGraphConfig, head *Weight, headType uint32, fina
 	return g
 }
 
-func inklingFloatPtr(v []float32) *C.float {
+func floatPtr(v []float32) *C.float {
 	if len(v) == 0 {
 		return nil
 	}
@@ -2179,9 +2609,9 @@ func (g *InklingGraph) SetLayer(index int, layer InklingGraphLayer) bool {
 	}
 	ok := C.gllm_ig_layer(g.ptr, C.uint32_t(index), &matrices[0],
 		(*C.uint32_t)(unsafe.Pointer(&layer.MatrixTypes[0])), &controls[0],
-		C.bool(layer.Local), C.uint32_t(layer.Extent), inklingFloatPtr(layer.Vectors), C.size_t(len(layer.Vectors)),
-		(*C.uint32_t)(unsafe.Pointer(&layer.Offsets[0])), layer.Experts.ptr, inklingFloatPtr(layer.Router),
-		inklingFloatPtr(layer.Correction), inklingFloatPtr(layer.GateScale), inklingFloatPtr(layer.DownScale), C.float(layer.Scale))
+		C.bool(layer.Local), C.uint32_t(layer.Extent), floatPtr(layer.Vectors), C.size_t(len(layer.Vectors)),
+		(*C.uint32_t)(unsafe.Pointer(&layer.Offsets[0])), layer.Experts.ptr, floatPtr(layer.Router),
+		floatPtr(layer.Correction), floatPtr(layer.GateScale), floatPtr(layer.DownScale), C.float(layer.Scale))
 	if !bool(ok) {
 		return false
 	}
@@ -2227,8 +2657,8 @@ func (s *InklingGraphState) Upload(visit int, key, value, conv []float32) bool {
 	if len(key)%width != 0 || len(key)/width > math.MaxInt32 || len(conv) > math.MaxInt32 {
 		return false
 	}
-	ok := C.gllm_ig_upload(s.ptr, C.uint32_t(visit), inklingFloatPtr(key), inklingFloatPtr(value), C.uint32_t(len(key)/width),
-		inklingFloatPtr(conv), C.uint32_t(len(conv)))
+	ok := C.gllm_ig_upload(s.ptr, C.uint32_t(visit), floatPtr(key), floatPtr(value), C.uint32_t(len(key)/width),
+		floatPtr(conv), C.uint32_t(len(conv)))
 	runtime.KeepAlive(s)
 	return bool(ok)
 }
@@ -2237,7 +2667,7 @@ func (s *InklingGraphState) Step(pos int, tau float32, embedding, logits []float
 	if s == nil || s.ptr == nil || s.g.ptr == nil || pos < 0 || pos > math.MaxInt32 || len(embedding) != s.g.cfg.Dim || len(logits) < s.g.cfg.Vocab {
 		return false
 	}
-	ok := C.gllm_ig_step(s.g.ptr, s.ptr, C.uint32_t(pos), C.float(tau), inklingFloatPtr(embedding), inklingFloatPtr(logits))
+	ok := C.gllm_ig_step(s.g.ptr, s.ptr, C.uint32_t(pos), C.float(tau), floatPtr(embedding), floatPtr(logits))
 	runtime.KeepAlive(s)
 	return bool(ok)
 }
@@ -2263,8 +2693,8 @@ func (s *InklingGraphState) Prefill(pos int, taus, embeddings, logits, hidden []
 		(len(logits) != 0 && len(logits) < s.g.cfg.Vocab) || (len(hidden) != 0 && len(hidden) < s.g.cfg.Dim) {
 		return false
 	}
-	ok := C.gllm_ig_prefill(s.g.ptr, s.ptr, C.uint32_t(pos), C.uint32_t(count), inklingFloatPtr(taus),
-		inklingFloatPtr(embeddings), inklingFloatPtr(logits), inklingFloatPtr(hidden))
+	ok := C.gllm_ig_prefill(s.g.ptr, s.ptr, C.uint32_t(pos), C.uint32_t(count), floatPtr(taus),
+		floatPtr(embeddings), floatPtr(logits), floatPtr(hidden))
 	runtime.KeepAlive(s)
 	return bool(ok)
 }
@@ -2689,6 +3119,12 @@ func PrepareQ4K(data []byte, rows, cols int, noCopy bool) *Weight {
 
 func Available() bool {
 	return bool(C.gllm_metal_available())
+}
+
+// Qwen4ResidencyAvailable reports whether the unified-memory device supports
+// the explicit residency sets used by the Qwen4 decoder.
+func Qwen4ResidencyAvailable() bool {
+	return bool(C.gllm_qwen4_residency_available())
 }
 
 func LastError() string {

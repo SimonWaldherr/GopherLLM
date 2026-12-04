@@ -1,0 +1,137 @@
+package engine
+
+import "context"
+
+const qwen4PrefillMinBatch = 4
+
+type qwen4PrefillScratch struct {
+	residual, ffn, inject, result, qkvGate []float32
+	rows, projected                        [qwen4PLEPrefetchSpan][]float32
+}
+
+func qwen4PrefillQKVRows(layers []qwen4Layer) (rows int) {
+	for i := range layers {
+		if layers[i].recurrent {
+			rows = max(rows, layers[i].qkvGate.Rows)
+		}
+	}
+	return rows
+}
+
+func (r *Runner) prefillQwen4(ctx context.Context, cache *KVCache, b *DecodeBuffer, tokens []uint32, logits *[]float32) error {
+	state, scratch := r.qwen4Workspace(cache, b, 0)
+	chunked := len(tokens) >= qwen4PrefillMinBatch &&
+		(r.qwen4.batchedExperts || qwen4PrefillQKVRows(r.qwen4.layers) > 0)
+	if !chunked {
+		for pos, token := range tokens {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			r.prefetchQwen4Prompt(cache, tokens, pos)
+			r.forwardQwen4Token(state, scratch, b, token, pos)
+		}
+	} else {
+		for pos := 0; pos < len(tokens); pos += qwen4PLEPrefetchSpan {
+			r.prefetchQwen4Prompt(cache, tokens, pos)
+			end := min(len(tokens), pos+qwen4PLEPrefetchSpan)
+			if err := r.prefillQwen4Chunk(ctx, state, scratch, b, tokens[pos:end], pos); err != nil {
+				// A partial chunk leaves layers at different positions.
+				state.device.reset()
+				cache.qwen4 = nil
+				return err
+			}
+		}
+	}
+	r.finishQwen4Body(scratch, b)
+	if logits != nil {
+		ProjectLogitsInto(r.config, ModelWeights{Output: r.qwen4.output}, b, logits)
+	}
+	return nil
+}
+
+// Layer order batches independent projections and experts while recurrence
+// and attention still advance token by token within each layer.
+func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scratch *qwen4Scratch, b *DecodeBuffer, tokens []uint32, pos int) error {
+	c, w := r.config, &r.qwen4
+	n, wide := len(tokens), c.Dim*w.streams
+	s := &scratch.prefill
+	ensureLenNoClear(&s.residual, n*wide)
+	ensureLenNoClear(&s.ffn, n*c.Dim)
+	ensureLenNoClear(&s.inject, n*w.streams)
+	ensureLenNoClear(&s.result, n*c.Dim)
+	rows, projected := s.rows[:n], s.projected[:n]
+	for i, token := range tokens {
+		row := i * c.Dim
+		rows[i] = s.ffn[row : row+c.Dim : row+c.Dim]
+		r.qwen4Embedding(token, s.residual[i*wide:(i+1)*wide])
+	}
+	// The scalar workspace normally owns its own residual slice. Restore it
+	// after temporarily pointing the mixer at each row of the input block.
+	residual := scratch.residual
+	defer func() { scratch.residual = residual }()
+	for i := range w.layers {
+		l := &w.layers[i]
+		var attention *qwen4QSACache
+		if !l.recurrent {
+			attention = &state.qsa[l.slot]
+		}
+		batchDelta := n >= qwen4PrefillMinBatch && l.recurrent && l.qkvGate.Rows > 0
+		for j, token := range tokens {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			scratch.residual = s.residual[j*wide : (j+1)*wide]
+			if w.ple.enabled() && i == w.ple.layer {
+				w.ple.step(scratch.residual, token, &state.ple, &scratch.ple, c.RMSNormEps)
+			}
+			if batchDelta {
+				// Reuse the FFN input rows until the recurrent step consumes them.
+				qwen4HCMix(&l.attn, c, w.streams, w.lowRank, scratch)
+				copy(rows[j], scratch.mixed)
+				copy(s.inject[j*w.streams:(j+1)*w.streams], scratch.inject)
+			} else {
+				l.forwardAttention(c, w, state.delta, attention, scratch, b, pos+j)
+			}
+		}
+		if batchDelta {
+			width := l.qkvGate.Rows
+			ensureLenNoClear(&s.qkvGate, n*width)
+			for j := range tokens {
+				projected[j] = s.qkvGate[j*width : (j+1)*width : (j+1)*width]
+			}
+			matvecBatchNoQ8(l.qkvGate, rows, projected)
+		}
+		for j := range tokens {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			scratch.residual = s.residual[j*wide : (j+1)*wide]
+			inject := s.inject[j*w.streams : (j+1)*w.streams]
+			if batchDelta {
+				qkvGate := projected[j]
+				cut := len(qkvGate) - c.SSMInner
+				l.forwardDeltaProjected(c, state.delta, rows[j], qkvGate[:cut], qkvGate[cut:], scratch, b)
+				qwen4HCScatter(scratch.residual, b.Proj, inject)
+			}
+			qwen4HCMix(&l.ffn, c, w.streams, w.lowRank, scratch)
+			copy(rows[j], scratch.mixed)
+			copy(inject, scratch.inject)
+		}
+		batched, err := inklingMetalExpertsPrefill(ctx, l.metalExperts, l.moe, rows, s.ffn, s.result, b)
+		if err != nil {
+			return err
+		}
+		for j, x := range rows {
+			output := s.result[j*c.Dim : (j+1)*c.Dim]
+			if !batched {
+				l.forwardMoE(x, b)
+				output = b.Proj
+			}
+			qwen4HCScatter(s.residual[j*wide:(j+1)*wide], output, s.inject[j*w.streams:(j+1)*w.streams])
+		}
+	}
+	ensureLenNoClear(&residual, wide)
+	copy(residual, s.residual[(n-1)*wide:])
+	state.next += n
+	return nil
+}

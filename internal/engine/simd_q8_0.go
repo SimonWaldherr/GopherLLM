@@ -7,9 +7,13 @@ func MatvecQ8_0(data []byte, x []float32, rows, cols int) []float32 {
 }
 
 func MatvecQ8_0Into(data []byte, x []float32, rows, cols int, out *[]float32) {
+	matvecQ8_0Into(data, x, rows, cols, out, true)
+}
+
+func matvecQ8_0Into(data []byte, x []float32, rows, cols int, out *[]float32, quantizeInput bool) {
 	rowBytes := (cols / 32) * 34
 	ensureLenNoClear(out, rows)
-	if cols > 0 && len(data) >= rows*rowBytes && len(x) >= cols &&
+	if quantizeInput && cols > 0 && len(data) >= rows*rowBytes && len(x) >= cols &&
 		((cols%256 == 0 && useQ8Activations.Load()) || useQ8_0Block32(cols)) {
 		task, lease := acquireQ8_0ProjectionTask(1, x, cols)
 		task.projections[0] = q8_0Projection{data: data, out: *out, rows: rows}
@@ -26,6 +30,16 @@ func MatvecQ8_0Into(data []byte, x []float32, rows, cols int, out *[]float32) {
 }
 
 func DotQ8_0F32(row []byte, x []float32, cols int) float32 {
+	blocks := min(cols/32, len(row)/34)
+	if blocks > 0 && blocks <= len(x)/32 {
+		if dot, ok := dotQ8_0F32SIMD(row, x, blocks); ok {
+			return dot
+		}
+	}
+	return dotQ8_0F32Scalar(row, x, cols)
+}
+
+func dotQ8_0F32Scalar(row []byte, x []float32, cols int) float32 {
 	var sum float32
 	blocks := cols / 32
 	for b := 0; b < blocks; b++ {

@@ -29,7 +29,7 @@ type reasoningStreamSplitter interface {
 func streamOpenAIChat(w http.ResponseWriter, req *http.Request, logw io.Writer, requestID string, r *gopherllm.Runner, model string, messages []gopherllm.ChatMessage, options gopherllm.GenerationOptions, skills []gopherllm.Skill, tools []gopherllm.AgenticTool, includeUsage bool, generate gopherllm.ChatGenerator) {
 	arch := r.Architecture()
 	var bufferedNative bool
-	if arch == "inkling2_loop" || arch == "ergo" {
+	if arch == "inkling2_loop" || arch == "ergo" || arch == "qwen4exp" {
 		_, bufferedNative = gopherllm.AgenticOptionsForTools(options, skills, tools)
 	}
 	streamChatWithGenerator(w, req, logw, requestID, arch, model, r.UsesMistralThinkProtocol(), bufferedNative, options, includeUsage, func(onToken func(string) bool, observe func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
@@ -57,7 +57,7 @@ func streamChatWithGenerator(w http.ResponseWriter, req *http.Request, logw io.W
 	}
 
 	var streamErr error
-	// Soofi Isar and Qwen3.5/3.6's native templates open <think> in the
+	// Soofi Isar and the hybrid Qwen chat templates open <think> in the
 	// prompt, so their first generated characters are reasoning and the first
 	// marker received is the closing tag. Other models emit the opening marker
 	// themselves.
@@ -81,7 +81,8 @@ func streamChatWithGenerator(w http.ResponseWriter, req *http.Request, logw io.W
 		splitter := gopherllm.NewMistralThinkStreamSplitter()
 		thinkSplitter = &splitter
 	default:
-		startsInReasoning := arch == "nemotron_h_moe" || arch == "qwen35" || arch == "qwen35moe"
+		startsInReasoning := arch == "nemotron_h_moe" || arch == "qwen35" || arch == "qwen35moe" ||
+			arch == "qwen4exp" && !options.JSONObject
 		splitter := gopherllm.NewThinkStreamSplitter(startsInReasoning)
 		thinkSplitter = &splitter
 	}

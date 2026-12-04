@@ -704,7 +704,7 @@ func pixtralTextCatalogInfo(gguf *GGUFFile, supported, embedding bool) (dimensio
 // ships both instruct and reasoning variants under the same architecture.
 func modelSupportsReasoning(arch, fileName, modelName string, gguf *GGUFFile) bool {
 	switch strings.ToLower(arch) {
-	case "qwen3", "qwen3moe", "qwen35", "qwen35moe", "gpt-oss", "nemotron_h", "nemotron_h_moe", inklingArch:
+	case "qwen3", "qwen3moe", "qwen35", "qwen35moe", qwen4Arch, "gpt-oss", "nemotron_h", "nemotron_h_moe", inklingArch:
 		return true
 	}
 	label := strings.ToLower(fileName + " " + modelName)

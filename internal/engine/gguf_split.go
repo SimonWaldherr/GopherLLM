@@ -134,6 +134,7 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		gguf *GGUFFile
 		mmap *MmapFile
 		no   int
+		path string
 	}
 	var shards []shard
 	keepMappings := false
@@ -164,6 +165,8 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 	shards = make([]shard, count)
 	littleBit, allMapped := false, true
 	firstUsed := false
+	initialArch, _ := ResolveArchitecture(firstGGUF)
+	requireMapping := options.OutOfCore || initialArch == qwen4Arch
 	for i := 1; i <= count; i++ {
 		shardPath := splitShardPath(prefix, i, count)
 		mm, g := firstMmap, firstGGUF
@@ -171,7 +174,7 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 			firstUsed = true
 		} else {
 			var err error
-			mm, err = openModelMapping(shardPath, options.OutOfCore)
+			mm, err = openModelMapping(shardPath, requireMapping)
 			if err != nil {
 				return nil, 0, fmt.Errorf("split model: failed to open shard %d/%d (%s): %w", i, count, shardPath, err)
 			}
@@ -184,13 +187,18 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		if g.DataOffset > mm.Len() {
 			return nil, 0, fmt.Errorf("split model: shard %d has a data offset past EOF", i)
 		}
+		if i == 1 && !requireMapping {
+			// A continuation shard may omit the architecture metadata.
+			firstArch, _ := ResolveArchitecture(g)
+			requireMapping = firstArch == qwen4Arch
+		}
 		littleBit = littleBit || hasLittleBitGGUF(g)
 		allMapped = allMapped && mm.IsMapped()
 		no, shardCount, ok := splitInfo(g)
 		if !ok || shardCount != count {
 			no = i - 1 // tolerate a shard missing/mismatching its own split metadata; filename order still wins
 		}
-		shards[i-1] = shard{gguf: g, mmap: mm, no: no}
+		shards[i-1] = shard{gguf: g, mmap: mm, no: no, path: shardPath}
 	}
 
 	// Order shards by their declared split.no (0-based) rather than trusting
@@ -237,7 +245,10 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 	// enough to want it ships sharded.
 	arch, _ := ResolveArchitecture(byNo[0].gguf)
 	inkling := arch == inklingArch
-	borrowShards := littleBit || inkling || arch == "mistral4" || arch == ergoArch
+	borrowShards := littleBit || inkling || arch == "mistral4" || arch == ergoArch || arch == qwen4Arch
+	if arch == qwen4Arch && !allMapped {
+		return nil, 0, fmt.Errorf("Qwen4 requires mapped weights for every shard")
+	}
 	if arch == ergoArch && !allMapped {
 		return nil, 0, fmt.Errorf("ergo: split GGUF weights require a memory map for every shard")
 	}
@@ -245,6 +256,9 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		var shardedTensors []TensorInfo
 		var metadata map[string]MetaValue
 		var mappedBytes int64
+		var pleShard shard
+		var pleFileOffset int64
+		readPLEFromSSD := arch == qwen4Arch && qwen4PLESSDEnabled()
 		for _, s := range byNo {
 			region := s.mmap.Bytes()[s.gguf.DataOffset:]
 			mappedBytes += int64(len(region))
@@ -252,6 +266,10 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 				mappedBytes += int64(s.gguf.DataOffset)
 			}
 			for _, t := range s.gguf.Tensors {
+				if readPLEFromSSD && t.Name == qwen4PLETableName {
+					pleShard = s
+					pleFileOffset = int64(s.gguf.DataOffset) + int64(t.Offset)
+				}
 				// Offset stays relative to this shard's tensor region; the
 				// Shard view is what tensorContainer resolves against.
 				t.Shard = region
@@ -276,7 +294,17 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		if err != nil {
 			return nil, 0, err
 		}
-		for _, s := range byNo {
+		if readPLEFromSSD && r.qwen4.ple.enabled() {
+			if err := r.qwen4.ple.openSSD(pleShard.path, pleFileOffset, pleShard.mmap); err != nil {
+				_ = r.Close()
+				return nil, 0, err
+			}
+		}
+		for i, s := range byNo {
+			if i == 0 && arch == qwen4Arch {
+				r.mappedFile = s.mmap
+				continue
+			}
 			r.extraMappedFiles = append(r.extraMappedFiles, s.mmap)
 		}
 		r.prepareInklingMetal(options)

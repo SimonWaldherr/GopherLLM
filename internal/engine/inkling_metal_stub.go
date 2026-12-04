@@ -10,6 +10,8 @@ func prepareInklingMetalExperts(*SparseMoEWeights) *inklingMetalExpertWeight {
 	return nil
 }
 
+func prepareQwen4MetalExperts(*SparseMoEWeights, bool) *inklingMetalExpertWeight { return nil }
+
 func releaseInklingMetalExperts(*inklingMetalExpertWeight) {}
 
 func inklingMetalExperts(*inklingMetalExpertWeight, *SparseMoEWeights, []float32, *DecodeBuffer) bool {

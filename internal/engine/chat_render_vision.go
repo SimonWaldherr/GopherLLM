@@ -5,11 +5,8 @@ import (
 	"hash/fnv"
 )
 
-// renderMessagesForGeneration is renderMessages plus image-embedding and FIM
-// support. When no message carries images and fimSuffix is nil it is
-// exactly renderMessages (nil map, nil error) — every existing caller
-// (context_window.go's token-budget calculations, tests) keeps calling the
-// plain renderMessages unchanged. Only the real generation entry point
+// renderMessagesForGeneration is renderChatText plus image-embedding and FIM
+// support. Only the real generation entry point
 // (GenerateChatStreamUntil) calls this, since it's the one place that needs
 // the embeddings to splice into the forward pass, or a FIM-shaped token
 // stream instead of a chat one. When a message does carry an image, only the
@@ -34,7 +31,8 @@ func (r *Runner) renderMessagesForGeneration(messages []ChatMessage, systemPromp
 		}
 	}
 	if !hasImages {
-		return r.renderMessages(messages, systemPrompt, tools), nil, nil
+		tokens, err := r.renderChatText(messages, systemPrompt, tools)
+		return tokens, nil, err
 	}
 	if r.chatTemplateKind() != "mistral-inst" {
 		return nil, nil, fmt.Errorf("image content requires a Mistral-family chat template (this model uses %q)", r.chatTemplateKind())

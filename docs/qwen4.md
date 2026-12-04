@@ -1,0 +1,318 @@
+# Qwen4-35B-A3B
+
+GopherLLM's native text graph uses GGUF checkpoints declared as `qwen4exp`.
+The pinned Unsloth UD-IQ4_XS release has two shards. The first carries the
+tokenizer, 40 trunk layers and one NextN block. The second carries the
+IQ4_NL Engram table. That table is required even for short text prompts.
+The separate `engram/` files published by Unsloth are replacements for
+the second shard. Keep both standard shards together and open the first.
+
+- [Official model and tokenizer](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- [Pinned Unsloth GGUF files](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/93903a4ac761af2b3f55e5f42e42a5264031f542/UD-IQ4_XS)
+- [Transformers integration](https://github.com/huggingface/transformers/pull/51678)
+- [Pinned llama.cpp graph](https://github.com/ggml-org/llama.cpp/blob/74e7f44/src/models/qwen4exp.cpp)
+
+## Download and run
+
+The two shards total about 32.0 GB on disk. Hugging Face's CLI resumes partial
+downloads in the same `--local-dir`. If Xet returns HTTP 429 repeatedly, use
+`HF_HUB_DISABLE_XET=1` for standard HTTP with its own resumable partial files.
+The weights belong in a model cache outside Git.
+
+```sh
+weights="$PWD/.cache/qwen4-35b/weights"
+revision=93903a4ac761af2b3f55e5f42e42a5264031f542
+hf download unsloth/Qwen4-35B-A3B-GGUF \
+  UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf \
+  --revision "$revision" --local-dir "$weights" --max-workers 2
+model="$weights/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+
+go build -o bin/gopherllm ./cmd/gopherllm
+bin/gopherllm "$model" --out-of-core --temp 0 --max-tokens 64 \
+  --prompt 'Explain why the Moon has phases.'
+
+go build -tags metal -o bin/gopherllm-metal ./cmd/gopherllm
+bin/gopherllm-metal "$model" --auto \
+  --temp 0 --max-tokens 64 --prompt 'Explain why the Moon has phases.'
+```
+
+| Shard | Published SHA-256 |
+|---|---|
+| 00001 | `513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c` |
+| 00002 | `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4` |
+
+## Architecture and memory
+
+- The trunk has 30 Gated DeltaNet layers and 10 Qwen Sparse Attention (QSA)
+  layers. QSA ranks four-token blocks with four index heads and keeps the
+  partial tail visible. Full-size K/V is used for attention within the
+  selected blocks. DeltaNet has 32 value heads, 16 key groups, and a
+  128-dimensional state per head. Text uses the same position on each axis
+  of partial interleaved MRope.
+- Prefill groups up to 16 positions for fused DeltaNet QKV and gate
+  projections. Engram state and recurrent updates advance in token order.
+  The projection scratch for this checkpoint is 768 KiB and is charged to
+  the model's cache budget.
+- Four residual streams each have their own RMS normalization. A rank-256
+  mixer feeds attention and FFN. Per-stream sigmoid weights scatter their
+  outputs back to the residual. Qwen4 uses a sigmoid gate on the normalized
+  DeltaNet output.
+- The main MoE uses 256 experts, routes to eight with normalized softmax
+  weights and adds a separately gated shared expert. In this GGUF, the
+  trunk's routed gate/up banks are IQ4_XS and the routed down banks are
+  Q4_K. The CPU path keeps activations in FP32 and reads packed weights,
+  with an IQ4_XS NEON dot product on ARM64. `--metal` offloads the
+  vocabulary projection. The experimental Metal expert option borrows
+  views of the packed mmap banks and fuses selected gate/up, SwiGLU, down
+  projection and weighted reduction in one command buffer. It can group up
+  to 16 prefill tokens. Unsupported shapes use the CPU path.
+- The Engram layer hashes bigrams and trigrams into 16 table rows and uses
+  a gated projection and dilated depthwise convolution per stream. The
+  table stays mmap-backed. Prompt prefetch considers at most 16 upcoming
+  tokens and skips decoded rows already cached.
+- The model's NextN block is available with `--temp 0 --mtp-draft-tokens 1`.
+  The draft pairs each input token with the previous target residual and
+  has independent QSA state. The target evaluates every token, even when
+  the draft agrees. Acceptance statistics count matching predictions. The
+  real IQ4_XS draft matched 8 of 9 llama.cpp argmax predictions in the
+  short reference replay. NextN remains experimental.
+  Prompt lookup is unavailable for Qwen4.
+
+| Control | Effect |
+|---|---|
+| `GOPHERLLM_QWEN4_CACHE_MIB` | Recurrent, QSA and scratch budget. On Darwin the default is 1/64 of physical RAM, bounded to 128–2048 MiB. On a 32 GiB Mac it is 512 MiB. Other platforms use 512 MiB. |
+| `GOPHERLLM_KV_F16=1` | FP16 attention K/V pages. Pooled index keys and accumulators stay FP32. The default `0` or unset uses FP32 K/V. |
+| `GOPHERLLM_QWEN4_PLE_CACHE_MIB` | Decoded Engram row cache, 0–128 MiB, disabled by default and charged to the cache budget. |
+| `GOPHERLLM_QWEN4_PLE_READ_AT=1` | Read individual rows explicitly from the original shard. The mmap remains available for exact recovery from a short or failed read. Both modes use the OS file cache. |
+| `GOPHERLLM_QWEN4_METAL_EXPERTS=1` | Enables Metal expert offload during CPU prefill and fallback. On the 32 GiB M2 Max, whole-model measurements favored leaving this off. |
+| `GOPHERLLM_QWEN4_RESIDENT` | Unset selects resident decoding automatically when Metal is enabled. `0` disables the resident path. `1` overrides automatic host and memory-pressure checks. Request eligibility and the Metal working-set limit still apply. |
+
+K/V pages grow on demand in 64-token increments. With the published header
+and the 512 MiB cache budget, the context cap is 9,984 tokens with FP32 K/V
+or 19,456 with FP16 K/V. This budget governs the inference cache.
+File-backed model pages and the rest of the process still compete for RAM.
+The supported interface is text.
+
+## Reproduce the comparison
+
+Build [llama.cpp at `74e7f44`](https://github.com/ggml-org/llama.cpp/tree/74e7f44)
+with Metal enabled and install it to a local prefix. For a source archive,
+configure with `-DLLAMA_BUILD_COMMIT=74e7f44` so the version is recorded
+correctly. The comparison harness uses the same model shards, input IDs,
+context length, CPU thread count and K/V precision.
+
+```sh
+for backend in cpu metal; do
+  for shape in 64:12 256:48 1024:128; do
+    context=${shape%:*}
+    prompt=${shape#*:}
+    GOPHERLLM_QWEN4_PLE_CACHE_MIB=8 \
+      python3 benchmarks/metal/compare-decoders.py "$model" \
+        --backend "$backend" --kv-format f32 --context "$context" \
+        --threads 8 --prompt-tokens "$prompt" --decode-tokens 16 \
+        --llama-prefix "$llama_prefix" --ggml-prefix "$llama_prefix" \
+        --warm-repeats 2 --output ".cache/qwen4-${backend}-${context}"
+  done
+done
+```
+
+Setup, first-pass TTFT, warm TTFT, throughput, process peak RSS, major faults,
+input-block operations and OS-attributed disk read bytes are recorded when
+available. TTFT begins at the first prefill
+call with input IDs ready. The first repetition is cold for the inference
+state. The OS file cache can still contain shard pages, especially for the
+second engine in a run. A filesystem-cold comparison requires independently
+cold runs for each engine. Disk and paging counters are process-level.
+Engram row-cache hits and misses refer to the GopherLLM application cache.
+
+Use the capture tool for full FP32 logits and selected intermediate traces.
+It evaluates one position at a time and uses the llama.cpp greedy token as
+the next input to both engines.
+
+```sh
+c++ -std=c++17 -I"$llama_src/include" -I"$llama_src/ggml/include" \
+  benchmarks/metal/llama-qwen4-capture.cpp -L"$llama_build/bin" \
+  -Wl,-rpath,"$llama_build/bin" -lllama -lggml -lggml-base \
+  -o .cache/llama-qwen4-capture
+printf '%s' 'The capital of France is' > .cache/qwen4-prompt.txt
+.cache/llama-qwen4-capture "$model" .cache/qwen4-prompt.txt .cache/qwen4-logits.bin 4 8
+GOPHERLLM_QWEN4_MODEL="$model" \
+GOPHERLLM_QWEN4_REFERENCE_PROMPT="$PWD/.cache/qwen4-prompt.txt" \
+GOPHERLLM_QWEN4_REFERENCE="$PWD/.cache/qwen4-logits.bin" \
+GOPHERLLM_QWEN4_REFERENCE_RMSE=0.4 \
+go test ./internal/engine -run '^TestQwen4ReferenceLogits$' -v
+```
+
+For NextN logits, append `--draft` to the capture command and set
+`GOPHERLLM_QWEN4_REFERENCE_DRAFT=1` for the Go test. Both runs still
+consume the target's recorded greedy continuation.
+
+## Validation status
+
+Both published shards passed SHA-256 verification. The official 35-ID chat
+example matched exactly with the real tokenizer. The full model generated
+`Paris` on CPU and Metal with the prompt `Which city is the capital of
+France? Give only the city name.`
+
+A synthetic F32 GGUF covering recurrent, sparse and MoE layers matched all
+13 greedy predictions against the pinned llama.cpp build. Maximum
+per-position logit RMSE was `3.98e-7` for the trunk and `3.41e-7` for NextN.
+A sample of 128 rows from the real gate/up banks matched ggml's IQ4_XS
+decoder bit-for-bit across 262,144 coefficients. Separate tests cover Engram
+hashing, row lookup and convolution, paged QSA, and synthetic IQ4_XS decode.
+
+With the real Engram weights, independent hashing selected the same 384
+table rows over 24 positions. All 49,152 decoded IQ4_NL coefficients matched
+ggml bit-for-bit. The mapped and explicit-read paths produced identical
+outputs with synthetic hidden vectors. Their maximum absolute difference
+from an independent FP64 calculation was `1.43e-6`. The deliberate-repeat
+fixture had 62 decoded-row cache hits in 384 lookups with an 8 MiB cache.
+
+These are warm component measurements on a 32 GiB Apple M2 Max. The last MoE
+row uses eight original routed experts from block 0, selected by the real
+router for `x[i] = sin(0.07*i)`. CPU and Metal used FP32 activations.
+Across the 2,048 outputs the maximum absolute difference was `2.09e-7`.
+
+| Component | Baseline | Native path |
+|---|---:|---:|
+| 2,048-weight IQ4_XS dot product | 880.6 ns, unpack then dot | 214.7 ns, ARM64 NEON |
+| Routed MoE, eight 2,048 → 512 → 2,048 experts | 408.3 µs, CPU | 270.8 µs, Metal |
+| QSA heads, 2,048 visible keys | 2.466 ms, serial CPU | 0.440 ms, parallel CPU |
+| Routed MoE, eight experts from the real IQ4_XS/Q4_K banks | 475.9 µs, CPU | 280.3 µs, Metal |
+
+## First complete comparison on a 32 GiB M2 Max
+
+Both engines used eight threads, the same mapped shards and token IDs, FP32
+K/V and 16 decode steps. GopherLLM used an 8 MiB decoded Engram row cache.
+Metal offloaded the vocabulary projection in GopherLLM and all supported
+layers in llama.cpp. Rates are the median of two warm passes. The context
+column is the allocated limit. The prompt column is the number of input
+tokens actually used.
+
+| Backend | Context | Prompt | Prefill tok/s Go / llama.cpp | Decode tok/s Go / llama.cpp | Peak RSS GiB Go / llama.cpp | Matching predictions |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU | 64 | 12 | 5.28 / 49.33 | 5.76 / 22.82 | 6.08 / 18.76 | 16/17 |
+| CPU | 256 | 48 | 6.22 / 55.07 | 6.01 / 18.88 | 7.85 / 18.48 | 16/17 |
+| CPU | 1024 | 128 | 6.09 / 81.73 | 5.75 / 17.16 | 10.00 / 18.41 | 17/17 |
+| Metal | 64 | 12 | 6.38 / 146.40 | 6.00 / 45.61 | 5.63 / 14.93 | 17/17 |
+| Metal | 256 | 48 | 6.14 / 281.06 | 5.83 / 46.88 | 7.40 / 17.79 | 16/17 |
+| Metal | 1024 | 128 | 5.97 / 510.73 | 5.55 / 47.42 | 9.51 / 18.05 | 17/17 |
+
+The 128-token CPU workload recorded 0.136 s setup in GopherLLM and 17.449 s
+in llama.cpp. First-pass TTFT was 21.441 s and 11.712 s, respectively. Warm
+TTFT was 21.034 s and 1.688 s. By the end of the warm runs, the process
+counters recorded 1.24 GiB of disk reads and 79,550 major faults for
+GopherLLM and 15.34 GiB and 1,014,088 for llama.cpp. Those totals include
+loading and all three passes. The OS file cache was uncontrolled, and the
+engines ran sequentially. The GopherLLM Engram row cache hit rate was 46.1%
+on the first pass and 92.8% on warm passes.
+
+The separate CPU logit check used `The capital of France is` and a four-token
+reference continuation. The raw prompt IDs and all nine greedy choices
+matched. Per-position logit RMSE ranged from 0.106 to 0.304, with a maximum
+individual logit difference of 2.085.
+
+For NextN on the same inputs, one draft argmax differed with both default
+llama.cpp weight repacking and repacking disabled. The maximum
+per-position logit RMSE was 0.339 with repacking and 0.301 without it. The
+strict NextN reference test fails on that mismatch. Trunk decoding uses its
+own predictions.
+
+## ARM64 decode optimization
+
+The CPU profile identified FP32 dot products for packed Q5_K and Q8_0
+weights. The new NEON paths keep FP32 activations. In a before/after/after/
+before run with the 64-token context and 12 prompt tokens, the median of
+four warm CPU samples per build went from 5.87 to 10.03 prefill tok/s and
+from 5.28 to 8.87 decode tok/s. Both peaked at 6.08 GiB RSS and produced
+the same 17 predictions. The separate nine-position logit check still
+passed. The llama.cpp figures above are the earlier full comparison.
+
+The explicit Engram read path produced the same 17 predictions as mmap on
+that workload. Both paths peaked near 6.08 GiB RSS and hit the decoded-row
+cache on 96.9% of warm lookups. The input pages were already cached by the
+OS, so this run does not measure uncached SSD latency.
+
+With the ARM64 kernels in both builds, batching the fused DeltaNet
+projections moved median warm CPU prefill from 9.65 to 10.68 tok/s for a
+48-token prompt at context 256. Decode measured 8.64 and 8.76 tok/s,
+respectively. Both builds had 7.86 GiB peak RSS and the same 17 predictions
+across four warm samples per build.
+
+At that same workload, the final GopherLLM Metal build measured 10.05
+prefill and 9.18 decode tok/s, with 7.47 GiB peak RSS. The original
+llama.cpp run measured 281.06 and 46.88 tok/s, with 17.79 GiB peak RSS.
+In the final chat smoke test, both GopherLLM backends wrote `Paris` to
+stdout and the reasoning text to stderr.
+
+## Metal decode experiments
+
+The performance target is 40 decode tok/s at context 256 on an M2 Max with
+32 GiB. That leaves 25 ms per token. On the fixed 48-token prompt,
+GopherLLM's selective vocabulary offload measured 9.18 tok/s. Adding a
+separate synchronous Metal submission for each fused DeltaNet input
+projection measured 8.29 tok/s. The latter was an isolated experiment.
+
+llama.cpp schedules dependent work in graph order, submits groups of
+operations and synchronizes when their results are needed. It also fuses
+supported operations within a scheduled group. GopherLLM already uses a
+similar command-encoder lifecycle for Inkling. The Qwen4 implementation
+can reuse that lifecycle and the local packed kernels while keeping Qwen4's
+own residual mixers, router, recurrence and sparse attention math.
+[llama.cpp Metal scheduler](https://github.com/ggml-org/llama.cpp/blob/74e7f44/ggml/src/ggml-metal/ggml-metal-context.m#L474-L655)
+
+llama.cpp uses Metal residency sets to control when mapped buffers become
+device-accessible. With the same IDs and two warm repetitions it measured
+48.84 decode tok/s with residency and 48.51 without it. Residency was
+measured second, after the first process had read part of the checkpoint.
+The difference in accumulated disk reads cannot be assigned to residency
+from this run. Keep the Engram table demand-paged and measure paging
+independently when sizing the GPU working set.
+[llama.cpp residency setup](https://github.com/ggml-org/llama.cpp/blob/74e7f44/ggml/src/ggml-metal/ggml-metal-device.m#L2094-L2157) ·
+[Apple's residency-set guidance](https://developer.apple.com/documentation/metal/simplifying-gpu-resource-management-with-residency-sets)
+
+`--auto` selects Metal for Qwen4 on macOS 15 or later with at least 32 GiB
+of unified memory and FP32 K/V. `--metal` explicitly selects Metal and
+uses the same resident-decode policy. Qwen4 uses its native prefill and
+decode schedules; it skips the general startup calibration.
+
+Resident decoding uses a dedicated Metal queue. It needs a compatible
+checkpoint, normal memory pressure and a prompt plus output budget within
+the 2,048-token limit and the model's QSA window. CPU prefill transfers
+its state and prepares the residency set before the first output token.
+Metal checks the set against the device's recommended working-set size.
+One command buffer per decode step runs the mixer, DeltaNet or attention,
+routed and shared FFN, and vocabulary projection. The Engram table stays
+on the host. Under memory pressure, and for longer contexts or NextN,
+the next request releases any retained Metal state and uses CPU decoding.
+
+```sh
+bin/gopherllm-metal "$model" --auto --threads 8 \
+  --temp 0 --max-tokens 64 --prompt 'Which city is the capital of France?'
+```
+
+In the first real resident-graph comparison, the three passes decoded at
+1.50, 4.24 and 22.32 tok/s. Profiling isolated the startup and per-request
+residency costs from GPU execution. With a dedicated queue, reused state and
+the faster Q6_K vocabulary kernel, two six-pass runs measured **41.71** and
+**41.78 decode tok/s** over five warm passes each. All ten warm passes were
+at or above 40.04 tok/s. The residency set accounted for 18.28 GiB. In the
+final run, first-pass TTFT was 18.87 s including 8.13 s of residency setup.
+Warm median TTFT was 10.72 s. The last four passes made no additional
+process-attributed disk reads. The nine-position CPU llama.cpp logit
+reference passed on the resident decoder with maximum per-position RMSE
+0.304.
+
+A separate CLI generation ran the France-capital prompt five times in one
+process. It returned `Paris` each time. The four warm generations had a
+median of 42.78 decode tok/s (41.78–44.37 tok/s). This measurement let
+GopherLLM choose its own continuation tokens. The fixed comparison above
+used the same recorded inputs in both engines.
+
+A four-request CLI run with `--auto` and the same prompt returned `Paris`
+each time. The resident path decoded at 39.03 tok/s on the first request
+and 41.97 tok/s on a warm request. CPU fallback measured 5.63 and 9.08
+tok/s. A separate diagnostic run captured macOS memory-pressure warnings
+at the handoff from prefill to resident decode, when automatic mode
+releases the set. FP16 KV also returned `Paris` through the CPU path.

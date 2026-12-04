@@ -186,6 +186,7 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	// has a query-only shared-KV tail, so its physical cache depth is smaller
 	// than the decoder depth (35-20=15 in the local E2B GGUF).
 	kvLayers := cfg.NLayers
+	qwen4Trunk := 0
 	// Qwen 3.5/3.6/3.8 compacts the cache to only its full-attention blocks; its
 	// remaining blocks use DeltaNet recurrent state. A pure Mamba2 graph has
 	// no K/V cache at all. Matching these runtime allocations keeps a model
@@ -193,6 +194,18 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	switch cfg.Arch {
 	case "qwen35", "qwen35moe":
 		kvLayers = qwen35KVCacheLayerCount(g, cfg.NLayers)
+	case qwen4Arch:
+		qwen4Trunk = max(0, cfg.NLayers-int(g.GetU32(qwen4Arch+".nextn_predict_layers", 0)))
+		if flags, err := qwen4RecurrentLayers(g, cfg.NLayers); err == nil {
+			if qwen4Trunk > 0 {
+				kvLayers = 0
+				for _, recurrent := range flags[:qwen4Trunk] {
+					if !recurrent {
+						kvLayers++
+					}
+				}
+			}
+		}
 	case "mamba2":
 		kvLayers = 0
 	}
@@ -208,7 +221,25 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	a.KVCacheBytesAt4K = kvCacheBytes(kvLayers, kDim, vDim, at4K, kvF32)
 	a.KVCacheBytesAtFullContextF16 = kvCacheBytes(kvLayers, kDim, vDim, fullContext, kvF16)
 	a.KVCacheBytesAt4KF16 = kvCacheBytes(kvLayers, kDim, vDim, at4K, kvF16)
-	if kvI8Eligible(kDim, vDim, cfg.HeadDim, cfg.ValueDim) {
+	if cfg.Arch == qwen4Arch {
+		ratios, _ := g.GetU32Array(qwen4Arch + ".attention.compress_ratios")
+		indexDim := int64(g.GetU32(qwen4Arch+".attention.indexer.key_length", 0))
+		indexBytes := func(positions int) int64 {
+			var bytes int64
+			for _, ratio := range ratios[:min(len(ratios), qwen4Trunk)] {
+				if ratio > 1 {
+					indexPages := (positions/int(ratio) + qwen4QSAPage - 1) / qwen4QSAPage
+					bytes += 4 * indexDim * int64(indexPages*qwen4QSAPage)
+				}
+			}
+			return bytes
+		}
+		fullIndex, shortIndex := indexBytes(fullContext), indexBytes(at4K)
+		a.KVCacheBytesAtFullContext += fullIndex
+		a.KVCacheBytesAt4K += shortIndex
+		a.KVCacheBytesAtFullContextF16 += fullIndex
+		a.KVCacheBytesAt4KF16 += shortIndex
+	} else if kvI8Eligible(kDim, vDim, cfg.HeadDim, cfg.ValueDim) {
 		a.KVCacheBytesAtFullContextI8 = kvCacheBytes(kvLayers, kDim, vDim, fullContext, kvI8)
 		a.KVCacheBytesAt4KI8 = kvCacheBytes(kvLayers, kDim, vDim, at4K, kvI8)
 	}
@@ -357,6 +388,8 @@ func (r *Runner) tokenEmbedding() Weight {
 		return r.bert.TokenEmbd
 	case loadedQwen35:
 		return r.qwen35.TokenEmbd
+	case loadedQwen4:
+		return r.qwen4.embedding
 	case loadedInkling:
 		return r.inkling.TokenEmbd
 	default:
