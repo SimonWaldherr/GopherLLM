@@ -167,9 +167,6 @@ closure before/after a step and after an input error, including repeated close
 and preservation of borrowed weights. This is lifecycle validation, without
 process-memory or complete-checkpoint latency measurements.
 
-Raw pairs, allocation reports, source and binary hashes, commands and limits:
-[m2-max-voxtral-conv-2026-10-29.json](m2-max-voxtral-conv-2026-10-29.json).
-
 ```sh
 CGO_ENABLED=1 go test -tags 'metal coreml' -c -o /tmp/voxtral.test ./internal/engine
 GOMAXPROCS=8 /tmp/voxtral.test -test.run '^$' \
@@ -275,3 +272,50 @@ in 200 ms blocks, one warmed session per binary took 16.73 s with scalar
 softmax and 15.34 s with vector softmax for the pushes and final flush.
 The transcripts were byte-identical (173 bytes), and both runs ended with
 782 encoder K/V frames per head. These are single end-to-end samples.
+
+## Streaming frontend workspace (2026-12-04)
+
+The streaming frontend reuses the Mel matrix, convolution input and output
+matrices, and projector scratch. Each of these retained float buffers is
+limited to 1 MiB. Larger matrices use temporary storage. The overlap frames
+and returned embeddings have their own storage, so a later push can overwrite
+its workspace.
+
+On an M2 Max with eight workers, two samples per build in ABBA order measured
+the streaming convolutions on synthetic 200 ms blocks. The medians include
+patch packing, the Accelerate projection, and activation.
+
+| Stem | Time per block, before → after | Go allocation per block, before → after |
+| --- | ---: | ---: |
+| First convolution | 222.07 → 205.94 µs | 141,939 → 1,073 B |
+| Second convolution | 788.58 → 732.06 µs | 219,397 → 5,400 B |
+
+The same Mac ran Voxtral Mini 4B Realtime Q6_K over 11 seconds of synthesized
+speech in 200 ms pushes, with one warm session per process and the decoder
+setting fixed across builds. Both runs per build produced the same 173-byte
+transcript and ended with a KV capacity of 782 frames per head.
+
+| Complete streaming session | Before | After |
+| --- | ---: | ---: |
+| Push and flush, median | 14.08 s | 14.05 s |
+| Cumulative Go heap allocations, median | 930.43 MB | 904.42 MB |
+| Go allocation count, median | 2,328 | 1,351 |
+
+The timing ranges overlap. The process peak RSS was 5.62 GiB in both reference
+samples and 5.62–5.90 GiB with workspace reuse. System-wide swap-in counts
+increased by 3,124 during the four processes and swap-out counts stayed flat.
+
+Run the streaming benchmark with a local checkpoint and mono 16 kHz audio as
+little-endian float32 PCM. Alternate the reference and candidate binaries.
+
+```sh
+GOPHERLLM_VOXTRAL_MODEL=/path/to/model.gguf \
+  GOPHERLLM_VOXTRAL_PCM=/path/to/audio.f32 GOMAXPROCS=8 \
+  go test -tags metal ./internal/engine -run '^$' \
+    -bench '^BenchmarkVoxtralStreamCheckpoint$' -benchtime=1x -benchmem -v
+```
+
+```sh
+GOMAXPROCS=8 go test -tags metal ./internal/engine -run '^$' \
+  -bench '^BenchmarkVoxtralStreamConv$' -benchtime=550ms -benchmem
+```

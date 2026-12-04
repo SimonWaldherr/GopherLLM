@@ -626,6 +626,15 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 // Trailing encoder frames that don't fill a complete group are dropped, same
 // as PyTorch's reshape-based downsample would refuse a ragged remainder.
 func projectAudioVoxtralRealtime(cfg VoxtralRealtimeConfig, weights VoxtralRealtimeWeights, encoderOut [][]float32) ([][]float32, error) {
+	var scratch voxtralProjectorScratch
+	return scratch.project(cfg, weights, encoderOut)
+}
+
+type voxtralProjectorScratch struct {
+	concat, hidden voxtralAudioMatrix
+}
+
+func (s *voxtralProjectorScratch) project(cfg VoxtralRealtimeConfig, weights VoxtralRealtimeWeights, encoderOut [][]float32) ([][]float32, error) {
 	ds := cfg.Projector.DownsampleFactor
 	dim := cfg.Encoder.DModel
 	if ds*dim != cfg.Projector.InputDim {
@@ -635,14 +644,14 @@ func projectAudioVoxtralRealtime(cfg VoxtralRealtimeConfig, weights VoxtralRealt
 	if groups == 0 {
 		return nil, fmt.Errorf("projecting audio: only %d encoder frames, need at least %d for one downsample group", len(encoderOut), ds)
 	}
-	concat := audioMatrixRows(groups, cfg.Projector.InputDim)
+	concat := voxtralStreamRows(&s.concat, groups, cfg.Projector.InputDim)
 	for g := range groups {
 		for j := range ds {
 			copy(concat[g][j*dim:(j+1)*dim], encoderOut[g*ds+j])
 		}
 	}
 	hiddenDim := weightRows(weights.Projector.Linear1, cfg.Projector.InputDim)
-	hidden := audioMatrixRows(groups, hiddenDim)
+	hidden := voxtralStreamRows(&s.hidden, groups, hiddenDim)
 	blasMatvecBatch(weights.Projector.Linear1, concat, hidden)
 	for g := range hidden {
 		for i, v := range hidden[g] {

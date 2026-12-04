@@ -267,6 +267,22 @@ func TestVoxtralStreamingTailsOwnCompactStorage(t *testing.T) {
 	})
 }
 
+func TestVoxtralStreamingSlabRetention(t *testing.T) {
+	var slab voxtralAudioMatrix
+	const width = 128
+	first := voxtralStreamRows(&slab, 8, width)
+	first[0][0] = 123
+	large := voxtralStreamRows(&slab, voxtralStreamSlabFloats/width+1, width)
+	large[0][0] = 42
+	if cap(slab.data) > 8*width || first[0][0] != 123 {
+		t.Fatal("oversized push replaced or reused the retained slab")
+	}
+	again := voxtralStreamRows(&slab, 5, width)
+	if &first[0][0] != &again[0][0] {
+		t.Fatal("another ordinary push did not reuse the slab")
+	}
+}
+
 type voxtralCancelInEncoder struct {
 	context.Context
 	cancel  context.CancelFunc

@@ -139,6 +139,36 @@ func BenchmarkVoxtralCausalConv(b *testing.B) {
 	}
 }
 
+// Measure a warmed streaming stem with a 200 ms mel-frame batch.
+func BenchmarkVoxtralStreamConv(b *testing.B) {
+	for _, shape := range []struct {
+		name   string
+		in     int
+		stride int
+	}{
+		{"stem0", 128, 1},
+		{"stem1", 1280, 2},
+	} {
+		b.Run(shape.name, func(b *testing.B) {
+			const frames, out = 20, 1280
+			_, weights := voxtralConvFixture(shape.in, out, frames, shape.stride)
+			input := voxtralEncoderTestRows(0, frames, shape.in)
+			ctx := context.Background()
+			var stream voxtralStreamConv
+			if _, err := stream.push(ctx, weights, input); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := stream.push(ctx, weights, input); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // Alternating same-process pairs reduce drift from unrelated host workloads.
 // The full function (allocation, packing, projection and GELU) is timed.
 func BenchmarkVoxtralCausalConvPaired(b *testing.B) {

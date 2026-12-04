@@ -17,6 +17,19 @@ type voxtralStreamAudio struct {
 	encoder       voxtralEncoderState
 	residual      [][]float32
 	melTask       speechMelTask
+	melRows       voxtralAudioMatrix
+	projector     voxtralProjectorScratch
+}
+
+// Reuse normal streaming batches without pinning a full recording after a
+// large push. Returned embeddings and compact tails own independent storage.
+const voxtralStreamSlabFloats = (1 << 20) / 4
+
+func voxtralStreamRows(scratch *voxtralAudioMatrix, rows, cols int) [][]float32 {
+	if cols > 0 && rows <= voxtralStreamSlabFloats/cols {
+		return scratch.resize(rows, cols)
+	}
+	return audioMatrixRows(rows, cols)
 }
 
 func newVoxtralStreamAudio(cfg VoxtralRealtimeConfig) (*voxtralStreamAudio, error) {
@@ -49,7 +62,7 @@ func (s *voxtralStreamAudio) push(ctx context.Context, w VoxtralRealtimeWeights,
 	if count <= 0 {
 		return nil, nil
 	}
-	rows := audioMatrixRows(count, m.NumMels)
+	rows := voxtralStreamRows(&s.melRows, count, m.NumMels)
 	s.melTask = speechMelTask{ctx: ctx, dft: s.dft, samples: s.samples, window: w.MelWindow,
 		filterbank: w.MelFilterbank, frames: count, hop: m.HopLength, preEmphasis: m.PreEmphasis,
 		mel: rows[0][:count*m.NumMels], rowMajor: true, scratch: s.melTask.scratch}
@@ -63,8 +76,13 @@ func (s *voxtralStreamAudio) push(ctx context.Context, w VoxtralRealtimeWeights,
 		}
 	}
 	used := count * m.HopLength
-	copy(s.samples, s.samples[used:])
-	s.samples = s.samples[:len(s.samples)-used]
+	remaining := s.samples[used:]
+	if cap(s.samples) > voxtralStreamSlabFloats {
+		s.samples = append([]float32(nil), remaining...)
+	} else {
+		copy(s.samples, remaining)
+		s.samples = s.samples[:len(remaining)]
+	}
 	s.frames += count
 	var err error
 	for i := range s.conv {
@@ -76,25 +94,28 @@ func (s *voxtralStreamAudio) push(ctx context.Context, w VoxtralRealtimeWeights,
 	if len(rows) == 0 {
 		return nil, nil
 	}
-	// Conv output rows are owned by this push; the encoder can use them as
-	// its residual stream without a channel-major round trip.
+	// This push borrows the convolution output for the encoder's residual
+	// stream. The projector and compact tail must finish using it here.
 	encoded, err := forwardVoxtralEncoderRowsChunk(ctx, s.cfg, w, rows, &s.encoder)
 	if err != nil {
 		return nil, err
 	}
-	all := append(s.residual, encoded...)
+	var local [64][]float32
+	all := append(append(local[:0], s.residual...), encoded...)
 	ds := s.cfg.Projector.DownsampleFactor
 	usable := len(all) / ds * ds
 	s.residual = cloneVoxtralAudioTail(all[usable:])
 	if usable == 0 {
 		return nil, nil
 	}
-	return projectAudioVoxtralRealtime(s.cfg, w, all[:usable])
+	return s.projector.project(s.cfg, w, all[:usable])
 }
 
 type voxtralStreamConv struct {
 	initialized bool
 	rows        [][]float32
+	patches     voxtralAudioMatrix
+	output      voxtralAudioMatrix
 }
 
 // Surviving convolution/adapter rows must not pin a whole previous chunk's
@@ -112,6 +133,7 @@ func cloneVoxtralAudioTail(rows [][]float32) [][]float32 {
 
 // Stride alignment is carried across calls: no right padding is inserted at
 // chunk boundaries, including when a chunk ends with an odd mel-frame count.
+// The returned rows are valid until the next call on the same convolution.
 func (s *voxtralStreamConv) push(ctx context.Context, w VoxtralRealtimeEncoderConv, rows [][]float32) ([][]float32, error) {
 	if w.Kernel < w.Stride || w.Stride <= 0 {
 		return nil, fmt.Errorf("unsupported streaming convolution")
@@ -123,23 +145,30 @@ func (s *voxtralStreamConv) push(ctx context.Context, w VoxtralRealtimeEncoderCo
 		}
 		s.initialized = true
 	}
-	s.rows = append(s.rows, rows...)
+	var local [64][]float32
+	all := append(append(local[:0], s.rows...), rows...)
 	n := 0
-	if len(s.rows) >= w.Kernel {
-		n = (len(s.rows)-w.Kernel)/w.Stride + 1
+	if len(all) >= w.Kernel {
+		n = (len(all)-w.Kernel)/w.Stride + 1
 	}
-	out := audioMatrixRows(n, w.Out)
-	patches := make([][]float32, n)
+	out := voxtralStreamRows(&s.output, n, w.Out)
 	width := w.In * w.Kernel
-	flat := make([]float32, n*width)
-	for t := range n {
+	patches := voxtralStreamRows(&s.patches, n, width)
+	for t, patch := range patches {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		patches[t] = flat[t*width : (t+1)*width]
+		window := all[t*w.Stride : t*w.Stride+w.Kernel]
+		if len(window) == 3 {
+			first, middle, last := window[0][:w.In], window[1][:w.In], window[2][:w.In]
+			for c := range w.In {
+				patch[c*3], patch[c*3+1], patch[c*3+2] = first[c], middle[c], last[c]
+			}
+			continue
+		}
 		for c := range w.In {
-			for k := range w.Kernel {
-				patches[t][c*w.Kernel+k] = s.rows[t*w.Stride+k][c]
+			for k, row := range window {
+				patch[c*w.Kernel+k] = row[c]
 			}
 		}
 	}
@@ -153,6 +182,6 @@ func (s *voxtralStreamConv) push(ctx context.Context, w VoxtralRealtimeEncoderCo
 			out[t][o] = geluTanh(v)
 		}
 	}
-	s.rows = cloneVoxtralAudioTail(s.rows[n*w.Stride:])
+	s.rows = cloneVoxtralAudioTail(all[n*w.Stride:])
 	return out, nil
 }
