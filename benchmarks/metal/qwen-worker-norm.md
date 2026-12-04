@@ -54,7 +54,7 @@ These runs do **not** establish a whole-model throughput or paging improvement.
 Page-ins cover the whole request and are VM events, not physical SSD reads.
 All four requests have identical token and complete live-state digests. KV
 storage is 9,437,184 bytes and shared Metal batch scratch is 6,422,528 bytes in
-both implementations. [Loading, warmup and request measurements](m2-max-qwen-worker-model-2026-10-25.jsonl).
+both implementations.
 
 ## Reproduction
 

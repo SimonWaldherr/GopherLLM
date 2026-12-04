@@ -81,9 +81,8 @@ total RAM needed to keep the model resident.
 
 The system already reported approximately 15.6 GiB of used swap before these
 runs. Process page-fault and swap counters are preserved without translating
-them into disk traffic or claiming paging improvements. See the
-[complete measurement record](qwen-image21-turbo-m2-max.json), including binary
-and shard hashes. The base checkpoint, larger images and other Macs have not
+them into disk traffic or claiming paging improvements. The base checkpoint,
+larger images and other Macs have not
 had a pretrained generation test in this change.
 
 ## Projection batching comparison
@@ -198,8 +197,6 @@ Both optimized runs produced identical PNGs. Against the original, 54 of
 Tests additionally compare masks, cached-prefix queries, cancellation and
 large-key score bounds against the online path and existing reference fixtures.
 
-Raw measurements and image hashes: [attention results](qwen-image21-attention-m2-max.json).
-
 Reproduce the kernel comparison with:
 
 ```sh
@@ -295,8 +292,6 @@ M2 Max, 256×128×128 values, seven alternating reference/optimized pairs:
 
 Both variants include the same input copy. Background load was present; these
 are operator timings, not full-image throughput or paging measurements.
-[Raw samples and method](../maintenance/qwen-vae-norm-m2-max-2026-10-28.json).
-
 ```sh
 CGO_ENABLED=0 GOMAXPROCS=8 go test ./internal/engine \
   -run '^TestQwenImage21VAENorm' -bench '^BenchmarkQwenImage21VAENorm$' \
@@ -314,4 +309,3 @@ For a 768-channel 16×16 tile on M2 Max, allocated bytes fall from **5.75 to
 4 MiB per call**, and allocations from seven to four. Paired median latency
 was 2.298 → 2.348 ms under background load; this change targets allocation
 volume and does not establish a Qwen throughput gain.
-[Raw measurements](../maintenance/vae-attention-reuse-m2-max-2026-10-29.json).

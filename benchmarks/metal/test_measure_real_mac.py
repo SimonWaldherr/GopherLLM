@@ -45,11 +45,30 @@ class RecordTests(unittest.TestCase):
             sampler.validate_records(records(), "other")
 
     def test_recorded_checkpoint_runs_remain_valid(self):
-        data = json.loads(Path(__file__).with_name("real-mac-32gb-2026-10-30.json").read_text())
-        for run in data["runs"]:
-            with self.subTest(mode=run["mode"]):
-                kind = "voxtral" if run["model"].startswith("Voxtral") else "ministral"
-                sampler.validate_records(run["records"], kind)
+        # Keep the protocol fields from one recorded run of each decoder.
+        cases = (
+            ("ministral", 3.103474375, "3b2a5b4fe2d2ab10a94bb9890c564b36", (
+                (0.963056041, 66.45511504558435, 0.223628916),
+                (0.968069417, 66.11096154481658, 1.66e-7),
+                (0.972110041, 65.83616802698985, 2.5e-7),
+                (1.054994167, 60.66384251392738, 5e-7),
+            )),
+            ("voxtral", 7.803598166, "5caa011dabcaec265ef9dda295d1072b", (
+                (0.946110625, 67.64536652360289, 1.118914),
+                (0.904944208, 70.72259199431221, 0.431106667),
+                (0.869389375, 73.61488631029106, 0.45687525),
+            )),
+        )
+        for kind, load, digest, timings in cases:
+            with self.subTest(kind=kind):
+                data = records(kind)
+                data[1]["seconds"] = load
+                decodes = [phase for phase in data if phase["phase"] == "decode"]
+                self.assertEqual(len(decodes), len(timings))
+                for phase, (seconds, rate, prefill) in zip(decodes, timings):
+                    phase.update(seconds=seconds, tokens_per_second=rate,
+                                 prefill_seconds=prefill, token_digest=digest)
+                sampler.validate_records(data, kind)
 
     def test_rejects_partial_or_reordered_phases(self):
         valid = records()

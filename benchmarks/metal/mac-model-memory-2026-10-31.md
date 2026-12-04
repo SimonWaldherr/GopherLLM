@@ -124,5 +124,3 @@ Repeat with both Ministral sizes. For Voxtral use `--kind voxtral` and its Q6_K
 GGUF, without the long-context environment variable. Use fresh output directories
 and alternate variant order. The long workload deliberately crosses the cache
 budget; it is different from the short cached-prompt workload.
-
-[All 20 runs, phase records, RSS/VM samples, control patch, summaries and source/binary hashes](mac-model-memory-2026-10-31.json).

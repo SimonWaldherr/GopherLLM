@@ -89,8 +89,6 @@ CGO_ENABLED=0 go test ./internal/engine \
   -run '^TestVoxtralDecodeProjectionAndScratchParity$' -count=1
 ```
 
-[Raw samples, allocation reports, source/binary hashes and limits](decode-memory-m2-max-2026-10-31.json).
-
 ## Reusing decoder inputs (2026-10-31)
 
 Offline and streaming Voxtral now reuse an owned token/audio input vector. Each
@@ -124,5 +122,3 @@ A 64-step independent-reference test checks generated tokens and K/V state
 through sliding-window rollover, plus input/weight ownership and scratch release.
 Malformed time dimensions, non-finite frequencies and mismatched FFN widths
 return errors. Whole-recording transcription rejects invalid PCM before warmup.
-
-[Raw component samples and source/binary hashes](voxtral-input-reuse-m2-max-2026-10-31.json).

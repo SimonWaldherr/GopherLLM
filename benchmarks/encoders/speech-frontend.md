@@ -81,8 +81,6 @@ word-error-rate improvement. It does verify identical text, token sequences
 and every encoder-output bit across all twelve requests. No complete Voxtral
 transcription timing is claimed from the component results.
 
-[All requests, timings and output digests](m2-max-speech-parakeet-2026-10-25.jsonl).
-
 ## Memory and validation
 
 At seven seconds, Voxtral frontend allocations fell from about 1.47 MB to

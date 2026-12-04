@@ -171,8 +171,6 @@ For a 192→2 projection over 64 frames, nine alternating batches on M2 Max
 measured **1.42×** portable and **1.20×** Accelerate throughput. Packing
 scratch falls from **49,664 bytes to zero** with the output already allocated.
 These are operator measurements, not whole-utterance synthesis timings.
-[All cases, raw output and limits](../maintenance/tts-pointwise-m2-max-2026-10-29.json).
-
 ```sh
 CGO_ENABLED=0 GOMAXPROCS=8 go test ./internal/engine -run '^TestTTSPointwiseDirect' \
   -bench '^BenchmarkTTSPointwiseDirect$' -benchtime=9x -count=1 -benchmem

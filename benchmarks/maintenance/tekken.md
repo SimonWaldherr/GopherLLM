@@ -99,8 +99,6 @@ caller keeps them. A caller retaining a small piece of a larger prompt can use
 
 ## Reproduction and validation
 
-[Raw samples and provenance](tekken-m2-max-2026-10-29.json) contain source,
-binary, input and checkpoint-header hashes, all timings and allocation counts.
 Without the optional model path below, the benchmark uses a synthetic
 vocabulary.
 

@@ -111,10 +111,6 @@ these shared buffers beyond the prompt batch allocation.
 
 Raw data:
 
-- [E2B greedy requests and output pairs](m2-max-gemma-e2b-greedy-2026-10-24.jsonl)
-- [E2B with penalty 1.1](m2-max-gemma-e2b-default-2026-10-24.jsonl)
-- [26B-A4B requests and output pairs](m2-max-gemma-a4b-greedy-2026-10-24.jsonl)
-- [Fresh E2B memory check; timing fields omitted](m2-max-gemma-e2b-memory-2026-10-24.jsonl)
 - [FFN workspace bytes and output digests](m2-max-shared-ffn-memory-2026-10-24.csv)
 - [FFN pairs, including the reverted candidate](m2-max-shared-ffn-pairs-2026-10-24.csv)
 

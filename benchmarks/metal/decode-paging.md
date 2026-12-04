@@ -94,13 +94,6 @@ with 31 of 32 pairs faster. These use one fixed final normalized input and
 verify every projected float; they are component latencies, not tokens/s.
 The full-model and component evidence should not be conflated.
 
-Raw data:
-
-- [Ministral: all three runs and 192 decode pairs](m2-max-ministral3b-attention-2026-10-24.jsonl)
-- [Qwen: overlap-only run](m2-max-qwen27b-overlap-2026-10-24.jsonl)
-- [Qwen: final alternating run](m2-max-qwen27b-decode-2026-10-24.jsonl)
-- [Qwen: fresh-process memory and fixed-input pairs](m2-max-qwen27b-memory-pairs-2026-10-24.jsonl)
-
 ## Memory and paging interpretation
 
 The removed slab contains `32 * 17408 * 4 = 2228224` bytes (2.125 MiB) for
@@ -200,8 +193,7 @@ tile boundaries through position 513, sliding windows and both encoder modes.
 Each decoder reported 470,605,824 borrowed weight bytes and zero copied weight
 bytes in both modes. This is the decoder's borrowed subset, not total model
 memory. RSS, paging, M4 and full-chat throughput improvements were not measured
-in this comparison. [Raw per-position measurements](m2-max-attention-span-2026-10-25.jsonl)
-retain all runs, including the longer-context comparisons below.
+in this comparison.
 
 The 512-thread path was measured separately with the same method at positions
 384–415, for Ministral-3-3B Instruct and Ministral-3-14B Reasoning Q4_K_M:

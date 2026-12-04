@@ -144,5 +144,3 @@ GOPHERLLM_VOXTRAL_MODEL=/path/to/Voxtral-Mini-4B-Realtime-2602-Q6_K.gguf \
   CGO_ENABLED=1 go test -tags metal ./internal/engine \
   -run '^TestVoxtralMappedCheckpoint' -count=1 -v
 ```
-
-[All ten runs, raw phase records, sampled counters, limits and source/binary hashes](real-mac-32gb-2026-10-30.json).

@@ -21,10 +21,8 @@ The primary control compiles the **exact pre-change shader source** in the
 same benchmark executable. A measurement-only patch selects those original
 Q4_K/Q6_K/Q8_0 projections when the control is requested. This avoids treating
 the diagnostic pipeline in the new source as an exact code-generation match
-for the old compiler input. The patch and executable hashes are in the
-[JSON record](mac-decode-kernels-2026-10-31.json); it is not part of the runtime.
-Two preceding 20-pair series using the built-in diagnostic control are also
-included as supplementary measurements, not pooled into the table.
+for the old compiler input. The table covers the primary control. Two
+preceding 20-pair series used the built-in diagnostic control.
 
 Ministral uses a 27-token German prompt, 64 autoregressive output tokens,
 temperature zero, seed 41 and repeat penalty 1.1. Warm requests reuse the

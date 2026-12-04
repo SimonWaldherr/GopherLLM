@@ -183,9 +183,8 @@ synthetic-reference tests. See also the [architecture list](#supported-architect
 
 The timing and RSS above describe one M2 Max run, not a speed guarantee or a
 swap-free memory budget. The linked reports retain workload, hardware and
-paging limitations. FLUX's [generated image](benchmarks/generative/flux3-teapot-256.png)
-and [raw measurements](benchmarks/generative/flux3-pretrained-256-m2-max.json)
-are included; its downloaded weights remain outside Git.
+paging limitations. The repository includes the
+[generated FLUX image](benchmarks/generative/flux3-teapot-256.png).
 
 ### Component and reference coverage
 

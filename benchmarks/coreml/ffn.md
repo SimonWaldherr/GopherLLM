@@ -159,8 +159,7 @@ on the quality probe, exceeding the accepted error. It was closed before
 timing. Qwen's CPU-only results under this load did not repeat the earlier
 isolated CPU advantage; even the one slightly faster trial did not clear the
 10% margin. These runs validate device selection and rejection, not a new
-whole-model speedup. [Calibration logs](m2-max-ffn-tuning-2026-10-25.jsonl)
-retain every run. Deterministic tests also exercise a confirmed CPU win,
+whole-model speedup. Deterministic tests also exercise a confirmed CPU win,
 transient wins, failed predictions/reopens and candidate lifetimes.
 
 A combined gate/up convolution export was tested separately for Ministral.

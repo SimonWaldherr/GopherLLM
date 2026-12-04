@@ -35,8 +35,8 @@ or swap-free-operation guarantee.
 
 ![Native FLUX 256×256 teapot](flux3-teapot-256.png)
 
-The complete prompt, component/image hashes, VM snapshots and measurements are
-in [`flux3-pretrained-256-m2-max.json`](flux3-pretrained-256-m2-max.json).
+The output PNG has SHA-256
+`3d0ae815b40c8c45ed82c7086e1c94b829d3ab2c6a7f204b39ef4ac65083fca7`.
 
 ## Reference and scope
 
@@ -104,9 +104,7 @@ row window is expanded, then reused for all horizontal kernel offsets.
 
 Measurements used an M2 Max with 32 GiB RAM, Go 1.25.3 and Accelerate. Five
 paired repetitions alternated reference/optimized execution order. Builds,
-other benchmarks and simulators were active; **wall times are noisy**. Raw
-samples, binary hashes and conditions are in
-[`flux3-optimization-m2-max.json`](flux3-optimization-m2-max.json).
+other benchmarks and simulators were active, which made wall times noisy.
 
 | Allocation benchmark, 8 Go workers | Before | After |
 | --- | ---: | ---: |
@@ -152,8 +150,7 @@ Five alternating before/after pairs on the same M2 Max used the synthetic
 Allocated bytes fell about 23%. The small timing difference is insufficient
 to establish a throughput improvement, given uncontrolled background work.
 The fixture has fewer channels than the pretrained VAE; these are not full
-checkpoint RSS or paging measurements. Raw samples and binary hashes are in
-[`flux3-vae-reuse-m2-max.json`](flux3-vae-reuse-m2-max.json).
+checkpoint RSS or paging measurements.
 
 ## Memory behavior
 
@@ -179,13 +176,11 @@ On M2 Max, a 512-channel 32×32 attention call measured **10.009 → 7.590 ms**
 (1.32×), with allocated bytes falling from **19 to 9 MiB**. These are
 per-call operator measurements with synthetic weights and a fresh workspace,
 not peak model RSS or complete image-generation throughput.
-[Raw samples and allocation counts](../maintenance/vae-attention-reuse-m2-max-2026-10-29.json).
 
 A subsequent pretrained 256×256, 16-step run produced the exact reference PNG
 hash `3d0ae815b40c8c45ed82c7086e1c94b829d3ab2c6a7f204b39ef4ac65083fca7`.
 The run took 210.45 seconds including load and reached 8.12 GiB process peak
-RSS on the busy host. This is a correctness check, not a controlled throughput
-or paging comparison. [Validation record](flux3-pretrained-256-validation-2026-10-29.json).
+RSS on the busy host. This is a correctness check on pretrained weights.
 
 ```sh
 CGO_ENABLED=1 GOMAXPROCS=8 go test ./internal/engine \
@@ -350,5 +345,8 @@ CGO_ENABLED=1 GOPHERLLM_FLUX3_MODEL="$PWD/.cache/flux3/klein" GOMAXPROCS=8 \
 ```
 
 To reproduce the pretrained test, obtain model access and authenticate locally,
-then follow [the download and generation instructions](../../docs/generation.md#flux-3-image-klein)
-with the prompt and settings in the pretrained measurement JSON.
+then follow the download and generation instructions with a 256×256 canvas,
+16 steps, seed 42, eight workers and the following prompt.
+[Download and generation instructions](../../docs/generation.md#flux-3-image-klein)
+
+> A studio photograph of a glossy red ceramic teapot centered on a pale blue table. Its curved handle is on the left and its short spout points right. Soft window light casts a gentle shadow against a plain cream background. The composition contains one teapot and no other objects.
