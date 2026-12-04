@@ -12,8 +12,8 @@ func TestChooseGenerationKVFormat(t *testing.T) {
 		want      kvFormat
 		wantAuto  bool
 	}{
-		{"sub-threshold uses FP32", kvF16, "auto", true, 8191, kvF32, false},
-		{"long uses FP16", kvF32, "auto", true, 8192, kvF16, true},
+		{"sub-threshold uses FP32", kvF16, "auto", true, 4095, kvF32, false},
+		{"long uses FP16", kvF32, "auto", true, 4096, kvF16, true},
 		{"highest resident capacity uses FP16", kvF32, "", true, 16384, kvF16, true},
 		{"above resident capacity uses FP32", kvF16, "", true, 16385, kvF32, false},
 		{"ineligible keeps baseline", kvF16, "auto", false, 8192, kvF16, false},

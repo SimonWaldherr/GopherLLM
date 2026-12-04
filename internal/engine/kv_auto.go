@@ -3,7 +3,7 @@ package engine
 import "os"
 
 const (
-	metalF16AutoMinKVLen = 8192
+	metalF16AutoMinKVLen = 4096
 	metalDenseMaxKVLen   = 16384
 )
 

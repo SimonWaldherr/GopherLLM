@@ -172,7 +172,7 @@ GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
   `GOPHERLLM_KV_F16=1`, eligible quantized models use shared FP16 rows
   for prefill, decode and speculative verification. Attention arithmetic
   uses FP32. On Apple Silicon, `--auto` also selects shared FP16 for
-  supported, mmap-backed Ministral 3B models with 8,192–16,384 reserved
+  supported, mmap-backed Ministral 3B models with 4,096–16,384 reserved
   KV positions. The same choice is available without calibration through
   `GOPHERLLM_KV_F16=auto` and `--metal`. Explicit `0` and `1` settings
   override this choice. An eligible, explicitly enabled Q8_0 KV cache

@@ -484,13 +484,11 @@ was dropped after the flat throughput and increased rounding error.
 ### 64-position tiles for intermediate decode contexts
 
 The dense Metal decoder can reuse each K/V load across two query heads.
-For the measured 3072-wide, 32-query-head, 8-KV-head geometry it now uses
-64-position tiles between 1,536 and 4,352 visible positions with FP32
-K/V. With FP16 K/V it uses the new tiles from 4,096 to 4,352 positions.
-This keeps the previous short and very long schedules. The existing
-partial buffer also serves the 64-position tiles, which have fewer
-partials than the 32-position schedule. Weight mappings, KV allocation,
-precision and ownership are unchanged.
+For the measured 3072-wide, 32-query-head, 8-KV-head geometry, the initial
+64-position schedule covered 1,536–4,352 visible positions with FP32 KV
+and 4,096–4,352 positions with FP16 KV. The next comparison extended the
+FP16 interval. The 64-position tiles write fewer partial results than
+32-position tiles and use the same partial buffer and KV layout.
 
 The M2 Max with 32 GiB ran one warm-up per variant and eight alternating
 A/B pairs for each checkpoint and prefix length. Each timed sample ran
@@ -512,9 +510,7 @@ The FP16 row at 1,536 positions compares the same schedule twice because
 the new tiles are disabled there. Paired gains are medians of the per-pair
 throughput ratios. Across matched samples, logical KV capacity and weight
 copy counts were identical, with zero copied decoder weight bytes and zero
-Mach page-ins during timed decoding. The raw record also provides the
-process-wide RSS and VM windows.
-[Paired timings and memory counters](mid-attention-2026-12-03.json)
+Mach page-ins during timed decoding.
 
 ```sh
 go test -c -tags metal -o /tmp/gopherllm-mid.test ./internal/engine
@@ -527,6 +523,84 @@ Use kind `voxtral` for Voxtral. Set `GOPHERLLM_KV_F16=1` to verify the
 explicit FP16 Ministral cache. The test toggles
 `GOPHERLLM_METAL_DENSE_MID_ATTENTION` to obtain the previous schedule
 in the same process.
+
+### FP16 tiles below 4K on Ministral 3B
+
+On the M2 Max, four alternating pairs of 24 fixed-input decode steps
+compared the 32-position and 64-position schedules with a shared FP16
+cache. Greedy token digests matched, decoder weight copies were zero,
+and the Mach page-in counter stayed flat in the timed windows.
+
+| Prefilled positions | 32 → 64, steps/s | Median paired gain | Faster pairs |
+| --- | ---: | ---: | ---: |
+| 768 | 86.76 → 85.15 | −1.64% | 0/4 |
+| 1,024 | 84.89 → 83.68 | −1.42% | 0/4 |
+| 1,536 | 82.98 → 82.72 | −0.31% | 1/4 |
+| 2,560 | 76.62 → 80.79 | +6.34% | 4/4 |
+| 4,096 | 73.09 → 75.67 | +4.27% | 3/4 |
+
+The FP16 crossover is now 2,560 visible positions for the 3,072-wide
+decoder. A second run tested the automatic schedule with four pairs at
+each of 2,560 and 3,072 positions. It gained 6.59% and 6.34% respectively,
+with eight faster pairs and zero timed page-ins. To reproduce the
+original sweep, set
+`GOPHERLLM_REAL_MAC_DEPTHS=768,1024,1536,2560,4096`,
+`GOPHERLLM_REAL_MAC_STEPS=24`, `GOPHERLLM_REAL_MAC_PAIRS=4`,
+and `GOPHERLLM_REAL_MAC_ATTENTION=force-mid` on the same test above.
+
+### Wide tiles on Ministral 14B
+
+Four alternating pairs of 24 fixed-input decode steps compared 32- and
+256-position tiles on Ministral 3 14B Reasoning Q4_K_M at an 8,192-token
+prefix. The M2 Max used the same mapped model and shared KV cache in both
+variants of each run.
+
+| KV format | 32 → 256, steps/s | Median paired gain | Faster pairs |
+| --- | ---: | ---: | ---: |
+| FP32 | 17.62 → 19.01 | +7.85% | 4/4 |
+| FP16 | 22.82 → 23.73 | +4.42% | 4/4 |
+
+Token digests matched and the decoder copied zero weight bytes.
+Timed FP32 samples recorded zero page-ins in the control and five in the
+candidate. Both FP16 variants recorded zero. These results established
+the initial 8,192-position cutoff for 256-position tiles on the 40-layer,
+5,120-wide 32:8 decoder. A subsequent FP32 run verified that schedule with a 4.21%
+paired median gain, three faster pairs out of four, identical token
+digests and zero timed page-ins in either variant. Set `GOPHERLLM_REAL_MAC_DEPTHS=8192`, `GOPHERLLM_REAL_MAC_STEPS=24`,
+`GOPHERLLM_REAL_MAC_PAIRS=4`, and `GOPHERLLM_REAL_MAC_ATTENTION=wide`
+to compare the production schedule against 32-position tiles.
+
+### Attention tiles between 4K and 8K
+
+On the M2 Max, four alternating pairs of 24 fixed-input steps compared
+the new tile sizes with 32-position tiles. All greedy predictions
+matched. The decoder made zero weight copies and the timed samples
+recorded zero page-ins.
+
+| Checkpoint and KV format | Prefix positions | 32 → new, steps/s | Median paired gain |
+| --- | ---: | ---: | ---: |
+| Ministral 3B Instruct Q4_K_M, FP16 | 4,608 | 72.47 → 77.16 | +5.99% |
+| Ministral 3B Instruct Q4_K_M, FP16 | 5,120 | 72.92 → 77.58 | +7.50% |
+| Ministral 3B Instruct Q4_K_M, FP16 | 6,144 | 68.97 → 74.16 | +7.53% |
+| Ministral 3B Instruct Q4_K_M, FP16 | 7,168 | 66.89 → 73.38 | +8.99% |
+| Ministral 14B Reasoning Q4_K_M, FP32 | 6,144 | 22.75 → 23.23 | +2.34% |
+
+Use 128-position tiles for the 3,072-wide FP16 decoder from 4,608
+through 8,191 visible positions and start the 40-layer, 5,120-wide FP32
+decoder's 256-position schedule at 6,144. The 3B sweep uses
+`GOPHERLLM_REAL_MAC_ATTENTION=force-128` and
+`GOPHERLLM_KV_F16=1`. The 14B sweep uses
+`GOPHERLLM_REAL_MAC_ATTENTION=force-wide` and `GOPHERLLM_KV_F16=0`.
+Use the same real-model test above with `GOPHERLLM_REAL_MAC_STEPS=24`,
+`GOPHERLLM_REAL_MAC_PAIRS=4` and the desired prefix lengths in
+`GOPHERLLM_REAL_MAC_DEPTHS`.
+
+A separate run through the automatic tile selection measured 72.84 →
+77.58 steps/s for the 3B at 5,120 positions and 21.89 → 22.60 steps/s
+for the 14B at 6,144. The paired median gains were 6.34% and 2.77%,
+with all eight pairs faster and identical token digests. The 3B
+recorded zero timed page-ins. The 14B recorded two in the control
+and five with the new schedule.
 
 ### Online softmax and long-span merge
 

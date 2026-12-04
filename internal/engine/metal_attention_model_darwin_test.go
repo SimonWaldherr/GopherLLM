@@ -35,7 +35,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 	if r.kind != loadedStandard {
 		t.Fatal("requires a supported dense decoder")
 	}
-	const steps = 32
+	steps := 32
 	axis := "fused"
 	setting := "GOPHERLLM_METAL_DENSE_FUSED_ATTENTION"
 	if os.Getenv("GOPHERLLM_ATTENTION_PAIRED_AB") == "1" {
@@ -45,20 +45,39 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		axis, setting = "kernels", "GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER"
 	} else if os.Getenv("GOPHERLLM_ATTENTION_WIDE_AB") == "1" {
 		axis, setting = "wide", "GOPHERLLM_METAL_DENSE_WIDE_ATTENTION"
+	} else if os.Getenv("GOPHERLLM_ATTENTION_SINGLE_AB") == "1" {
+		axis, setting = "single", "GOPHERLLM_METAL_DENSE_SINGLE_ATTENTION_TILE"
 	}
 	wideTiles := axis == "wide"
 	depth := 160
+	minDepth := 32
 	if axis == "paired" {
 		depth = 4096
 	}
 	if wideTiles {
 		depth = 8192
 	}
+	if axis == "single" {
+		depth = 8
+		minDepth = 1
+	}
 	if value := os.Getenv("GOPHERLLM_ATTENTION_DEPTH"); value != "" {
 		depth, err = strconv.Atoi(value)
-		if err != nil || depth < 32 || depth > 8192 {
-			t.Fatal("GOPHERLLM_ATTENTION_DEPTH must be between 32 and 8192")
+		if err != nil || depth < minDepth || depth > 8192 {
+			t.Fatalf("GOPHERLLM_ATTENTION_DEPTH must be between %d and 8192", minDepth)
 		}
+	}
+	if axis == "single" {
+		if depth >= 32 {
+			t.Fatal("single-tile comparison requires less than 32 prefilled tokens")
+		}
+		c := r.config
+		if c.NHeads != 32 || c.NKVHeads != 8 ||
+			!((c.Dim == 3072 && c.NLayers == 26) || (c.Dim == 5120 && c.NLayers == 40)) {
+			t.Fatal("single-tile comparison requires Ministral 3B or 14B geometry")
+		}
+		steps = 32 - depth
+		t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_ATTENTION", "1")
 	}
 	if axis == "paired" && (depth < 512 || r.config.KVMul%2 != 0) {
 		t.Fatal("paired attention requires more than 512 visible positions and an even query-to-KV head ratio")
@@ -69,14 +88,16 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 	if wideTiles {
 		t.Setenv("GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION", "")
 	} else {
-		// Keep the 32-position split in comparisons of other kernels.
 		t.Setenv("GOPHERLLM_METAL_DENSE_WIDE_ATTENTION", "0")
 	}
+	// Pairing by itself is bitwise exact. Width changes can reassociate the
+	// sum, so isolate them from the pairing and projection comparisons.
+	t.Setenv("GOPHERLLM_METAL_DENSE_MID_ATTENTION", "0")
 	if axis == "kernels" {
 		t.Setenv("GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION", "")
 	}
 	modes := [2]string{"0", "1"}
-	if wideTiles || axis == "kernels" || (axis == "paired" && depth >= 4096 && r.config.NHeads == 32 && r.config.NKVHeads == 8) {
+	if wideTiles || axis == "kernels" || axis == "single" || (axis == "paired" && depth >= 4096 && r.config.NHeads == 32 && r.config.NKVHeads == 8) {
 		modes[1] = "" // Exercise the runtime default.
 	}
 	setMode := func(mode int) {
@@ -96,14 +117,14 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 	if err := r.prefillBatchedAt(context.Background(), cache, buffer, tokens[:depth], 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	if buffer.metalDense == nil || buffer.metalDense.copiedWeightBytes != 0 || buffer.metalDense.borrowedWeightBytes == 0 {
-		t.Fatal("mapped dense decoder required")
-	}
 	for _, mode := range order {
 		setMode(mode)
-		if _, ok := tryMetalDenseGreedy(r.config, r.standard, cache, buffer, tokens[depth], depth, tokens[depth-31:depth+1], 1.1); !ok {
+		if _, ok := tryMetalDenseGreedy(r.config, r.standard, cache, buffer, tokens[depth], depth, tokens[max(0, depth-31):depth+1], 1.1); !ok {
 			t.Fatal("dense warmup declined:", MetalError())
 		}
+	}
+	if buffer.metalDense == nil || buffer.metalDense.copiedWeightBytes != 0 || buffer.metalDense.borrowedWeightBytes == 0 {
+		t.Fatal("mapped dense decoder required")
 	}
 	var timings [2][]time.Duration
 	var savings []time.Duration
@@ -119,7 +140,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		for i, mode := range order {
 			setMode(mode)
 			begin := time.Now()
-			next, ok := tryMetalDenseGreedy(r.config, r.standard, cache, buffer, tokens[pos], pos, tokens[pos-31:pos+1], 1.1)
+			next, ok := tryMetalDenseGreedy(r.config, r.standard, cache, buffer, tokens[pos], pos, tokens[max(0, pos-31):pos+1], 1.1)
 			duration := time.Since(begin)
 			if !ok {
 				t.Fatal("dense decode declined:", MetalError())

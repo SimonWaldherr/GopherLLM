@@ -35,8 +35,8 @@ GOPHERLLM_ATTENTION_WIDE_AB=1 GOPHERLLM_NO_METAL_WARMUP=1 \
     -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v
 ```
 
-Set `GOPHERLLM_METAL_DENSE_WIDE_ATTENTION=0` to select 32-position
-blocks in a normal run.
+Set `GOPHERLLM_METAL_DENSE_WIDE_ATTENTION=0` to disable the 256-position
+schedule. At 8,192 visible positions the original tiles contain 32 positions.
 
 ### Command-buffer timing at 8,192 positions
 
@@ -61,7 +61,7 @@ borrow the pinned Go cache directly for prefill, decode and speculative
 verification. Queries, projected activations and softmax accumulation stay
 in FP32. Cache publication after a prefill chunk retains its cancellation
 boundary. On Apple Silicon, `--auto` selects FP16 for the measured
-Ministral 3B geometry when the request reserves 8,192–16,384 KV positions.
+Ministral 3B geometry when the request reserves 4,096–16,384 KV positions.
 `GOPHERLLM_KV_F16=auto` makes the same choice without a calibration run.
 
 Two serial runs used the mapped Ministral 3B Instruct Q4_K_M checkpoint
@@ -81,6 +81,15 @@ versus `auto` gave 60.30 → 66.89 tokens/s and 16.72 → 15.11 ms at p95
 with the same 8,192-token prefix and 64 decode steps. The test confirmed
 that the two requests actually used FP32 and FP16 respectively and
 produced the same 64-token continuation.
+
+A follow-up at 4,096 prefilled positions using the updated 64-position
+FP16 tiles measured 69.89 → 76.93 decode steps/s. The KV payload for
+4,160 reserved positions fell from 845 to 422.5 MiB. All 64 fixed-input
+predictions and all 64 autoregressive tokens matched. The maximum
+relative L2 difference in the decode logits was `5.77e-4`. A separate
+run through the normal workspace policy selected FP16 under `auto`,
+measured 69.62 → 76.35 steps/s and reproduced the same token parity.
+The automatic policy starts at 4,096 reserved positions.
 
 The KV payload for 8,256 allocated positions fell from 1,677 to 838.5 MiB.
 This measures cache storage and excludes weights, padding and scratch
@@ -107,6 +116,45 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_F16_KV_STEPS=64 \
   GOPHERLLM_MINISTRAL_F16_KV_MODEL=/path/to/Ministral-3-3B-Instruct-2512-Q4_K_M.gguf \
   go test -tags metal ./internal/engine -run '^TestMetalMinistralF16KV$' -count=2 -v
 ```
+
+### HTTP comparison at four prompt lengths
+
+On 2026-12-04, two loopback Metal servers on an M2 Max with 32 GiB ran
+the same Ministral 3B Instruct Q4_K_M weights and eight threads. They used
+`GOPHERLLM_KV_I8=0` and `GOPHERLLM_KV_F16=0` or `1`. The harness cleared
+the model's prompt cache before each request. The API reported zero reused
+prompt tokens for all 24 measured requests.
+
+The [paired evaluator](../../cmd/gopherllm-eval/README.md) warmed each setup
+once at each length, then ran three measured pairs with alternating request
+order. Each request generated 64 tokens at temperature zero. The figures
+below are medians. HTTP decoding uses the interval between the first and
+last content chunks. TTFT measures the interval from request to first content.
+
+| Prompt tokens | HTTP decode, FP32 → FP16 (tokens/s) | Change | TTFT, FP32 → FP16 (s) | Sampled peak RSS, FP32 → FP16 (GiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 520 | 68.19 → 74.58 | +9.4% | 1.13 → 0.98 | 1.78 → 0.97 |
+| 2,056 | 65.79 → 68.72 | +4.5% | 4.23 → 4.24 | 2.09 → 1.12 |
+| 4,104 | 57.15 → 66.08 | +15.6% | 11.09 → 10.20 | 2.45 → 0.52 |
+| 8,200 | 48.39 → 54.53 | +12.7% | 36.35 → 28.47 | 2.51 → 1.34 |
+
+All 12 pairs returned identical text and included both `CEDAR-47` and
+`north gate`. Each prompt asked for a visitor bulletin using an opening
+harbor field note placed before unrelated archive entries. At 8,200 tokens
+the server log independently measured 49.15 → 55.38 decode tokens/s.
+
+System-wide swap usage rose from 13.69 to 23.67 GiB during the run, including
+manifest hashing, and individual request times varied. RSS reflects the
+resident pages attributed to each process at 100 ms intervals. Paging and
+shared mappings affect these values.
+
+A separate run of `TestMetalMinistralF16KV` used the normal workspace policy
+at 4,096 prompt tokens with 32 paired decode steps. The test confirmed the
+cache formats directly. For 4,128 reserved positions, the KV payload fell
+from 838.5 to 419.25 MiB. The reciprocal of the median step time improved
+from 45.48 to 47.73 steps/s, while p95 step time rose from 30.37 to 35.15 ms.
+All 32 greedy continuation tokens matched and the maximum relative L2 error
+in the sampled decode logits was `5.54e-4`.
 
 ### Offline LoRA export and inference
 
@@ -427,14 +475,48 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_MODEL=/path/to/model.gguf \
     -count=1 -v
 ```
 
+## Single-tile decode attention
+
+With at most 32 visible positions, the Ministral 3B and 14B geometries
+use one Metal SIMD group per query head. The tile writes its normalized
+result directly from the online softmax state. This removes the
+threadgroup barrier and the reduction over tile summaries.
+
+Two runs per Q4_K_M checkpoint on an M2 Max used eight CPU threads,
+FP32 KV and eight prompt tokens. Each run warmed both schedules and
+measured 24 complete greedy steps in ABBA order. The rates are
+reciprocals of each run's median step time. Paired gains are medians
+of the throughput ratios at the same decode position.
+
+| Checkpoint | Control → single tile, steps/s | Median paired gain | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Ministral 3B Instruct | 93.84 → 94.23 | 0.33% | 21/24 |
+| Ministral 3B Instruct | 91.24 → 91.51 | 0.43% | 21/24 |
+| Ministral 14B Reasoning | 27.60 → 27.86 | 1.14% | 21/24 |
+| Ministral 14B Reasoning | 27.06 → 27.57 | 1.59% | 23/24 |
+
+The greedy choices, residuals, normalized state and newly stored KV
+rows were bitwise identical. Both schedules borrowed mapped weights
+with zero copied projection bytes. A synthetic test also checks FP32
+and FP16 KV against the original schedule in a sliding window.
+
+```sh
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_KV_F16=0 \
+  GOPHERLLM_ATTENTION_MODEL=/path/to/model.gguf GOPHERLLM_ATTENTION_SINGLE_AB=1 \
+  go test -tags metal ./internal/engine \
+    -run '^TestMetalConfiguredAttentionBenchmark$' -count=2 -v
+```
+
+Set `GOPHERLLM_METAL_DENSE_SINGLE_ATTENTION_TILE=0` to select the original
+schedule for short attention in a normal run.
+
 ## Paired query heads with 32-position attention blocks
 
-At more than 4,096 visible positions, the 32-query-head, 8-KV-head geometry
-used by both checkpoints defaults to a paired attention tile. A SIMD group
-loads a key/value tile once for two query heads. Each head keeps its own
-online softmax and writes the same partial results for the existing merge.
-Shorter windows use the original schedule. Both modes below use
-32-position blocks to isolate the effect of pairing the query heads.
+For a 32-query-head, 8-KV-head geometry, a SIMD group loads a key/value tile
+once for two query heads. Each head keeps its own online softmax and writes
+its partial results for the merge. This experiment used 32-position blocks
+in both modes to isolate the effect of pairing. The runtime also selects
+wider paired tiles at measured spans. [Tile width comparisons](optimization-experiments.md#64-position-tiles-for-intermediate-decode-contexts)
 
 The M2 Max comparison warmed both routes and ran 32 fixed-token decode steps
 with the two modes alternating in ABBA order at each position. The table
@@ -452,7 +534,8 @@ These figures describe warm long-context steps.
 Set `GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION=0` to use the former schedule.
 
 ```sh
-GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_ATTENTION_MODEL=/path/to/model.gguf \
+GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_KV_F16=0 \
+  GOPHERLLM_ATTENTION_MODEL=/path/to/model.gguf \
   GOPHERLLM_ATTENTION_PAIRED_AB=1 GOPHERLLM_ATTENTION_DEPTH=8192 \
   go test -tags metal ./internal/engine \
     -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v

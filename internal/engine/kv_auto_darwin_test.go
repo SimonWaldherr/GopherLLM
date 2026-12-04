@@ -47,7 +47,7 @@ func TestMetalKVAutoEligibility(t *testing.T) {
 		{"hybrid runtime", func(r *Runner) { r.kind = loadedQwen35 }},
 		{"other dense architecture", func(r *Runner) { r.config.Arch = "qwen3" }},
 		{"other geometry", func(r *Runner) { r.config.NLayers-- }},
-		{"short model context", func(r *Runner) { r.config.MaxSeqLen = 4096 }},
+		{"short model context", func(r *Runner) { r.config.MaxSeqLen = 4095 }},
 		{"sliding window", func(r *Runner) { r.config.SlidingWindow = 4096 }},
 		{"unsupported resident projection", func(r *Runner) { r.standard.Layers[0].WK.Type = GGMLTypeQ5_K }},
 		{"unprepared output head", func(r *Runner) { r.standard.Output.Metal = nil }},
@@ -67,16 +67,16 @@ func TestMetalKVAutoEligibility(t *testing.T) {
 	if !r.autoMetalKV || other.autoMetalKV {
 		t.Fatal("auto tuning should enable the policy on the selected runner only")
 	}
-	if got, auto := r.generationKVFormat(8192, false); got != kvF16 || !auto {
+	if got, auto := r.generationKVFormat(4096, false); got != kvF16 || !auto {
 		t.Fatalf("eligible long runner format=%v automatic=%v", got, auto)
 	}
 	t.Setenv("GOPHERLLM_KV_F16", "0")
-	if got, auto := r.generationKVFormat(8192, false); got != kvF32 || auto {
+	if got, auto := r.generationKVFormat(4096, false); got != kvF32 || auto {
 		t.Fatalf("explicit precise format=%v automatic=%v", got, auto)
 	}
 	t.Setenv("GOPHERLLM_KV_F16", "auto")
 	t.Setenv("GOPHERLLM_METAL_DENSE_F16_KV", "0")
-	if _, auto := r.generationKVFormat(8192, false); auto {
+	if _, auto := r.generationKVFormat(4096, false); auto {
 		t.Fatal("disabled resident FP16 path was selected")
 	}
 }

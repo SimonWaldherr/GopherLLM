@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,15 +36,35 @@ func TestRealMacDecodeMidAttention(t *testing.T) {
 		}
 		pairs = n
 	}
-	const steps = 48
+	steps := 48
+	if raw := os.Getenv("GOPHERLLM_REAL_MAC_STEPS"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 128 {
+			t.Fatal("GOPHERLLM_REAL_MAC_STEPS must be in 1..128")
+		}
+		steps = n
+	}
+	option, candidate := "GOPHERLLM_METAL_DENSE_MID_ATTENTION", ""
+	switch os.Getenv("GOPHERLLM_REAL_MAC_ATTENTION") {
+	case "force-mid":
+		candidate = "1"
+	case "force-128":
+		candidate = "128"
+	case "wide":
+		option = "GOPHERLLM_METAL_DENSE_WIDE_ATTENTION"
+	case "force-wide":
+		option, candidate = "GOPHERLLM_METAL_DENSE_WIDE_ATTENTION", "1"
+	case "":
+	default:
+		t.Fatal("GOPHERLLM_REAL_MAC_ATTENTION must be force-mid, force-128, wide or force-wide")
+	}
 	compare := func(depth int, cacheInfo func() map[string]any, run func([]uint32)) {
-		const option = "GOPHERLLM_METAL_DENSE_MID_ATTENTION"
 		t.Helper()
 		tokens := make([]uint32, steps)
 		var want string
 		sample := func(pair int, optimized bool) {
 			if optimized {
-				t.Setenv(option, "")
+				t.Setenv(option, candidate)
 			} else {
 				t.Setenv(option, "0")
 			}
@@ -60,13 +81,13 @@ func TestRealMacDecodeMidAttention(t *testing.T) {
 			}
 			digest := specABDigest(tokens)
 			if want != "" && want != digest {
-				t.Fatalf("context %d: different predicted tokens with 64-position attention=%t", depth, optimized)
+				t.Fatalf("context %d: different predicted tokens with alternate attention=%t", depth, optimized)
 			}
 			want = digest
 			fields := cacheInfo()
 			for k, v := range map[string]any{
 				"depth": depth, "pair": pair, "optimized": optimized, "seconds": elapsed,
-				"tokens": steps, "tokens_per_second": steps / elapsed, "token_digest": digest,
+				"tokens": steps, "tokens_per_second": float64(steps) / elapsed, "token_digest": digest,
 				"decode_pageins": after - before,
 			} {
 				fields[k] = v
@@ -82,6 +103,16 @@ func TestRealMacDecodeMidAttention(t *testing.T) {
 	}
 
 	depths := []int{1536, 4096}
+	if raw := os.Getenv("GOPHERLLM_REAL_MAC_DEPTHS"); raw != "" {
+		depths = nil
+		for _, field := range strings.Split(raw, ",") {
+			n, err := strconv.Atoi(field)
+			if err != nil || n < 1 || n > metalDenseMaxKVLen-steps || len(depths) > 0 && n <= depths[len(depths)-1] {
+				t.Fatal("GOPHERLLM_REAL_MAC_DEPTHS must list increasing valid prefix lengths")
+			}
+			depths = append(depths, n)
+		}
+	}
 	ctx := context.Background()
 	if kind == "voxtral" {
 		m, err := OpenVoxtral(ctx, path, WithVoxtralMetal(true))
