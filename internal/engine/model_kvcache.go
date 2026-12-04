@@ -4,10 +4,12 @@ package engine
 // one flat slice per layer laid out position-major: position p's keys occupy
 // K[layer][p*PerPosKDim : (p+1)*PerPosKDim] (all KV heads concatenated), and
 // likewise for V. Sized to prompt+max_tokens (capped at the model context
-// length) and reused by Runner when capacity permits; there is no ring/eviction
-// and generation stops at its request-local cache length.
+// length) and reused by Runner when capacity permits. Ergo may retain only a
+// sliding window for its local layers, while its global layers hold every row.
 type KVCache struct {
 	inkling    *inklingCache
+	ergoWindow int
+	ergoLocal  []bool
 	K          [][]float32
 	V          [][]float32
 	PerPosKDim int
@@ -72,22 +74,38 @@ func (c *KVCache) kvFormat() kvFormat {
 // NewKVCache allocates an f32 cache for `layers` layers of maxLen positions
 // with the given per-position K and V widths (see KVCache).
 func NewKVCache(layers, kDim, vDim, maxLen int) *KVCache {
+	return newKVCacheF32WithRows(layers, kDim, vDim, maxLen, nil)
+}
+
+func newKVCacheF32WithRows(layers, kDim, vDim, maxLen int, rows func(int) int) *KVCache {
 	k := make([][]float32, layers)
 	v := make([][]float32, layers)
 	for i := range layers {
-		k[i] = makeKVF32(maxLen * kDim)
-		v[i] = makeKVF32(maxLen * vDim)
+		length := maxLen
+		if rows != nil {
+			length = rows(i)
+		}
+		k[i] = makeKVF32(length * kDim)
+		v[i] = makeKVF32(length * vDim)
 	}
 	return &KVCache{K: k, V: v, PerPosKDim: kDim, PerPosVDim: vDim, MaxLen: maxLen}
 }
 
 // NewKVCacheF16 is NewKVCache with half-precision row storage.
 func NewKVCacheF16(layers, kDim, vDim, maxLen int) *KVCache {
+	return newKVCacheF16WithRows(layers, kDim, vDim, maxLen, nil)
+}
+
+func newKVCacheF16WithRows(layers, kDim, vDim, maxLen int, rows func(int) int) *KVCache {
 	k := make([][]uint16, layers)
 	v := make([][]uint16, layers)
 	for i := range layers {
-		k[i] = makeKVF16(maxLen * kDim)
-		v[i] = makeKVF16(maxLen * vDim)
+		length := maxLen
+		if rows != nil {
+			length = rows(i)
+		}
+		k[i] = makeKVF16(length * kDim)
+		v[i] = makeKVF16(length * vDim)
 	}
 	return &KVCache{K16: k, V16: v, F16: true, PerPosKDim: kDim, PerPosVDim: vDim, MaxLen: maxLen}
 }
@@ -97,13 +115,21 @@ func NewKVCacheF16(layers, kDim, vDim, maxLen int) *KVCache {
 // constructor does not re-check alignment itself, matching NewKVCacheF16's
 // contract of trusting its caller's format decision.
 func NewKVCacheI8(layers, kDim, vDim, maxLen int) *KVCache {
+	return newKVCacheI8WithRows(layers, kDim, vDim, maxLen, nil)
+}
+
+func newKVCacheI8WithRows(layers, kDim, vDim, maxLen int, rows func(int) int) *KVCache {
 	k := make([][]byte, layers)
 	v := make([][]byte, layers)
 	kRowBytes := q8RowBytes(kDim)
 	vRowBytes := q8RowBytes(vDim)
 	for i := range layers {
-		k[i] = make([]byte, maxLen*kRowBytes)
-		v[i] = make([]byte, maxLen*vRowBytes)
+		length := maxLen
+		if rows != nil {
+			length = rows(i)
+		}
+		k[i] = make([]byte, length*kRowBytes)
+		v[i] = make([]byte, length*vRowBytes)
 	}
 	return &KVCache{K8: k, V8: v, I8: true, PerPosKDim: kDim, PerPosVDim: vDim, MaxLen: maxLen}
 }
@@ -124,13 +150,17 @@ func desiredKVFormat(allowI8 bool) kvFormat {
 }
 
 func newKVCacheWithFormat(layers, kDim, vDim, maxLen int, format kvFormat) *KVCache {
+	return newKVCacheWithRows(layers, kDim, vDim, maxLen, format, nil)
+}
+
+func newKVCacheWithRows(layers, kDim, vDim, maxLen int, format kvFormat, rows func(int) int) *KVCache {
 	switch format {
 	case kvI8:
-		return NewKVCacheI8(layers, kDim, vDim, maxLen)
+		return newKVCacheI8WithRows(layers, kDim, vDim, maxLen, rows)
 	case kvF16:
-		return NewKVCacheF16(layers, kDim, vDim, maxLen)
+		return newKVCacheF16WithRows(layers, kDim, vDim, maxLen, rows)
 	default:
-		return NewKVCache(layers, kDim, vDim, maxLen)
+		return newKVCacheF32WithRows(layers, kDim, vDim, maxLen, rows)
 	}
 }
 
@@ -150,6 +180,14 @@ func (c *KVCache) layerCount() int {
 // storeKV writes one position's K and V rows into the cache in its native
 // element format.
 func (c *KVCache) storeKV(l, pos int, k, v []float32) {
+	if c.ergoWindow != 0 && c.ergoLocal[l] {
+		pos %= c.ergoWindow
+		c.storeKVRow(l, pos+c.ergoWindow, k, v)
+	}
+	c.storeKVRow(l, pos, k, v)
+}
+
+func (c *KVCache) storeKVRow(l, pos int, k, v []float32) {
 	switch c.kvFormat() {
 	case kvI8:
 		kRowBytes := q8RowBytes(c.PerPosKDim)
@@ -182,6 +220,7 @@ func (c *KVCache) attendHead(l, kvH int, query []float32, keyHeadDim, valueHeadD
 // logit. GPT-OSS appends that logit to each head's softmax denominator without
 // adding a value row, which dampens attention when the learned sink wins.
 func (c *KVCache) attendHeadWithSink(l, kvH int, query []float32, keyHeadDim, valueHeadDim, startT, endT int, scale, softcap, alibiSlope, sink float32, hasSink bool, out []float32) {
+	startT, endT = c.kvRowRange(l, startT, endT)
 	switch c.kvFormat() {
 	case kvI8:
 		onlineAttentionI8WithSink(query, c.K8[l][q8RowBytes(kvH*keyHeadDim):], c.V8[l][q8RowBytes(kvH*valueHeadDim):],
@@ -200,6 +239,7 @@ func (c *KVCache) attendHeadWithSink(l, kvH int, query []float32, keyHeadDim, va
 // Keeping their score and value passes adjacent lets the CPU reuse each K/V
 // cacheline instead of streaming the same cache once per query head.
 func (c *KVCache) attendHeadGroup(l, kvH int, queries []float32, queryHeads, keyHeadDim, valueHeadDim, startT, endT int, scale, softcap float32, out []float32) {
+	startT, endT = c.kvRowRange(l, startT, endT)
 	switch c.kvFormat() {
 	case kvI8:
 		onlineAttentionGroupI8(queries, c.K8[l][q8RowBytes(kvH*keyHeadDim):], c.V8[l][q8RowBytes(kvH*valueHeadDim):],
@@ -215,4 +255,14 @@ func (c *KVCache) attendHeadGroup(l, kvH int, queries []float32, queryHeads, key
 	onlineAttentionGroup(queries, c.K[l][kvH*keyHeadDim:], c.V[l][kvH*valueHeadDim:],
 		queryHeads, c.PerPosKDim, c.PerPosVDim, keyHeadDim, valueHeadDim,
 		startT, endT, scale, softcap, out)
+}
+
+// Mirroring each local window keeps its last rows contiguous across wrap.
+// The kernels still traverse the original chronological order.
+func (c *KVCache) kvRowRange(layer, start, end int) (int, int) {
+	if c.ergoWindow != 0 && c.ergoLocal[layer] {
+		physicalEnd := end%c.ergoWindow + c.ergoWindow
+		return physicalEnd - (end - start), physicalEnd
+	}
+	return start, end
 }

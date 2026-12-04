@@ -16,6 +16,8 @@ func TestIQCodebookWeights(t *testing.T) {
 		blockBytes int
 		hash       uint64
 	}{
+		{GGMLTypeIQ1_M, 56, 0xb12b6ce28a449a70},
+		{GGMLTypeIQ2_XXS, 66, 0x2f2ccb0d3342a2f9},
 		{GGMLTypeIQ2_XS, 74, 0x3aa129b798287de9},
 		{GGMLTypeIQ2_S, 82, 0x101edc01e3eab048},
 		{GGMLTypeIQ3_XXS, 98, 0xebcb12df8dd45ccf},
@@ -28,7 +30,15 @@ func TestIQCodebookWeights(t *testing.T) {
 				raw[i] = byte((i*131 + (i*i)>>3 + int(fixture.typ)*17) ^ (i>>2)*61)
 			}
 			for b, scale := range []uint16{0x3f40, 0xbc00, 0x3421, 0x0400, 0x8000, 0} {
-				binary.LittleEndian.PutUint16(raw[b*fixture.blockBytes:], scale)
+				block := raw[b*fixture.blockBytes:]
+				if fixture.typ == GGMLTypeIQ1_M {
+					for i := range 4 {
+						word := block[48+i*2:]
+						binary.LittleEndian.PutUint16(word, binaryLE16(word)&0xfff|(scale>>(4*i)&15)<<12)
+					}
+				} else {
+					binary.LittleEndian.PutUint16(block, scale)
+				}
 			}
 			model := buildGGUF(3, nil, []ggufTensor{{name: name, dims: []uint64{cols, rows}, dtype: fixture.typ, data: raw}})
 			file, err := ParseGGUFQuiet(model)
@@ -97,5 +107,25 @@ func TestIQCodebookWeights(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkErgoIQ2SProjection(b *testing.B) {
+	const rows, cols = 256, 8192
+	rowBytes, _ := GGMLTypeIQ2_S.DataSize(cols)
+	raw := make([]byte, rows*rowBytes)
+	for i := range raw {
+		raw[i] = byte(i*131 + i/7)
+	}
+	for i := 0; i < len(raw); i += 82 {
+		binary.LittleEndian.PutUint16(raw[i:], 0x3000)
+	}
+	w := Weight{Raw: raw, Rows: rows, Cols: cols, Type: GGMLTypeIQ2_S}
+	x := randomExpertInput(cols, 9000)
+	out := make([]float32, rows)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		dotIQRows(w, x, 0, rows, out)
 	}
 }

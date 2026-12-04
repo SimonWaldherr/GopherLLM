@@ -11,6 +11,10 @@ type iqBlockDecoder func(block []byte, out []float32)
 
 func iqBlockDecoderFor(typ GGMLType) iqBlockDecoder {
 	switch typ {
+	case GGMLTypeIQ1_M:
+		return decodeIQ1MBlock
+	case GGMLTypeIQ2_XXS:
+		return decodeIQ2XXSBlock
 	case GGMLTypeIQ2_XS:
 		return decodeIQ2XSBlock
 	case GGMLTypeIQ2_S:
@@ -58,6 +62,52 @@ func expandIQGrid(out []float32, grid uint64, signs byte, scale float32) {
 	out[7] = float32(int8(values>>56)) * scale
 }
 
+// IQ1_M interleaves the FP16 block scale across the high nibbles of
+// the four scale words. Each code selects a ternary grid and a signed offset.
+func decodeIQ1MBlock(block []byte, out []float32) {
+	var scales [4]uint16
+	var bits uint16
+	for i := range scales {
+		scales[i] = binaryLE16(block[48+2*i:])
+		bits |= (scales[i] >> 12) << (4 * i)
+	}
+	d := F16ToF32(bits)
+	for group := range 8 {
+		scale := scales[group/2] >> (6 * (group % 2))
+		for lane := range 4 {
+			index := group*4 + lane
+			hi := block[32+index/2] >> (4 * (index % 2))
+			grid := iq1Grid[uint16(block[index])|uint16(hi&7)<<8]
+			delta := float32(0.125)
+			if hi&8 != 0 {
+				delta = -delta
+			}
+			gain := d * float32(2*(scale>>(3*(lane/2))&7)+1)
+			row := out[index*8 : index*8+8]
+			for i := range row {
+				row[i] = gain * (float32(grid&3) - 1 + delta)
+				grid >>= 2
+			}
+		}
+	}
+}
+
+// IQ2_XXS packs four indices, four 7-bit signs and a scale nibble in
+// each little-endian 64-bit group of 32 weights.
+func decodeIQ2XXSBlock(block []byte, out []float32) {
+	d := F16ToF32(binaryLE16(block))
+	for group := range 8 {
+		packed := binary.LittleEndian.Uint64(block[2+group*8:])
+		signs := uint32(packed >> 32)
+		scale := d * (0.5 + float32(signs>>28)) * 0.25
+		for lane := range 4 {
+			grid := iq2XXSGrid[byte(packed>>(lane*8))]
+			expandIQGrid(out[group*32+lane*8:], grid, iqEvenSigns(byte(signs&127)), scale)
+			signs >>= 7
+		}
+	}
+}
+
 // IQ2_XS stores each eight-weight codebook index and sign mask together
 // in a 16-bit word. Each scale nibble covers two such words.
 func decodeIQ2XSBlock(block []byte, out []float32) {
@@ -79,12 +129,17 @@ func decodeIQ2SBlock(block []byte, out []float32) {
 	d := F16ToF32(binaryLE16(block))
 	for group := range 8 {
 		high, scales := block[66+group], block[74+group]
-		for lane := range 4 {
-			i := group*4 + lane
-			index := uint16(block[2+i]) | uint16(high>>(2*lane)&3)<<8
-			scale := d * (0.5 + float32(scales>>(4*(lane/2))&15)) * 0.25
-			expandIQGrid(out[i*8:], iq2SGrid[index], block[34+i], scale)
-		}
+		i := group * 4
+		lo := d * (0.5 + float32(scales&15)) * 0.25
+		hi := d * (0.5 + float32(scales>>4)) * 0.25
+		index0 := uint16(block[2+i]) | uint16(high&3)<<8
+		index1 := uint16(block[3+i]) | uint16(high>>2&3)<<8
+		index2 := uint16(block[4+i]) | uint16(high>>4&3)<<8
+		index3 := uint16(block[5+i]) | uint16(high>>6)<<8
+		expandIQGrid(out[i*8:], iq2SGrid[index0], block[34+i], lo)
+		expandIQGrid(out[i*8+8:], iq2SGrid[index1], block[35+i], lo)
+		expandIQGrid(out[i*8+16:], iq2SGrid[index2], block[36+i], hi)
+		expandIQGrid(out[i*8+24:], iq2SGrid[index3], block[37+i], hi)
 	}
 }
 

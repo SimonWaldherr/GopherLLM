@@ -237,7 +237,10 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 	// enough to want it ships sharded.
 	arch, _ := ResolveArchitecture(byNo[0].gguf)
 	inkling := arch == inklingArch
-	borrowShards := littleBit || inkling || arch == "mistral4"
+	borrowShards := littleBit || inkling || arch == "mistral4" || arch == ergoArch
+	if arch == ergoArch && !allMapped {
+		return nil, 0, fmt.Errorf("ergo: split GGUF weights require a memory map for every shard")
+	}
 	if options.OutOfCore || (borrowShards && allMapped) {
 		var shardedTensors []TensorInfo
 		var metadata map[string]MetaValue

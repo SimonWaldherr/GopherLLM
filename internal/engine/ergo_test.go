@@ -11,6 +11,11 @@ import (
 )
 
 func tinyErgoGGUF(omit string) []byte {
+	meta, tensors := tinyErgoTensors(omit)
+	return buildGGUF(3, meta, tensors)
+}
+
+func tinyErgoTensors(omit string) ([]ggufKV, []ggufTensor) {
 	const dim, hidden, expertCount = 4, 8, 2
 	tokens := []any{"<unk>", "<eos>", "<bos>", ergoTurnStart, ergoThinkOpen, ergoThinkEnd, ergoCallStart, ergoCallEnd, ergoTurnEnd, "a", "b"}
 	meta := []ggufKV{
@@ -76,7 +81,7 @@ func tinyErgoGGUF(omit string) []byte {
 			add(p+"ffn_post_shexp_norm.weight", onesF32(dim), dim)
 		}
 	}
-	return buildGGUF(3, meta, tensors)
+	return meta, tensors
 }
 
 func TestErgoGGUFDecodeAndMmap(t *testing.T) {
@@ -190,5 +195,76 @@ func TestErgoStreamSeparatesChannelsAcrossChunks(t *testing.T) {
 	}
 	if !splitter.Flush(emit) || reasoning.String() != "thought" || answer.String() != "answer tail" {
 		t.Fatalf("reasoning=%q answer=%q", reasoning.String(), answer.String())
+	}
+}
+
+func TestErgoWindowedKVMatchesFullCache(t *testing.T) {
+	cfg := Config{Arch: ergoArch, NLayers: 2, SlidingWindow: 4, SWAPattern: []bool{true, false}}
+	r := &Runner{arch: ergoArch, config: cfg}
+	const dim, length = 32, 19
+	for _, format := range []kvFormat{kvF32, kvF16, kvI8} {
+		full := newKVCacheWithFormat(cfg.NLayers, dim, dim, length, format)
+		compact := r.allocateGenerationKV(cfg.NLayers, dim, dim, length, format)
+		wantBytes := kvCacheBytes(1, dim, dim, length+2*cfg.SlidingWindow, format)
+		if got := kvCacheStorageBytes(compact); got != wantBytes {
+			t.Fatalf("format %d: stored %d bytes, want %d", format, got, wantBytes)
+		}
+		if copyKVPrefix(full, compact, length) != 0 {
+			t.Fatal("a rolling window cannot be copied as a complete prefix")
+		}
+		query := randomExpertInput(2*dim, 900)
+		for pos := range length {
+			k := randomExpertInput(dim, int64(pos+1))
+			v := randomExpertInput(dim, int64(pos+101))
+			for layer := range cfg.NLayers {
+				full.storeKV(layer, pos, k, v)
+				compact.storeKV(layer, pos, k, v)
+				start := 0
+				if cfg.layerUsesSWA(layer) {
+					start = max(0, pos+1-cfg.SlidingWindow)
+				}
+				want, got := make([]float32, 2*dim), make([]float32, 2*dim)
+				full.attendHeadGroup(layer, 0, query, 2, dim, dim, start, pos, 0.2, 0, want)
+				compact.attendHeadGroup(layer, 0, query, 2, dim, dim, start, pos, 0.2, 0, got)
+				requireMoEPrefillExact(t, got, want)
+				full.attendHead(layer, 0, query[:dim], dim, dim, start, pos, 0.2, 0, want[:dim])
+				compact.attendHead(layer, 0, query[:dim], dim, dim, start, pos, 0.2, 0, got[:dim])
+				requireMoEPrefillExact(t, got[:dim], want[:dim])
+			}
+		}
+	}
+}
+
+func TestErgoGeneratesFromMappedShards(t *testing.T) {
+	meta, tensors := tinyErgoTensors("")
+	dir := t.TempDir()
+	shard := func(i int) string { return filepath.Join(dir, fmt.Sprintf("ergo-%05d-of-00002.gguf", i+1)) }
+	for i, part := range [][]ggufTensor{tensors[:len(tensors)/2], tensors[len(tensors)/2:]} {
+		kvs := []ggufKV{{"split.no", ggufU16, uint16(i)}, {"split.count", ggufU16, uint16(2)}}
+		if i == 0 {
+			kvs = append(kvs, meta...)
+		}
+		if err := os.WriteFile(shard(i), buildGGUF(3, kvs, part), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, outOfCore := range []bool{false, true} {
+		r, _, err := RunnerFromPathWithOptions(shard(0), LoadOptions{OutOfCore: outOfCore, Prefault: MmapPrefaultNone})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Close()
+		if len(r.extraMappedFiles) != 2 || len(r.standard.Layers[1].MoE.Up.Weight.Raw) == 0 {
+			t.Fatal("Ergo copied its split expert weights")
+		}
+		opts := DefaultGenerationOptions()
+		opts.SystemPrompt = "a"
+		opts.MaxTokens = 4
+		opts.Sampler.Temperature = 0
+		var text strings.Builder
+		result, err := r.GenerateStream("ab", opts, func(chunk string) { text.WriteString(chunk) })
+		if err != nil || result.Stats.GeneratedTokens != 4 || text.Len() == 0 {
+			t.Fatalf("out-of-core=%t: %+v, %q, err=%v", outOfCore, result, text.String(), err)
+		}
 	}
 }

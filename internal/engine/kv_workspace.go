@@ -102,7 +102,15 @@ func kvCacheStorageBytes(cache *KVCache) int64 {
 		}
 		return bytes
 	}
-	return kvCacheBytes(cache.layerCount(), cache.PerPosKDim, cache.PerPosVDim, cache.MaxLen, cache.kvFormat())
+	positions := int64(cache.layerCount()) * int64(cache.MaxLen)
+	if cache.ergoWindow != 0 {
+		for _, local := range cache.ergoLocal {
+			if local {
+				positions -= int64(cache.MaxLen - 2*cache.ergoWindow)
+			}
+		}
+	}
+	return positions * kvCacheBytes(1, cache.PerPosKDim, cache.PerPosVDim, 1, cache.kvFormat())
 }
 
 func grownKVCacheLen(current, required, limit int, config Config) int {
@@ -125,7 +133,7 @@ func grownKVCacheLen(current, required, limit int, config Config) int {
 // It intentionally excludes Nemotron-H's recurrent state; prefix reuse for
 // that hybrid architecture stays disabled until its state can be copied too.
 func copyKVPrefix(dst, src *KVCache, positions int) int {
-	if dst == nil || src == nil || positions <= 0 || dst.kvFormat() != src.kvFormat() ||
+	if dst == nil || src == nil || dst.ergoWindow != 0 || src.ergoWindow != 0 || positions <= 0 || dst.kvFormat() != src.kvFormat() ||
 		dst.PerPosKDim != src.PerPosKDim || dst.PerPosVDim != src.PerPosVDim ||
 		dst.layerCount() != src.layerCount() {
 		return 0
@@ -176,7 +184,7 @@ func (r *Runner) prefixCacheSupported(cache *KVCache) bool {
 }
 
 func (r *Runner) prefixCacheSupportedWithMTP(cache *KVCache, useMTP bool) bool {
-	if cache == nil || cache != r.workspaceCache {
+	if cache == nil || cache != r.workspaceCache || cache.ergoWindow != 0 {
 		return false
 	}
 	if r.kind == loadedQwen35 {
@@ -280,12 +288,20 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 	}
 	shapeCompatible := old != nil && old.layerCount() == layers && old.kvFormat() == desiredFormat &&
 		old.PerPosKDim == kDim && old.PerPosVDim == vDim
+	window := r.config.SlidingWindow
+	ergoLinear := r.arch == ergoArch && window > 0 && cacheLen-window <= window
+	if ergoLinear && old != nil && old.ergoWindow != 0 {
+		shapeCompatible = false
+	}
 	cache := old
 	compatible := shapeCompatible && old.MaxLen >= cacheLen
 	if !compatible {
 		targetLen := cacheLen
 		if shapeCompatible {
 			targetLen = grownKVCacheLen(old.MaxLen, cacheLen, r.config.MaxSeqLen, r.config)
+		}
+		if ergoLinear {
+			targetLen = min(targetLen, 2*window)
 		}
 		if autoF16 {
 			targetLen = min(targetLen, metalDenseMaxKVLen)
@@ -296,8 +312,8 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 		if targetLen > cacheLen && kvCacheBytes(layers, kDim, vDim, targetLen, desiredFormat)+mtpKVBytes(targetLen, desiredFormat) > maxReusableKVCacheBytes {
 			targetLen = cacheLen
 		}
-		cache = newKVCacheWithFormat(layers, kDim, vDim, targetLen, desiredFormat)
-		bytes := kvCacheBytes(layers, kDim, vDim, targetLen, cache.kvFormat()) + mtpKVBytes(targetLen, cache.kvFormat())
+		cache = r.allocateGenerationKV(layers, kDim, vDim, targetLen, desiredFormat)
+		bytes := kvCacheStorageBytes(cache) + mtpKVBytes(targetLen, cache.kvFormat())
 		if bytes <= maxReusableKVCacheBytes {
 			r.workspaceCache = cache
 			if shapeCompatible && r.prefixCache.cache == old && r.kind != loadedNemotronH && r.kind != loadedMamba2 {
@@ -382,4 +398,19 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 	}
 	r.workspaceBuf.metalMapping = r.metalMapping
 	return cache, r.workspaceBuf
+}
+
+func (r *Runner) allocateGenerationKV(layers, kDim, vDim, length int, format kvFormat) *KVCache {
+	window := r.config.SlidingWindow
+	if r.arch != ergoArch || window <= 0 || window >= length-window {
+		return newKVCacheWithFormat(layers, kDim, vDim, length, format)
+	}
+	cache := newKVCacheWithRows(layers, kDim, vDim, length, format, func(layer int) int {
+		if r.config.layerUsesSWA(layer) {
+			return 2 * window
+		}
+		return length
+	})
+	cache.ergoWindow, cache.ergoLocal = window, r.config.SWAPattern
+	return cache
 }

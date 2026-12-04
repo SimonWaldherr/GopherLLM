@@ -1533,22 +1533,29 @@ UD-Q3_K_XL GGUFs use the fixed-loop layout. See the
 [Inkling 2 Mini guide](docs/inkling2.md) for checkpoints and launch commands.
 
 **Amazon Ergo 1.0** uses the native Go decoder with an `ergo` GGUF.
-GopherLLM can fetch the split weights from Hugging Face and memory-map each
-shard directly in CPU-only out-of-core mode:
+Split shards stay memory-mapped. CPU-only out-of-core mode keeps routed
+expert matrices and their output norms demand-paged.
 
 ```sh
-bin/gopherllm hf:Firworks/Ergo-IQ2_S-GGUF:IQ2_S --out-of-core \
+bin/gopherllm hf:HumanjavaEnterprises/Ergo-upstream-GGUF:IQ2_XXS --out-of-core \
   --max-tokens 512 --prompt 'How does a Go channel coordinate two goroutines?'
 ```
 
-The IQ2_S checkpoint occupies about 361 GB on disk. Amazon's original
-[MXFP4 safetensors checkpoint](https://huggingface.co/Amazon-FMR/Ergo) occupies
-626 GB and requires conversion to Ergo GGUF before opening it in GopherLLM.
-Out-of-core loading keeps routed expert matrices and their output norms
-demand-paged. Expect storage bandwidth to dominate decoding when those
-weights cannot stay resident. The Ergo GGUF header and synthetic CPU decoding
-have been tested. Full-checkpoint generation and throughput are unverified.
-[IQ2_S checkpoint and layout](https://huggingface.co/Firworks/Ergo-IQ2_S-GGUF)
+The IQ2_XXS checkpoint takes 265.5 GiB across seven shards. The
+[IQ2_S checkpoint](https://huggingface.co/Firworks/Ergo-IQ2_S-GGUF) takes
+336.4 GiB. Amazon's [original MXFP4 safetensors](https://huggingface.co/Amazon-FMR/Ergo)
+take 626 GB and require conversion to Ergo GGUF. DSpark is a draft network
+for the full model. When the experts exceed available RAM, expect storage
+bandwidth to limit decoding.
+
+Long requests keep a rolling K/V window for Ergo's local-attention layers.
+The global layers still cover the whole context. At 4,096 positions, the
+FP32 KV allocation for the 64-layer checkpoint falls from 2 GiB to 896 MiB.
+Requests using the rolling cache prefill again for each turn. The GGUF
+headers and synthetic local generation have been tested. Full-checkpoint
+generation and throughput are unverified.
+[IQ2_XXS checkpoint](https://huggingface.co/HumanjavaEnterprises/Ergo-upstream-GGUF/tree/main) ·
+[DSpark model card](https://huggingface.co/Amazon-FMR/Ergo-dspark)
 
 The architecture value is only accepted when its execution graph and expected
 tensor layout are implemented; an unknown GGUF is not treated as Llama merely

@@ -1417,8 +1417,8 @@ func ForwardHiddenGemma4(config Config, weights Gemma4Weights, cache *KVCache, b
 // one flat slice per layer laid out position-major: position p's keys occupy
 // K[layer][p*PerPosKDim : (p+1)*PerPosKDim] (all KV heads concatenated), and
 // likewise for V. Sized to prompt+max_tokens (capped at the model context
-// length) and reused by Runner when capacity permits; there is no ring/eviction
-// and generation stops at its request-local cache length.
+// length) and reused by Runner when capacity permits. Ergo may retain only a
+// sliding window for its local layers, while its global layers hold every row.
 type KVCache = engineimpl.KVCache
 
 // NewKVCache allocates an f32 cache for `layers` layers of maxLen positions
