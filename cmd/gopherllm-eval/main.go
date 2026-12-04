@@ -7,11 +7,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -20,6 +18,9 @@ import (
 
 type fixture struct {
 	ID             string           `json:"id"`
+	MaxTokens      int              `json:"max_tokens,omitempty"`
+	AllowLength    bool             `json:"allow_length,omitempty"`
+	Equals         *string          `json:"equals,omitempty"`
 	Task           string           `json:"task"`
 	Messages       []map[string]any `json:"messages"`
 	Tools          []map[string]any `json:"tools,omitempty"`
@@ -38,7 +39,12 @@ type measurement struct {
 	Semantic           *bool    `json:"semantic_predicate_pass"`
 	TTFTMS             *float64 `json:"ttft_ms"`
 	EndToEndMS         float64  `json:"end_to_end_ms"`
+	MaxTokens          int      `json:"max_tokens"`
+	PromptTokens       *int     `json:"prompt_tokens"`
+	CachedPromptTokens *int     `json:"cached_prompt_tokens"`
 	CompletionTokens   int      `json:"completion_tokens"`
+	FinishReason       string   `json:"finish_reason,omitempty"`
+	OutputSHA256       string   `json:"output_sha256,omitempty"`
 	DecodeTPS          *float64 `json:"observed_decode_tokens_per_second"`
 	ClientHeapBytes    uint64   `json:"client_heap_bytes_after"`
 	ServerPeakRSSBytes *uint64  `json:"server_peak_rss_bytes"`
@@ -53,76 +59,21 @@ type runConfig struct {
 }
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
-func run() error {
-	endpoint := flag.String("url", "http://127.0.0.1:8080/v1/chat/completions", "compatible Chat Completions endpoint")
-	model := flag.String("model", "", "exact served model ID (required)")
-	fixturesPath := flag.String("fixtures", "", "JSON fixture array; default synthetic suite")
-	n := flag.Int("n", 3, "measured repetitions per fixture")
-	warmup := flag.Int("warmup", 1, "unmeasured full-suite repetitions")
-	maxTokens := flag.Int("max-tokens", 128, "completion token budget")
-	seed := flag.Int64("seed", 1, "sampling seed; temperature is fixed at zero")
-	timeout := flag.Duration("timeout", time.Minute, "per-request deadline")
-	hardware := flag.String("hardware", "unspecified", "server hardware description")
-	backend := flag.String("backend", "unspecified", "server backend")
-	tags := flag.String("build-tags", "unspecified", "server build tags")
-	quant := flag.String("quantization", "unspecified", "server model quantization")
-	serverPID := flag.Int("server-pid", 0, "optional local server PID for 100ms RSS sampling; loopback endpoints only")
-	revision := flag.String("server-revision", "unspecified", "server build revision")
-	flag.Parse()
-	u, err := url.Parse(*endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" {
-		return fmt.Errorf("url must be an HTTP(S) endpoint without credentials/query")
-	}
-	if *serverPID < 0 || *serverPID > 0 && u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost" && u.Hostname() != "::1" {
-		return fmt.Errorf("server-pid requires a local loopback endpoint")
-	}
-	if *model == "" || *n < 1 || *warmup < 0 || *maxTokens < 1 || *timeout <= 0 {
-		return fmt.Errorf("model, n, max-tokens and timeout must be valid")
-	}
-	fixtures := syntheticFixtures()
-	if *fixturesPath != "" {
-		data, err := os.ReadFile(*fixturesPath)
-		if err != nil {
-			return err
-		}
-		if err := json.Unmarshal(data, &fixtures); err != nil {
-			return err
-		}
-	}
-	if len(fixtures) == 0 {
-		return fmt.Errorf("fixture suite is empty")
-	}
-	enc := json.NewEncoder(os.Stdout)
-	_ = enc.Encode(map[string]any{"kind": "environment", "endpoint": *endpoint, "model": *model, "hardware": *hardware, "backend": *backend, "build_tags": *tags, "quantization": *quant, "server_revision": *revision, "temperature": 0, "seed": *seed, "max_tokens": *maxTokens, "warmup_repetitions": *warmup, "measured_repetitions": *n, "fixtures": len(fixtures), "client_go": runtime.Version(), "client_os": runtime.GOOS, "client_arch": runtime.GOARCH, "server_memory": "optional local ps RSS, 100ms sampling; null when unavailable", "server_pid": *serverPID, "semantic_method": "fixture predicates, not an LLM judge"})
-	cfg := runConfig{*endpoint, *model, os.Getenv("GOPHERLLM_EVAL_TOKEN"), *maxTokens, *seed, *timeout, *serverPID}
-	client := &http.Client{Timeout: *timeout}
-	failures := 0
-	for repeat := -*warmup; repeat < *n; repeat++ {
-		for _, f := range fixtures {
-			m := evaluate(context.Background(), client, cfg, f)
-			m.Repetition = repeat
-			if repeat >= 0 {
-				if !m.Conformant || !m.OutputValid || m.Semantic != nil && !*m.Semantic {
-					failures++
-				}
-				if err := enc.Encode(m); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if failures > 0 {
-		return fmt.Errorf("%d measured evaluations failed; see JSONL results", failures)
-	}
-	return nil
+
+type streamedCall struct {
+	Name, Args, ID string
 }
+
 func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixture) measurement {
-	m := measurement{Fixture: f.ID, Task: f.Task}
+	if f.MaxTokens > 0 {
+		cfg.maxTokens = f.MaxTokens
+	}
+	m := measurement{Fixture: f.ID, Task: f.Task, MaxTokens: cfg.maxTokens}
 	stopMemory := sampleRSS(parent, cfg.serverPID)
 	start := time.Now()
 	finish := func() measurement {
@@ -174,8 +125,8 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 	scanner := bufio.NewScanner(io.LimitReader(resp.Body, 16<<20))
 	scanner.Buffer(make([]byte, 8192), 1<<20)
 	scanner.Split(splitSSEEvents)
-	text := ""
-	calls := map[int]struct{ Name, Args, ID string }{}
+	var output strings.Builder
+	calls := make(map[int]streamedCall)
 	done, terminal, usageSeen := false, false, false
 	valid := true
 	reason := ""
@@ -200,7 +151,11 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 			Model  string          `json:"model"`
 			Error  json.RawMessage `json:"error"`
 			Usage  *struct {
-				CompletionTokens int `json:"completion_tokens"`
+				PromptTokens     *int `json:"prompt_tokens"`
+				CompletionTokens int  `json:"completion_tokens"`
+				PromptDetails    struct {
+					CachedTokens *int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
 			} `json:"usage"`
 			Choices []struct {
 				Index  int     `json:"index"`
@@ -224,6 +179,8 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 		}
 		if chunk.Usage != nil {
 			usageSeen = true
+			m.PromptTokens = chunk.Usage.PromptTokens
+			m.CachedPromptTokens = chunk.Usage.PromptDetails.CachedTokens
 			m.CompletionTokens = chunk.Usage.CompletionTokens
 		}
 		for _, choice := range chunk.Choices {
@@ -246,7 +203,7 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 				}
 				last = now
 			}
-			text += choice.Delta.Content
+			output.WriteString(choice.Delta.Content)
 			for _, call := range choice.Delta.Calls {
 				x := calls[call.Index]
 				x.Name += call.Function.Name
@@ -256,8 +213,11 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 			}
 		}
 	}
+	text := output.String()
 	m.Conformant = valid && done && terminal && usageSeen && scanner.Err() == nil
-	m.OutputValid = (reason == "stop" && strings.TrimSpace(text) != "") || (reason == "tool_calls" && len(calls) > 0)
+	m.FinishReason = reason
+	textFinished := reason == "stop" || f.AllowLength && reason == "length"
+	m.OutputValid = (textFinished && strings.TrimSpace(text) != "") || (reason == "tool_calls" && len(calls) > 0)
 	if f.ResponseFormat != nil {
 		var obj map[string]any
 		m.OutputValid = m.OutputValid && json.Unmarshal([]byte(text), &obj) == nil && obj != nil
@@ -275,13 +235,18 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 	}
 	if !m.Conformant {
 		m.Error = "invalid_or_incomplete_stream"
+	} else if m.OutputValid {
+		m.OutputSHA256 = outputDigest(text, calls)
 	}
 	if !first.IsZero() && last.After(first) && m.CompletionTokens > 1 && len(calls) == 0 {
 		v := float64(m.CompletionTokens-1) / last.Sub(first).Seconds()
 		m.DecodeTPS = &v
 	}
-	if len(f.Contains) > 0 || len(f.JSONEquals) > 0 || f.ToolName != "" {
+	if f.Equals != nil || len(f.Contains) > 0 || len(f.JSONEquals) > 0 || f.ToolName != "" {
 		pass := m.Conformant && m.OutputValid
+		if f.Equals != nil {
+			pass = pass && strings.TrimSpace(text) == *f.Equals
+		}
 		for _, word := range f.Contains {
 			pass = pass && strings.Contains(strings.ToLower(text), strings.ToLower(word))
 		}
@@ -291,9 +256,10 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 				pass = false
 			}
 			for k, want := range f.JSONEquals {
-				a, _ := json.Marshal(obj[k])
+				actual, exists := obj[k]
+				a, _ := json.Marshal(actual)
 				b, _ := json.Marshal(want)
-				pass = pass && bytes.Equal(a, b)
+				pass = pass && exists && bytes.Equal(a, b)
 			}
 		}
 		if f.ToolName != "" {
@@ -305,9 +271,10 @@ func evaluate(parent context.Context, client *http.Client, cfg runConfig, f fixt
 					matches = false
 				}
 				for k, want := range f.ToolArguments {
-					a, _ := json.Marshal(args[k])
+					actual, exists := args[k]
+					a, _ := json.Marshal(actual)
 					b, _ := json.Marshal(want)
-					matches = matches && bytes.Equal(a, b)
+					matches = matches && exists && bytes.Equal(a, b)
 				}
 				found = found || matches
 			}
