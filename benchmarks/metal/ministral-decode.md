@@ -550,3 +550,33 @@ On the M2 Max with Ministral 3B Instruct Q4_K_M, 8,192 prefix tokens and
 16.51 ms to 17.74 ms (60.6 → 56.4 tokens/s). The two routes chose the same
 32-token greedy continuation. The maximum relative L2 difference in the
 parity check was `1.05e-6`. The trial was removed after the throughput loss.
+
+## ARM64 decode with FP16 KV
+
+The CPU attention path keeps four query heads' weighted-value accumulators in
+NEON registers across a block of cached positions. It widens each shared FP16
+V tile once and applies the same sequence of FP32 fused multiply-adds as the
+per-row kernel.
+
+On an M2 Max with eight CPU threads, each local Q4_K_M model prefilled 256
+tokens. Both kernels then evaluated the same 32 decode positions, alternating
+ABBA and BAAB order. Rates are the reciprocal of the median complete greedy
+step time. The paired gain compares timings at the same decode position.
+
+| Checkpoint | Per-row → tiled, steps/s | Median paired gain | FP16 KV |
+|---|---:|---:|---:|
+| Ministral 3B Instruct | 24.28 → 25.60 | +2.27% | 29.25 MiB |
+| Ministral 14B Reasoning | 9.65 → 9.87 | +1.77% | 45 MiB |
+
+Both kernels produced identical greedy tokens, residuals, normalized hidden
+states and new K/V rows. Each retained the same compact cache.
+
+In a separate synthetic test of all 32 query heads, full attention fell
+from 141 to 108 µs at 512 positions and from 1.46 to 0.71 ms at 4,096
+positions. At 4,096 positions, the isolated weighted-value pass per four
+query heads fell from 153 to 61 µs with zero allocations.
+
+```sh
+go test ./internal/engine -run '^TestGQA4WeightedValuesF16BitExact$' \
+  -bench '^BenchmarkGQA4WeightedValuesF16$/^rows=(1024|4096)$' -count=3
+```

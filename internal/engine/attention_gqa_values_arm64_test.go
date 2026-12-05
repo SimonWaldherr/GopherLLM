@@ -231,3 +231,73 @@ func BenchmarkGQA4WeightedValues(b *testing.B) {
 		}
 	}
 }
+
+func gqa4WeightedValuesF16Prior(out []float32, values []uint16, scores []float32, dim, stride, span, start, rows int) {
+	for i := range rows {
+		offset := (start + i) * stride
+		if offset+dim > len(values) {
+			break
+		}
+		axpyF32F16x4(&out[0], &out[dim], &out[2*dim], &out[3*dim],
+			scores[i], scores[span+i], scores[2*span+i], scores[3*span+i], &values[offset], dim)
+	}
+}
+
+func TestGQA4WeightedValuesF16BitExact(t *testing.T) {
+	const dim, stride, start = 128, 1024, 3
+	patterns := [...]uint16{0, 0x8000, 1, 0x8001, 0x03ff, 0x83ff, 0x0400, 0x8400,
+		0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e35, 0xfe82}
+	for _, rows := range []int{16, 17, 256, 257, 513} {
+		span := rows + 5
+		values := make([]uint16, (start+rows-1)*stride+dim)
+		scores := benchFloatSlice(4 * span)
+		for _, special := range []bool{false, true} {
+			for i := range values {
+				if special {
+					values[i] = patterns[(i+i/stride)%len(patterns)]
+				} else {
+					values[i] = F32ToF16(float32((i+i/stride)%29-14) / 16)
+				}
+			}
+			for _, v := range [][]uint16{nil, values, values[:len(values)-1]} {
+				out := benchFloatSlice(4*dim + 2)
+				want := append([]float32(nil), out...)
+				gqa4WeightedValuesF16Prior(want[1:], v, scores, dim, stride, span, start, rows)
+				if !gqa4WeightedValuesF16(out[1:], v, scores, dim, stride, span, start, rows) {
+					// With fewer than 16 complete rows the caller uses its row loop.
+					if len(v) == len(values) {
+						t.Fatal("valid shape rejected")
+					}
+					gqa4WeightedValuesF16Prior(out[1:], v, scores, dim, stride, span, start, rows)
+				}
+				for i := range out {
+					if math.Float32bits(out[i]) != math.Float32bits(want[i]) {
+						t.Fatalf("rows=%d values=%d special=%t channel=%d: got %08x, want %08x", rows, len(v), special, i, math.Float32bits(out[i]), math.Float32bits(want[i]))
+					}
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkGQA4WeightedValuesF16(b *testing.B) {
+	const dim, stride = 128, 1024
+	for _, rows := range []int{16, 128, 1024, 4096, 32768} {
+		values := make([]uint16, (rows-1)*stride+dim)
+		for i := range values {
+			values[i] = F32ToF16(float32(i%29-14) / 16)
+		}
+		scores, out := benchFloatSlice(4*rows), make([]float32, dim*4)
+		for _, bulk := range []bool{false, true} {
+			b.Run(fmt.Sprintf("rows=%d/bulk=%t", rows, bulk), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					clear(out)
+					if !bulk || !gqa4WeightedValuesF16(out, values, scores, dim, stride, rows, 0, rows) {
+						gqa4WeightedValuesF16Prior(out, values, scores, dim, stride, rows, 0, rows)
+					}
+				}
+			})
+		}
+	}
+}
