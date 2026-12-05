@@ -6,7 +6,7 @@ const qwen4PrefillMinBatch = 4
 
 type qwen4PrefillScratch struct {
 	residual, ffn, inject, result, qkvGate []float32
-	rows, projected                        [qwen4PLEPrefetchSpan][]float32
+	rows, projected, betaAlpha             [qwen4PLEPrefetchSpan][]float32
 }
 
 func qwen4PrefillQKVRows(layers []qwen4Layer) (rows int) {
@@ -100,6 +100,28 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 				projected[j] = s.qkvGate[j*width : (j+1)*width : (j+1)*width]
 			}
 			matvecBatchNoQ8(l.qkvGate, rows, projected)
+			// The FFN result slab is free until the experts run.
+			betaAlpha := s.betaAlpha[:n]
+			if width := l.betaAlpha.Rows; width > 0 && width <= c.Dim {
+				for j := range betaAlpha {
+					betaAlpha[j] = s.result[j*width : (j+1)*width : (j+1)*width]
+				}
+				matvecBatchNoQ8(l.betaAlpha, rows, betaAlpha)
+			} else {
+				clear(betaAlpha)
+			}
+			for j, qkvGate := range projected {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				cut := len(qkvGate) - c.SSMInner
+				l.stepDeltaProjected(c, state.delta, rows[j], qkvGate[:cut], qkvGate[cut:], betaAlpha[j], scratch, b)
+				// Recurrence has consumed this row. Reuse it for the output
+				// projection's input and reuse the mixer rows for its output.
+				projected[j] = qkvGate[:c.SSMInner:c.SSMInner]
+				copy(projected[j], b.MambaY)
+			}
+			matvecBatchNoQ8(l.delta.Out, projected, rows)
 		}
 		for j := range tokens {
 			if err := ctx.Err(); err != nil {
@@ -108,10 +130,7 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 			scratch.residual = s.residual[j*wide : (j+1)*wide]
 			inject := s.inject[j*w.streams : (j+1)*w.streams]
 			if batchDelta {
-				qkvGate := projected[j]
-				cut := len(qkvGate) - c.SSMInner
-				l.forwardDeltaProjected(c, state.delta, rows[j], qkvGate[:cut], qkvGate[cut:], scratch, b)
-				qwen4HCScatter(scratch.residual, b.Proj, inject)
+				qwen4HCScatter(scratch.residual, rows[j], inject)
 			}
 			qwen4HCMix(&l.ffn, c, w.streams, w.lowRank, scratch)
 			copy(rows[j], scratch.mixed)

@@ -50,8 +50,9 @@ bin/gopherllm-metal "$model" --auto \
   selected blocks. DeltaNet has 32 value heads, 16 key groups, and a
   128-dimensional state per head. Text uses the same position on each axis
   of partial interleaved MRope.
-- Prefill groups up to 16 positions for fused DeltaNet QKV and gate
-  projections. Engram state and recurrent updates advance in token order.
+- Prefill groups up to 16 positions for the fused DeltaNet inputs,
+  beta/alpha and output projections. Engram state and recurrent updates
+  advance in token order.
   The projection scratch for this checkpoint is 768 KiB and is charged to
   the model's cache budget.
 - Four residual streams each have their own RMS normalization. A rank-256
@@ -239,6 +240,14 @@ projections moved median warm CPU prefill from 9.65 to 10.68 tok/s for a
 48-token prompt at context 256. Decode measured 8.64 and 8.76 tok/s,
 respectively. Both builds had 7.86 GiB peak RSS and the same 17 predictions
 across four warm samples per build.
+
+Batching beta/alpha and the output projection raised median CPU prefill
+from 10.40 to 11.57 tok/s on the same 48-token prompt. Both paths ran four
+warm samples in ABBA/ABBA order in one process with eight threads. The
+greedy choices agreed at the end of prefill and on the first decode step,
+with a logit RMSE below `2e-6` at both positions. The additional projections
+use the existing activation slabs. On a synthetic 16-token Q8_0 output
+projection with the same shape, the median fell from 4.11 to 2.65 ms.
 
 At that same workload, the final GopherLLM Metal build measured 10.05
 prefill and 9.18 decode tok/s, with 7.47 GiB peak RSS. The original

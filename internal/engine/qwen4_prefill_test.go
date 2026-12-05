@@ -8,14 +8,16 @@ import (
 
 func TestQwen4PrefillBatchesFusedGDN(t *testing.T) {
 	tests := []struct {
-		name      string
-		length    int
-		split     bool
-		wantBatch bool
+		name           string
+		length         int
+		split          bool
+		splitBetaAlpha bool
+		wantBatch      bool
 	}{
 		{name: "multi-chunk with short tail", length: 33, wantBatch: true},
 		{name: "short prompt", length: 3},
 		{name: "split projection in chunked prefill", length: 20, split: true},
+		{name: "split beta and alpha with batched QKV", length: 20, splitBetaAlpha: true, wantBatch: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -34,6 +36,13 @@ func TestQwen4PrefillBatchesFusedGDN(t *testing.T) {
 				r.qwen4.batchedExperts = true
 			}
 			c := r.config
+			if tc.splitBetaAlpha {
+				w := l.betaAlpha
+				cut := c.SSMHeads * w.Cols
+				l.delta.BetaProj = Weight{F32: w.F32[:cut], Rows: c.SSMHeads, Cols: w.Cols}
+				l.delta.AlphaProj = Weight{F32: w.F32[cut:], Rows: c.SSMHeads, Cols: w.Cols}
+				l.betaAlpha = Weight{}
+			}
 			// A byte-backed tiny Engram shares the recurrent layer. Its hash
 			// state and dilated convolution must span the same prompt chunks.
 			p := &r.qwen4.ple

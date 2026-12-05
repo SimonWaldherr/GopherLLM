@@ -600,21 +600,24 @@ func (l *qwen4Layer) forwardDelta(c Config, state *Qwen35Cache, s *qwen4Scratch,
 		l.delta.Gate.MatvecInto(s.mixed, &b.MambaZ)
 		qkv, gate = b.MambaIn, b.MambaZ
 	}
-	l.forwardDeltaProjected(c, state, s.mixed, qkv, gate, s, b)
+	l.stepDeltaProjected(c, state, s.mixed, qkv, gate, nil, s, b)
+	l.delta.Out.MatvecInto(b.MambaY, &b.Proj)
 }
 
-func (l *qwen4Layer) forwardDeltaProjected(c Config, state *Qwen35Cache, input, qkv, gate []float32, s *qwen4Scratch, b *DecodeBuffer) {
+func (l *qwen4Layer) stepDeltaProjected(c Config, state *Qwen35Cache, input, qkv, gate, betaAlpha []float32, s *qwen4Scratch, b *DecodeBuffer) {
 	var alpha, beta []float32
 	if l.betaAlpha.Cols != 0 {
-		l.betaAlpha.MatvecInto(input, &s.betaAlpha)
-		beta, alpha = s.betaAlpha[:c.SSMHeads], s.betaAlpha[c.SSMHeads:]
+		if betaAlpha == nil {
+			l.betaAlpha.MatvecInto(input, &s.betaAlpha)
+			betaAlpha = s.betaAlpha
+		}
+		beta, alpha = betaAlpha[:c.SSMHeads], betaAlpha[c.SSMHeads:]
 	} else {
 		l.delta.AlphaProj.MatvecInto(input, &b.MambaDT)
 		l.delta.BetaProj.MatvecInto(input, &b.MambaBeta)
 		alpha, beta = b.MambaDT, b.MambaBeta
 	}
 	qwen35DeltaNetStep(c, l.delta, state, qkv, gate, alpha, beta, l.slot, b)
-	l.delta.Out.MatvecInto(b.MambaY, &b.Proj)
 }
 
 func qwen4MemoryOption(key string, fallback, lower, upper int) (int64, error) {
