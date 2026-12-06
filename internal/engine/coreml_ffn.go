@@ -73,32 +73,50 @@ func (s coreMLFFNSet) close() {
 // models. It retains the original GGUF weights for decode and small batches,
 // so exported weights consume additional memory. Only complete static token
 // blocks are eligible; decode and speculative verification keep their original
-// arithmetic. A whole-chunk Metal prefill takes precedence when available.
+// arithmetic. A manually attached export retains the priority of a complete
+// Metal prefill. QualifyCoreMLFFN can measure the hybrid path against it.
 // Qwen's MTP-prefill path also keeps its existing arithmetic. Exports must pass
 // a small source-reference quality probe at load time; this does not establish
 // generation quality on a corpus.
 // Benchmark the actual model and prompt before enabling an export in service.
 // Changing the selection invalidates cached conversational states.
 func (r *Runner) SetCoreMLFFN(manifests []string, opts CoreMLFFNOptions) error {
+	_, err := r.configureCoreMLFFN(manifests, opts, nil)
+	return err
+}
+
+func (r *Runner) configureCoreMLFFN(manifests []string, opts CoreMLFFNOptions, probeTokens []uint32) (bool, error) {
 	if r == nil {
-		return ErrRunnerClosed
+		return false, ErrRunnerClosed
 	}
 	if err := r.acquireModelLease(); err != nil {
-		return err
+		return false, err
 	}
 	defer r.releaseModelLease()
 	r.genLock.Lock()
 	defer r.genLock.Unlock()
-	return r.setCoreMLFFN(manifests, opts, func(path string, units nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
+	err := r.setCoreMLFFN(manifests, opts, probeTokens, func(path string, units nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
 		return nativecoreml.OpenFFN(path, units)
 	})
+	return err == nil && r.coreMLFFNQualified.tokens != 0, err
 }
 
-func (r *Runner) setCoreMLFFN(manifests []string, opts CoreMLFFNOptions,
+func (r *Runner) setCoreMLFFN(manifests []string, opts CoreMLFFNOptions, probeTokens []uint32,
 	open func(string, nativecoreml.ComputeUnits) (coreMLFFNPredictor, error)) (err error) {
 	if len(manifests) != 0 && opts.AutoTune && opts.CPUOnly {
 		return errors.New("coreml FFN: AutoTune and CPUOnly are mutually exclusive")
 	}
+	qualify := len(probeTokens) != 0
+	if qualify {
+		if err := r.validateCoreMLPrefillProbe(probeTokens); err != nil {
+			return err
+		}
+	}
+	logw := opts.LogWriter
+	if logw == nil {
+		logw = io.Discard
+	}
+	started := time.Now()
 	next := make(coreMLFFNSet, len(manifests))
 	defer func() {
 		if err != nil {
@@ -156,10 +174,6 @@ func (r *Runner) setCoreMLFFN(manifests []string, opts CoreMLFFNOptions,
 		}
 		var layer *coreMLFFNLayer
 		if opts.AutoTune {
-			logw := opts.LogWriter
-			if logw == nil {
-				logw = io.Discard
-			}
 			fmt.Fprintf(logw, "Core ML FFN layer %d (%dx%d):\n", manifest.Layer, manifest.Tokens, manifest.Dimension)
 			layer, err = tuneCoreMLFFN(load, func(layer *coreMLFFNLayer) (time.Duration, error) {
 				return measureCoreMLFFN(layer.model, input, output)
@@ -172,8 +186,23 @@ func (r *Runner) setCoreMLFFN(manifests []string, opts CoreMLFFNOptions,
 		}
 		next[manifest.Layer] = layer
 	}
+	var shape coreMLFFNPrefillShape
+	if qualify {
+		shape, err = r.qualifyCoreMLPrefill(next, probeTokens, time.Since(started), logw)
+		if err != nil {
+			return err
+		}
+		if shape.tokens == 0 {
+			next.close()
+			next = nil
+			if len(r.coreMLFFN) == 0 {
+				return nil
+			}
+		}
+	}
 	r.coreMLFFN.close()
 	r.coreMLFFN = next
+	r.coreMLFFNQualified = shape
 	r.clearPrefixCache()
 	r.conversations = conversationCache{limit: r.conversations.limit}
 	r.ClearMistralKVPrefixCache()
@@ -414,7 +443,7 @@ func coreMLFFNReference(m coreMLFFNManifest, gate, up, down Weight, input []floa
 // speculative scratch: those paths require their original arithmetic.
 func tryCoreMLFFN(ctx context.Context, buf *DecodeBuffer, layer int, input, out []float32, tokens int) (bool, error) {
 	ffn := buf.coreMLFFN[layer]
-	if ffn == nil || tokens < ffn.info.Tokens || tokens%ffn.info.Tokens != 0 ||
+	if !coreMLFFNChunkFits(ffn, tokens) ||
 		len(input) != tokens*ffn.info.Dimension || len(out) != len(input) {
 		return false, nil
 	}
@@ -436,5 +465,23 @@ func tryCoreMLFFN(ctx context.Context, buf *DecodeBuffer, layer int, input, out 
 			return false, fmt.Errorf("coreml FFN layer %d: %w", layer, err)
 		}
 	}
+	if buf.coreMLFFNProbe != nil {
+		*buf.coreMLFFNProbe += tokens
+	}
 	return true, ctx.Err()
+}
+
+func coreMLFFNChunkFits(ffn *coreMLFFNLayer, tokens int) bool {
+	return ffn != nil && ffn.info.Tokens > 0 && tokens >= ffn.info.Tokens && tokens%ffn.info.Tokens == 0
+}
+
+func qualifiedCoreMLFFNChunk(buf *DecodeBuffer, tokens int) bool {
+	if buf.coreMLFFNQualified {
+		for _, ffn := range buf.coreMLFFN {
+			if coreMLFFNChunkFits(ffn, tokens) {
+				return true
+			}
+		}
+	}
+	return false
 }

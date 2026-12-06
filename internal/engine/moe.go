@@ -652,6 +652,10 @@ func sparseMoERoute(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) ([]Expe
 
 func sparseMoEForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) {
 	selected, routing := sparseMoERoute(w, x, buf)
+	sparseMoEForwardSelected(w, x, buf, selected, routing)
+}
+
+func sparseMoEForwardSelected(w *SparseMoEWeights, x []float32, buf *DecodeBuffer, selected []ExpertScore, routing []float32) {
 	ensureLenNoClear(&buf.Proj, w.Down.Output)
 	clear(buf.Proj[:w.Down.Output])
 	if w.ergo != nil {
@@ -854,6 +858,15 @@ func expertMatvec2Into(a, b ExpertWeight, expert int, x []float32, q4Sums *[]flo
 }
 
 func expertPlaneWeight(w ExpertWeight, expert int) (Weight, bool) {
+	if w.Weight.hotExpertPlanes != nil {
+		if raw, ok := w.Weight.hotExpertPlanes[expert]; ok {
+			return Weight{Raw: raw, Type: w.Weight.Type, Rows: w.Output, Cols: w.Input, fp32Input: w.Weight.fp32Input}, true
+		}
+	}
+	return expertBackingPlaneWeight(w, expert)
+}
+
+func expertBackingPlaneWeight(w ExpertWeight, expert int) (Weight, bool) {
 	if expert < 0 || expert >= w.Experts || w.Weight.F32 != nil {
 		return Weight{}, false
 	}

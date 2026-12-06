@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,14 +146,14 @@ func TestCoreMLFFNReplacementIsAtomicAndInvalidatesCaches(t *testing.T) {
 	opened := fakeCoreMLFFNForSource(t, r, m)
 	open := func(string, nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) { return opened, nil }
 	// The first load succeeds, then a duplicated layer rejects the replacement.
-	if err := r.setCoreMLFFN([]string{path, path}, CoreMLFFNOptions{}, open); err == nil {
+	if err := r.setCoreMLFFN([]string{path, path}, CoreMLFFNOptions{}, nil, open); err == nil {
 		t.Fatal("duplicate accepted")
 	}
 	if !opened.closed || old.closed || r.coreMLFFN[0].model != old || len(r.prefixCache.tokens) == 0 {
 		t.Fatal("failed replacement changed the active model/cache or leaked a new model")
 	}
 	opened = fakeCoreMLFFNForSource(t, r, m)
-	if err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{}, open); err != nil {
+	if err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{}, nil, open); err != nil {
 		t.Fatal(err)
 	}
 	if !old.closed || opened.closed || len(r.prefixCache.tokens) != 0 || len(r.conversations.entries) != 0 {
@@ -185,7 +186,7 @@ func TestCoreMLFFNRejectsMislabeledCompiledModelAndBadPrecision(t *testing.T) {
 			case "numerics":
 				fake.predict = func(_, out []float32) error { clear(out); return nil }
 			}
-			if err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{}, func(string, nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
+			if err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{}, nil, func(string, nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
 				return fake, nil
 			}); err == nil || !fake.closed || len(r.coreMLFFN) != 0 {
 				t.Fatalf("invalid compiled model was accepted or leaked: %v", err)
@@ -308,6 +309,59 @@ func TestCoreMLFFNStandardPrefillAndVerificationScope(t *testing.T) {
 	fake.predict = func([]float32, []float32) error { return errors.New("injected native failure") }
 	if err := r.prefillBatchedAt(context.Background(), gotCache, gotBuf, tokens, 0, &got); err == nil || gotBuf.coreMLFFN != nil {
 		t.Fatalf("failed prefill kept the scope or swallowed failure: %v", err)
+	}
+}
+
+func TestCoreMLPrefillQualificationScopesTheMeasuredShape(t *testing.T) {
+	r, err := RunnerFromGGUFBytes(buildTinyLlamaGGUF())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	cache, buf := r.generationWorkspace(8)
+	r.prefixCache.tokens = []uint32{1, 2, 3}
+	probe := []uint32{1, 2, 3, 4}
+	if err := r.validateCoreMLPrefillProbe(probe); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.validateCoreMLPrefillProbe([]uint32{1, uint32(r.config.VocabSize)}); err == nil {
+		t.Fatal("out-of-vocabulary probe was accepted")
+	}
+	fake := &fakeCoreMLFFN{info: nativecoreml.FFNInfo{Tokens: 6, Dimension: r.config.Dim}}
+	set := coreMLFFNSet{0: {model: fake, info: fake.info}}
+	shape, err := r.qualifyCoreMLPrefill(set, probe, 0, io.Discard)
+	if err != nil || shape.tokens != 0 || fake.calls != 0 {
+		t.Fatalf("unusable export qualified: %+v, calls=%d, error=%v", shape, fake.calls, err)
+	}
+	if r.workspaceCache != cache || r.workspaceBuf != buf || len(r.prefixCache.tokens) != 3 {
+		t.Fatal("probe disturbed the live generation workspace")
+	}
+	r.coreMLFFN, r.coreMLFFNQualified = set, r.coreMLFFNShape(cache, len(probe))
+	if r.coreMLFFNForPrefill(cache, len(probe), 0)[0].model != fake ||
+		r.coreMLFFNForPrefill(cache, len(probe)-1, 0) != nil || r.coreMLFFNForPrefill(cache, len(probe), 1) != nil {
+		t.Fatal("qualified export leaked beyond the measured prompt shape")
+	}
+	buf.coreMLFFN = set
+	if qualifiedCoreMLFFNChunk(buf, 6) {
+		t.Fatal("a manual export overrode the complete Metal graph")
+	}
+	buf.coreMLFFNQualified = true
+	if !qualifiedCoreMLFFNChunk(buf, 6) || qualifiedCoreMLFFNChunk(buf, 5) {
+		t.Fatal("only complete Core ML blocks may override the Metal graph")
+	}
+}
+
+func TestCoreMLPrefillQualificationRequiresRepeatedGainAndMatchingLogits(t *testing.T) {
+	native := [4]float64{100, 100, 100, 100}
+	if !coreMLPrefillFaster(native, [4]float64{90, 92, 94, 110}) ||
+		coreMLPrefillFaster(native, [4]float64{99, 99, 99, 100}) ||
+		coreMLPrefillFaster(native, [4]float64{50, 50, 102, 102}) {
+		t.Fatal("unexpected result for the paired prefill latency gate")
+	}
+	want := []float32{1, -3, 8}
+	if !coreMLPrefillMatches(want, []float32{1, -3.001, 8}) ||
+		coreMLPrefillMatches(want, []float32{9, -3, 8}) || coreMLPrefillMatches(want, []float32{1, -1, 8}) {
+		t.Fatal("unexpected result for the prefill logit gate")
 	}
 }
 

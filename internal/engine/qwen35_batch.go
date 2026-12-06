@@ -23,11 +23,15 @@ type qwen35BatchScratch struct {
 // The caller resets recurrence for a cold request or supplies the complete
 // recurrent boundary matching the cached prefix at startPos.
 func (r *Runner) prefillQwen35At(ctx context.Context, cache *KVCache, buf *DecodeBuffer, tokens []uint32, startPos int, logits *[]float32) error {
+	return r.prefillQwen35WithCoreML(ctx, cache, buf, tokens, startPos, logits, r.coreMLFFNForPrefill(cache, len(tokens), startPos))
+}
+
+func (r *Runner) prefillQwen35WithCoreML(ctx context.Context, cache *KVCache, buf *DecodeBuffer, tokens []uint32, startPos int, logits *[]float32, ffn coreMLFFNSet) error {
 	if buf == nil {
 		return fmt.Errorf("gopherllm: Qwen prefill requires a decode buffer")
 	}
 	previousFFN := buf.coreMLFFN
-	buf.coreMLFFN = r.coreMLFFN
+	buf.coreMLFFN = ffn
 	defer func() { buf.coreMLFFN = previousFFN }()
 	metal := r.canBatchQwen35Metal(cache)
 	if !r.canBatchQwen35() && !metal {

@@ -112,9 +112,16 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		return GenerationResult{}, err
 	}
 	var qwen4Draft *qwen4DraftState
+	qwen4DraftTokens := 0
 	if r.kind == loadedQwen4 && mtpDraftTokens > 0 {
-		qwen4Draft = new(qwen4DraftState)
+		qwen4DraftTokens = mtpDraftTokens
 		mtpDraftTokens = 0 // The legacy workspace and verifier use Qwen3.x state.
+		// A request that cannot verify a block must not prefill the NextN
+		// attention state or fault its weights into memory. NextN1 uses its
+		// own serial verifier and remains available.
+		if qwen4DraftTokens == 1 || r.qwen4BlockVerificationEnabled() {
+			qwen4Draft = new(qwen4DraftState)
+		}
 	}
 	if len(messages) == 0 {
 		return GenerationResult{}, fmt.Errorf("no prompt provided")
@@ -413,13 +420,19 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 			if prefillErr != nil {
 				return GenerationResult{}, prefillErr
 			}
-		} else if r.kind == loadedQwen4 && qwen4Draft == nil {
+		} else if r.kind == loadedQwen4 && (qwen4Draft == nil || qwen4DraftTokens > 1) {
 			var output *[]float32
 			if !greedyFastPath {
 				output = &logits
 			}
-			if err := r.prefillQwen4(ctx, cache, buf, tokens, output); err != nil {
-				return GenerationResult{}, err
+			var prefillErr error
+			if qwen4Draft != nil {
+				prefillErr = r.prefillQwen4Draft(ctx, cache, buf, qwen4Draft, tokens, output)
+			} else {
+				prefillErr = r.prefillQwen4(ctx, cache, buf, tokens, output)
+			}
+			if prefillErr != nil {
+				return GenerationResult{}, prefillErr
 			}
 		} else {
 			for pos := prefillOffset; pos < len(tokens); pos++ {
@@ -511,15 +524,23 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	haveNextToken := haveInitialNextToken
 	nextToken := initialNextToken
 	mtpWindow := newSpeculativeWindow(min(mtpDraftTokens, speculativeMaxPositions-1))
+	qwen4Window := newSpeculativeWindow(qwen4DraftTokens)
 	lookupWindow := newSpeculativeWindow(options.PromptLookupTokens)
 	var serialPerToken time.Duration
 	var speculation *SpeculationStats
-	if mtpDraftTokens > 0 || qwen4Draft != nil || options.PromptLookupTokens > 0 {
+	if mtpDraftTokens > 0 || qwen4DraftTokens > 0 || options.PromptLookupTokens > 0 {
 		speculation = new(SpeculationStats)
 	}
 	// This runs before the resident-prefix defer: an interrupted speculative
 	// block must not leave future recurrent state attached to older metadata.
 	defer func() { r.abortSpeculativeBlock(cache, buf) }()
+	if qwen4Draft != nil {
+		defer func() {
+			if qwen4Draft != nil {
+				qwen4Draft.abortBlock(cache, buf)
+			}
+		}()
+	}
 	buildResult := func() GenerationResult {
 		stats := GenerationStats{QueueTime: queueTime, PromptTokens: len(tokens), GeneratedTokens: len(generated), TTFT: ttft, PrefillTime: prefillTime, DecodeTime: time.Since(decodeStart), TotalTime: time.Since(totalStart), Speculation: speculation}
 		var content, reasoning string
@@ -676,6 +697,105 @@ decode:
 			break
 		}
 		if qwen4Draft != nil {
+			if qwen4DraftTokens > 1 {
+				if !r.canVerifyQwen4Block(cache, buf, qwen4Draft) {
+					// An experimental block must not replace a rejected memory
+					// admission with a full serial draft pass at every position.
+					// This request stays target-only; explicit NextN1 is unchanged.
+					qwen4Draft.block = qwen4DraftBlock{}
+					qwen4Draft = nil
+					nextToken, haveNextToken = verifyToken(token, false), true
+					continue
+				}
+				if serialPerToken == 0 {
+					// Calibrate target-only decode once before comparing block
+					// costs. Draft catch-up remains outside this serial timing.
+					began := time.Now()
+					qwen4Draft.step(r, token, pos)
+					speculation.ReconcileTime += time.Since(began)
+					nextToken, haveNextToken = verifyToken(token, false), true
+					copy(qwen4Draft.pending, buf.qwen4.residual)
+					continue
+				}
+				requested := qwen4Window.limit(cacheLen-pos-1, options.MaxTokens-len(generated)-1)
+				if requested > 0 {
+					draftBegan := time.Now()
+					drafts, draftErr := qwen4Draft.propose(ctx, r, token, pos, requested, recent, options.Sampler.RepeatPenalty)
+					if draftErr != nil {
+						return buildResult(), draftErr
+					}
+					draftTime := time.Since(draftBegan)
+					verifyBegan := time.Now()
+					if err := qwen4Draft.prepareBlock(ctx, r, cache, buf, token, pos, drafts, recent, options.Sampler.RepeatPenalty); err != nil {
+						return buildResult(), err
+					}
+					verifyTime := time.Since(verifyBegan)
+					block := &qwen4Draft.block
+					speculation.Blocks++
+					speculation.DraftedTokens += len(drafts)
+					speculation.DraftTime += draftTime
+					speculation.VerificationTime += verifyTime
+					keep, accepted, stop := block.count, 0, false
+					next := block.predictions[len(drafts)]
+					for i, candidate := range drafts {
+						if err := ctx.Err(); err != nil {
+							began := time.Now()
+							qwen4Draft.abortBlock(cache, buf)
+							speculation.DiscardedInputs += block.count
+							speculation.ReconcileTime += time.Since(began)
+							return buildResult(), err
+						}
+						if block.predictions[i] != candidate {
+							keep, next = i+1, block.predictions[i]
+							break
+						}
+						before := len(generated)
+						keepDecoding, canceled = emitToken(candidate)
+						accepted += len(generated) - before
+						speculation.AcceptedTokens += len(generated) - before
+						if canceled {
+							began := time.Now()
+							qwen4Draft.abortBlock(cache, buf)
+							speculation.DiscardedInputs += block.count
+							speculation.ReconcileTime += time.Since(began)
+							return buildResult(), ErrGenerationCanceled
+						}
+						if !keepDecoding || len(generated) >= options.MaxTokens || pos+i+1 >= cacheLen {
+							keep, stop = i+1, true
+							break
+						}
+					}
+					began := time.Now()
+					if err := qwen4Draft.finishBlock(ctx, r, cache, buf, keep); err != nil {
+						speculation.DiscardedInputs += block.count
+						speculation.ReconcileTime += time.Since(began)
+						return buildResult(), err
+					}
+					reconcileTime := time.Since(began)
+					speculation.DiscardedInputs += block.count - keep
+					speculation.ReconcileTime += reconcileTime
+					if cacheEligible {
+						residentTokens = append(residentTokens, block.inputs[:keep]...)
+					}
+					pos += keep
+					nextToken, haveNextToken = next, true
+					qwen4Window.observe(speculativeWindowSample{Requested: requested, Drafted: len(drafts), Accepted: accepted, Emitted: 1 + accepted,
+						Draft: draftTime, Verify: verifyTime, Rollback: reconcileTime, SerialPerToken: serialPerToken})
+					if stop {
+						break decode
+					}
+					continue
+				}
+				// Target-only steps still keep the independent NextN cache at the
+				// authoritative boundary, ready for the next bounded probe.
+				began := time.Now()
+				qwen4Draft.step(r, token, pos)
+				speculation.ReconcileTime += time.Since(began)
+				nextToken = verifyToken(token, false)
+				copy(qwen4Draft.pending, buf.qwen4.residual)
+				haveNextToken = true
+				continue
+			}
 			began := time.Now()
 			qwen4Draft.step(r, token, pos)
 			candidate := qwen4Draft.predict(r, recent, options.Sampler.RepeatPenalty)

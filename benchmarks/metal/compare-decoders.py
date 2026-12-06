@@ -49,6 +49,7 @@ TUNING_VARIABLES = (
     "GOPHERLLM_NO_GREEDY_ARGMAX", "GOPHERLLM_QWEN_OVERLAP_INPUTS",
     "GOPHERLLM_QWEN4_CACHE_MIB", "GOPHERLLM_QWEN4_PLE_CACHE_MIB",
     "GOPHERLLM_QWEN4_PLE_READ_AT", "GOPHERLLM_QWEN4_METAL_EXPERTS",
+    "GOPHERLLM_QWEN4_EXPERT_CACHE_MIB", "GOPHERLLM_QWEN4_METAL_PREFILL",
     "GOPHERLLM_QWEN4_RESIDENT", "GOPHERLLM_QWEN4_RESIDENCY",
 )
 
@@ -260,6 +261,8 @@ def compare(args, model, folder, reference, native, workload):
             "warm_decode_tokens_s": statistics.median(args.decode_tokens * 1e9 / row["decode_ns"] for row in warm),
             "warm_predictions_repeat_first": all(row["predictions"] == samples[0]["predictions"] for row in warm),
         }
+        if all("decode_step_p95_ns" in row for row in warm):
+            result[engine]["warm_decode_step_p95_ns"] = statistics.median(row["decode_step_p95_ns"] for row in warm)
     print(f"  warm median tokens/s prefill/decode: llama.cpp {result['llama']['warm_prefill_tokens_s']:.2f}/"
           f"{result['llama']['warm_decode_tokens_s']:.2f}, GopherLLM {result['gopherllm']['warm_prefill_tokens_s']:.2f}/"
           f"{result['gopherllm']['warm_decode_tokens_s']:.2f}", flush=True)

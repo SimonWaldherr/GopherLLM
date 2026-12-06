@@ -103,15 +103,16 @@ type Runner struct {
 	// acquire a shared model lease before reading weights, so a call queued
 	// behind Close returns ErrRunnerClosed rather than touching containers that
 	// Close cleared.
-	closed         bool
-	workspaceCache *KVCache
-	workspaceBuf   *DecodeBuffer
-	autoMetalKV    bool // enabled by AutoTune for the lifetime of this Runner, guarded by genLock
-	coreMLFFN      coreMLFFNSet
-	bertScratch    bertEmbeddingScratch
-	prefixCache    prefixCacheState
-	conversations  conversationCache
-	shieldstral    *shieldstralPrompt // fixed tokenizer data, guarded by genLock
+	closed             bool
+	workspaceCache     *KVCache
+	workspaceBuf       *DecodeBuffer
+	autoMetalKV        bool // enabled by AutoTune for the lifetime of this Runner, guarded by genLock
+	coreMLFFN          coreMLFFNSet
+	coreMLFFNQualified coreMLFFNPrefillShape
+	bertScratch        bertEmbeddingScratch
+	prefixCache        prefixCacheState
+	conversations      conversationCache
+	shieldstral        *shieldstralPrompt // fixed tokenizer data, guarded by genLock
 	// mistralPrefixCacheMu protects the opt-in render-time cache used by the
 	// Mistral/Ministral chat renderer. Unlike prefixCache, it is intentionally
 	// reachable from concurrent PrepareChatContext calls, which do not take

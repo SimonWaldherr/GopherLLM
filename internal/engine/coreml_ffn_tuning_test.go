@@ -91,7 +91,7 @@ func TestCoreMLFFNTuningUsesSourceValidation(t *testing.T) {
 	writeCoreMLFFNManifest(t, path, manifest)
 	var rejected, selected *fakeCoreMLFFN
 	var log bytes.Buffer
-	err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{AutoTune: true, LogWriter: &log}, func(_ string, units nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
+	err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{AutoTune: true, LogWriter: &log}, nil, func(_ string, units nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
 		model := fakeCoreMLFFNForSource(t, r, manifest)
 		if units == nativecoreml.CPUOnly {
 			model.predict = func(_, out []float32) error { clear(out); return nil }
@@ -115,11 +115,11 @@ func TestCoreMLFFNTuningUsesSourceValidation(t *testing.T) {
 	if !strings.Contains(log.String(), "CPU rejected:") || !strings.Contains(log.String(), "selected CPU/Neural Engine") {
 		t.Fatalf("missing calibration diagnostics: %s", &log)
 	}
-	if err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{CPUOnly: true, AutoTune: true}, nil); err == nil || selected.closed || r.coreMLFFN[manifest.Layer].model != selected {
+	if err := r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{CPUOnly: true, AutoTune: true}, nil, nil); err == nil || selected.closed || r.coreMLFFN[manifest.Layer].model != selected {
 		t.Fatal("conflicting options changed the attached model")
 	}
 	var failed []*fakeCoreMLFFN
-	err = r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{AutoTune: true}, func(_ string, _ nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
+	err = r.setCoreMLFFN([]string{path}, CoreMLFFNOptions{AutoTune: true}, nil, func(_ string, _ nativecoreml.ComputeUnits) (coreMLFFNPredictor, error) {
 		model := fakeCoreMLFFNForSource(t, r, manifest)
 		model.predict = func(_, _ []float32) error { return errors.New("prediction failed") }
 		failed = append(failed, model)

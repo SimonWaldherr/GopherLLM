@@ -67,7 +67,8 @@ the complete stateless block on its original backend; other native errors are
 returned to the caller.
 
 Only complete fixed token blocks are offloaded. Smaller or uneven chunks retain
-the original FFN, and a complete whole-chunk Metal prefill takes precedence.
+the original FFN. A manually attached export yields to a complete Metal
+prefill chunk. Qualification can compare that graph with the hybrid path.
 Hybrid Qwen's chunks have at most 32 rows; larger exports are rejected there.
 Ordinary decode, speculative verification and Qwen's MTP-prefill path retain
 their existing arithmetic. Replacing the selection invalidates conversational
@@ -110,6 +111,32 @@ exploratory harness; native prediction errors, invalid source bindings and
 non-finite values fail. `quality_probe_accepted` separately reports whether
 the runtime would accept that model/device combination. Do not treat a timing
 from a rejected variant as a usable speedup.
+
+## Qualify a complete prompt
+
+`Runner.QualifyCoreMLFFN` accepts the token IDs for one representative
+prompt. The runner compares the attached exports with its native CPU or Metal
+prefill, including the final vocabulary projection. Both paths use the same
+scratch and weights. The live conversation cache is left alone during the probe.
+
+Core ML must actually process the prompt, match the native greedy choice and
+pass the final-logit quality check. It needs a median at least 5% faster than
+the native path and must win at least three of four interleaved pairs. The log
+reports export setup, first-pass timings and estimated warm prompts to recover
+the setup cost. Qualified exports apply from position zero at the measured
+prompt length, chunk size, KV format and native kernel settings.
+
+Use the existing full-prefill test with `GOPHERLLM_COREML_PREFILL_QUALIFY=1`
+to exercise this selection with a real checkpoint and compiled FFN manifest.
+Set `GOPHERLLM_COREML_PREFILL_METAL=1` in a `metal` build to use the loaded
+Metal path as the native baseline.
+On an M2 Max, a Ministral 3B Q4_K_M layer-0 export qualified for a 32-token
+prompt with CPU/Neural Engine permission and FP32 native activations in one
+run (1.52 s native, 1.35 s Core ML). A repeat found 1.54 s native and 1.61 s
+Core ML, so the runner kept native prefill in that process. The comparison
+against the complete Metal graph measured 57 ms native and 97 ms with the
+hybrid Core ML path, also retaining native prefill. Each run used four
+interleaved pairs. Export attachment and calibration were measured separately.
 
 ## Numerical changes
 

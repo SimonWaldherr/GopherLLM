@@ -31,7 +31,11 @@ func TestCoreMLConfiguredPrefill(t *testing.T) {
 	// in the original FFN, whose downstream effects need separate evaluation.
 	previousQ8 := useQ8Activations.Swap(false)
 	defer useQ8Activations.Store(previousQ8)
-	r, _, err := RunnerFromPathWithOptions(path, LoadOptions{Prefault: MmapPrefaultNone, LogWriter: io.Discard})
+	useMetal := os.Getenv("GOPHERLLM_COREML_PREFILL_METAL") == "1"
+	if useMetal && !MetalAvailable() {
+		t.Fatal("Metal prefill requested but unavailable")
+	}
+	r, _, err := RunnerFromPathWithOptions(path, LoadOptions{UseMetal: useMetal, Prefault: MmapPrefaultNone, LogWriter: io.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +49,17 @@ func TestCoreMLConfiguredPrefill(t *testing.T) {
 		t.Fatal("fixture text did not cover the fixed token block")
 	}
 	tokens = tokens[:count]
+	if os.Getenv("GOPHERLLM_COREML_PREFILL_QUALIFY") == "1" {
+		opts := CoreMLFFNOptions{AutoTune: true, LogWriter: os.Stdout}
+		admitted, err := r.QualifyCoreMLFFN([]string{manifestPath}, opts, tokens)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := r.coreMLFFNQualified.tokens; admitted && n != len(tokens) || !admitted && n != 0 {
+			t.Fatalf("qualified %d tokens, want the measured %d", n, len(tokens))
+		}
+		return
+	}
 	cache, buf := r.generationWorkspace(count)
 	prefill := func() ([]float32, time.Duration) {
 		t.Helper()

@@ -72,13 +72,20 @@ bin/gopherllm-metal "$model" --auto \
   a gated projection and dilated depthwise convolution per stream. The
   table stays mmap-backed. Prompt prefetch considers at most 16 upcoming
   tokens and skips decoded rows already cached.
-- The model's NextN block is available with `--temp 0 --mtp-draft-tokens 1`.
-  The draft pairs each input token with the previous target residual and
-  has independent QSA state. The target evaluates every token, even when
-  the draft agrees. Acceptance statistics count matching predictions. The
-  real IQ4_XS draft matched 8 of 9 llama.cpp argmax predictions in the
-  short reference replay. NextN remains experimental.
-  Prompt lookup is unavailable for Qwen4.
+- The model's experimental NextN block is available with greedy sampling.
+  `--mtp-draft-tokens 1` uses serial verification. Values from 2 to 7 can verify
+  a short block together. The target evaluates every proposed token and the
+  runtime restores the recurrent, Engram and attention boundaries on rejection.
+  The block path needs room for a checkpoint in the model's cache budget.
+  Repeated poor acceptance triggers a period of serial target decoding. The
+  real IQ4_XS draft matched 8 of 9 llama.cpp argmax predictions in the short
+  reference replay. Prompt lookup is unavailable for Qwen4.
+
+A short CPU parity check on the real IQ4_XS model produced the same eight
+output tokens with NextN off and with one or three draft tokens. The block
+path exercised its checkpoint and rejected suffixes. It was slower than
+serial NextN on this workload and stays experimental. The batched target
+can round differently from a per-token target, especially near a logit tie.
 
 | Control | Effect |
 |---|---|
@@ -86,7 +93,9 @@ bin/gopherllm-metal "$model" --auto \
 | `GOPHERLLM_KV_F16=1` | FP16 attention K/V pages. Pooled index keys and accumulators stay FP32. The default `0` or unset uses FP32 K/V. |
 | `GOPHERLLM_QWEN4_PLE_CACHE_MIB` | Decoded Engram row cache, 0–128 MiB, disabled by default and charged to the cache budget. |
 | `GOPHERLLM_QWEN4_PLE_READ_AT=1` | Read individual rows explicitly from the original shard. The mmap remains available for exact recovery from a short or failed read. Both modes use the OS file cache. |
+| `GOPHERLLM_QWEN4_EXPERT_CACHE_MIB` | Optional CPU cache for packed routed experts, 0–256 MiB, disabled by default. Its reserved arenas are charged to the Qwen4 cache budget. |
 | `GOPHERLLM_QWEN4_METAL_EXPERTS=1` | Enables Metal expert offload during CPU prefill and fallback. On the 32 GiB M2 Max, whole-model measurements favored leaving this off. |
+| `GOPHERLLM_QWEN4_METAL_PREFILL=1` | Experimental batched Metal projections for recurrent layers. Requires a prepared compatible Metal graph and falls back to native CPU projections when unavailable. |
 | `GOPHERLLM_QWEN4_RESIDENT` | Unset selects resident decoding automatically when Metal is enabled. `0` disables the resident path. `1` overrides automatic host and memory-pressure checks. Request eligibility and the Metal working-set limit still apply. |
 
 K/V pages grow on demand in 64-token increments. With the published header
@@ -94,6 +103,18 @@ and the 512 MiB cache budget, the context cap is 9,984 tokens with FP32 K/V
 or 19,456 with FP16 K/V. This budget governs the inference cache.
 File-backed model pages and the rest of the process still compete for RAM.
 The supported interface is text.
+
+The optional CPU expert cache admits experts selected by consecutive routes in
+the same layer. Hits reuse packed copies and misses use the original GGUF
+mapping. Both use the same dot products and router order. The cache uses full
+expert slots, so a budget smaller than one slot per layer can leave some or all
+layers uncached. On the real IQ4_XS layout, 128 MiB allows one slot per trunk
+layer and reserves about 65 MiB. The resident GPU decoder uses its own weights.
+In a CPU comparison on the M2 Max with 48 prompt tokens and 16 decode steps,
+the opt-in cache hit 7.8% of selected experts on the warm passes. All 17
+predictions matched. The rates with the cache were 10.01 tok/s prefill and
+7.70 tok/s decode, compared with 10.46 and 8.49 tok/s using the mapping directly.
+Neither path recorded process-attributed SSD reads during the warm passes.
 
 ## Reproduce the comparison
 
@@ -126,6 +147,8 @@ state. The OS file cache can still contain shard pages, especially for the
 second engine in a run. A filesystem-cold comparison requires independently
 cold runs for each engine. Disk and paging counters are process-level.
 Engram row-cache hits and misses refer to the GopherLLM application cache.
+The harness also reports the 95th-percentile decode step duration. Optional
+expert cache counters cover CPU routes, packed bytes copied and reserved bytes.
 
 Use the capture tool for full FP32 logits and selected intermediate traces.
 It evaluates one position at a time and uses the llama.cpp greedy token as
@@ -325,3 +348,15 @@ and 41.97 tok/s on a warm request. CPU fallback measured 5.63 and 9.08
 tok/s. A separate diagnostic run captured macOS memory-pressure warnings
 at the handoff from prefill to resident decode, when automatic mode
 releases the set. FP16 KV also returned `Paris` through the CPU path.
+
+With `GOPHERLLM_QWEN4_METAL_PREFILL=1`, the runner can batch the fused QKV and
+beta/alpha projections in one Metal command and the DeltaNet output projection
+in a second. The commands borrow the existing Metal weights. Recurrence, QSA
+and Engram state stay on the CPU during prefill.
+
+On the M2 Max with the same 48+16 fixed workload, all 12 runs matched the 17
+greedy predictions. Each enabled run used 90 input and 90 output groups. Over
+four warm passes per configuration, median prefill including the residency
+handoff was 11.59 s native and 10.71 s with the new projection groups. Paging
+and residency varied enough between passes that this does not establish a
+repeatable speedup.

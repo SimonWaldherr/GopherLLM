@@ -23,6 +23,8 @@ type Weight struct {
 	LittleBit *LittleBitWeight
 	hadamard  *weightHadamard
 	fp32Input bool // Do not requantize CPU activations for this packed weight.
+	// Routed expert banks alone can select an immutable packed copy by expert.
+	hotExpertPlanes map[int][]byte
 	// Packed Phonon encoder matrices are consumed by parakeetMatvecBatch.
 	phononProjection *phonon.Tensor
 	// GPU is this tensor's WebGPU-resident copy (Q4_K/Q6_K only), non-nil

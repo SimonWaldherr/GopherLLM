@@ -265,36 +265,42 @@ func copyQwen35MTPPrefix(dst, src *Qwen35MTPState, positions int) int {
 	return copyKVPrefix(dst.KV, src.KV, positions)
 }
 
-func newQwen35Cache(c Config, recurrentLayers int) *Qwen35Cache {
+func qwen35CacheLayout(c Config, recurrentLayers int) Qwen35Cache {
 	channels := c.SSMInner + 2*c.SSMGroups*c.SSMState
 	headDim := 0
 	if c.SSMHeads > 0 {
 		headDim = c.SSMInner / c.SSMHeads
 	}
-	cache := &Qwen35Cache{
+	return Qwen35Cache{
 		Layers: recurrentLayers, Channels: channels, ConvLen: max(0, c.SSMConv-1),
 		Heads: c.SSMHeads, HeadDim: headDim,
 	}
-	if cache.ConvLen > 0 && channels > 0 {
-		cache.Conv = make([]float32, cache.Layers*channels*cache.ConvLen)
+}
+
+func (c Qwen35Cache) sizes() (conv, state int64) {
+	return int64(c.Layers) * int64(c.Channels) * int64(c.ConvLen),
+		int64(c.Layers) * int64(c.Heads) * int64(c.HeadDim) * int64(c.HeadDim)
+}
+
+func newQwen35Cache(c Config, recurrentLayers int) *Qwen35Cache {
+	cache := qwen35CacheLayout(c, recurrentLayers)
+	conv, state := cache.sizes()
+	if conv > 0 {
+		cache.Conv = make([]float32, conv)
 	}
-	if headDim > 0 && c.SSMHeads > 0 {
-		cache.State = make([]float32, cache.Layers*c.SSMHeads*headDim*headDim)
+	if state > 0 {
+		cache.State = make([]float32, state)
 	}
-	return cache
+	return &cache
 }
 
 func (c *Qwen35Cache) compatible(cfg Config, recurrentLayers int) bool {
 	if c == nil {
 		return false
 	}
-	channels := cfg.SSMInner + 2*cfg.SSMGroups*cfg.SSMState
-	headDim := 0
-	if cfg.SSMHeads > 0 {
-		headDim = cfg.SSMInner / cfg.SSMHeads
-	}
-	return c.Layers == recurrentLayers && c.Channels == channels && c.ConvLen == max(0, cfg.SSMConv-1) &&
-		c.Heads == cfg.SSMHeads && c.HeadDim == headDim
+	want := qwen35CacheLayout(cfg, recurrentLayers)
+	return c.Layers == want.Layers && c.Channels == want.Channels && c.ConvLen == want.ConvLen &&
+		c.Heads == want.Heads && c.HeadDim == want.HeadDim
 }
 
 func (c *Qwen35Cache) reset() {

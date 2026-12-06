@@ -29,6 +29,12 @@ func (r *Runner) SetCoreMLFFN(manifests []string, opts CoreMLFFNOptions) error {
 	return nil
 }
 
+func (r *Runner) configureCoreMLFFN(manifests []string, opts CoreMLFFNOptions, _ []uint32) (bool, error) {
+	return false, r.SetCoreMLFFN(manifests, opts)
+}
+
 func tryCoreMLFFN(context.Context, *DecodeBuffer, int, []float32, []float32, int) (bool, error) {
 	return false, nil
 }
+
+func qualifiedCoreMLFFNChunk(*DecodeBuffer, int) bool { return false }

@@ -42,16 +42,15 @@ func (r *Runner) canGreedyOutputFastPath(options GenerationOptions) bool {
 
 // mtpDraftTokenCount validates the opt-in MTP path at the point where both
 // the loaded architecture and the sampler are known. MTP candidates are
-// accepted only when they equal the target's deterministic choice, which is
-// exact for greedy decoding; using that shortcut for stochastic sampling would
-// bias the output distribution, so it is deliberately refused.
+// accepted only when they equal the target's deterministic choice. Applying
+// this rule to stochastic sampling would change the output distribution.
 func (r *Runner) mtpDraftTokenCount(options GenerationOptions) (int, error) {
 	if options.MTPDraftTokens == 0 {
 		return 0, nil
 	}
 	if r.kind == loadedQwen4 {
-		if r.qwen4.draft == nil || options.MTPDraftTokens != 1 {
-			return 0, fmt.Errorf("Qwen4 requires a NextN block and mtp_draft_tokens=1")
+		if r.qwen4.draft == nil || options.MTPDraftTokens < 1 || options.MTPDraftTokens > speculativeDraftCap {
+			return 0, fmt.Errorf("Qwen4 requires a NextN block and mtp_draft_tokens in [1, 7]")
 		}
 	} else if r.kind != loadedQwen35 || r.qwen35.MTP == nil {
 		return 0, fmt.Errorf("mtp_draft_tokens requires a Qwen GGUF with a loaded NextN/MTP draft layer")
@@ -280,12 +279,18 @@ func (r *Runner) prefillBatched(ctx context.Context, cache *KVCache, buf *Decode
 // offset is what lets an append-only chat process only the new rendered-token
 // suffix while attention still reads the cached prefix rows.
 func (r *Runner) prefillBatchedAt(ctx context.Context, cache *KVCache, buf *DecodeBuffer, tokens []uint32, startPos int, logits *[]float32) error {
+	return r.prefillBatchedWithCoreML(ctx, cache, buf, tokens, startPos, logits, r.coreMLFFNForPrefill(cache, len(tokens), startPos))
+}
+
+func (r *Runner) prefillBatchedWithCoreML(ctx context.Context, cache *KVCache, buf *DecodeBuffer, tokens []uint32, startPos int, logits *[]float32, ffn coreMLFFNSet) error {
 	if buf == nil {
 		return fmt.Errorf("gopherllm: prefill requires a decode buffer")
 	}
 	previousFFN := buf.coreMLFFN
-	buf.coreMLFFN = r.coreMLFFN
-	defer func() { buf.coreMLFFN = previousFFN }()
+	previousQualification := buf.coreMLFFNQualified
+	buf.coreMLFFN = ffn
+	buf.coreMLFFNQualified = r.coreMLFFNQualified.tokens != 0 || buf.coreMLFFNProbe != nil
+	defer func() { buf.coreMLFFN, buf.coreMLFFNQualified = previousFFN, previousQualification }()
 	if r.canBatchNativeGemma4() {
 		// Bound native per-token PLE and mixed-head scratch independently of the
 		// generic transformer's flat batch slabs.

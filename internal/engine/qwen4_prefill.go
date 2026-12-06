@@ -7,6 +7,7 @@ const qwen4PrefillMinBatch = 4
 type qwen4PrefillScratch struct {
 	residual, ffn, inject, result, qkvGate []float32
 	rows, projected, betaAlpha             [qwen4PLEPrefetchSpan][]float32
+	metalInputBatches, metalOutputBatches  int
 }
 
 func qwen4PrefillQKVRows(layers []qwen4Layer) (rows int) {
@@ -20,6 +21,7 @@ func qwen4PrefillQKVRows(layers []qwen4Layer) (rows int) {
 
 func (r *Runner) prefillQwen4(ctx context.Context, cache *KVCache, b *DecodeBuffer, tokens []uint32, logits *[]float32) error {
 	state, scratch := r.qwen4Workspace(cache, b, 0)
+	scratch.prefill.metalInputBatches, scratch.prefill.metalOutputBatches = 0, 0
 	chunked := len(tokens) >= qwen4PrefillMinBatch &&
 		(r.qwen4.batchedExperts || qwen4PrefillQKVRows(r.qwen4.layers) > 0)
 	if !chunked {
@@ -54,6 +56,7 @@ func (r *Runner) prefillQwen4(ctx context.Context, cache *KVCache, b *DecodeBuff
 func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scratch *qwen4Scratch, b *DecodeBuffer, tokens []uint32, pos int) error {
 	c, w := r.config, &r.qwen4
 	n, wide := len(tokens), c.Dim*w.streams
+	metalPrefill := n >= qwen4PrefillMinBatch && r.qwen4MetalPrefillReady()
 	s := &scratch.prefill
 	ensureLenNoClear(&s.residual, n*wide)
 	ensureLenNoClear(&s.ffn, n*c.Dim)
@@ -99,16 +102,24 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 			for j := range tokens {
 				projected[j] = s.qkvGate[j*width : (j+1)*width : (j+1)*width]
 			}
-			matvecBatchNoQ8(l.qkvGate, rows, projected)
 			// The FFN result slab is free until the experts run.
 			betaAlpha := s.betaAlpha[:n]
-			if width := l.betaAlpha.Rows; width > 0 && width <= c.Dim {
+			betaWidth := l.betaAlpha.Rows
+			if betaWidth > 0 && betaWidth <= c.Dim {
 				for j := range betaAlpha {
-					betaAlpha[j] = s.result[j*width : (j+1)*width : (j+1)*width]
+					betaAlpha[j] = s.result[j*betaWidth : (j+1)*betaWidth : (j+1)*betaWidth]
 				}
-				matvecBatchNoQ8(l.betaAlpha, rows, betaAlpha)
 			} else {
 				clear(betaAlpha)
+			}
+			if metalPrefill && betaWidth > 0 && betaWidth <= c.Dim &&
+				r.qwen4MetalPrefillInputs(i, s.ffn, s.qkvGate, s.result[:n*betaWidth], n) {
+				s.metalInputBatches++
+			} else {
+				matvecBatchNoQ8(l.qkvGate, rows, projected)
+				if betaWidth > 0 && betaWidth <= c.Dim {
+					matvecBatchNoQ8(l.betaAlpha, rows, betaAlpha)
+				}
 			}
 			for j, qkvGate := range projected {
 				if err := ctx.Err(); err != nil {
@@ -121,7 +132,11 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 				projected[j] = qkvGate[:c.SSMInner:c.SSMInner]
 				copy(projected[j], b.MambaY)
 			}
-			matvecBatchNoQ8(l.delta.Out, projected, rows)
+			if metalPrefill && r.qwen4MetalPrefillOutput(i, s.qkvGate, width, s.ffn, n) {
+				s.metalOutputBatches++
+			} else {
+				matvecBatchNoQ8(l.delta.Out, projected, rows)
+			}
 		}
 		for j := range tokens {
 			if err := ctx.Err(); err != nil {

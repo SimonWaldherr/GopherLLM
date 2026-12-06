@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -85,6 +86,10 @@ func TestDecoderComparison(t *testing.T) {
 		cache, buf := r.generationWorkspace(contextLen)
 		logits := buf.Logits[:0]
 		predictions := make([]uint32, 1+decode)
+		var expertBefore qwen4ExpertCacheStats
+		if hot := r.qwen4.expertCache; hot != nil {
+			expertBefore = hot.stats
+		}
 		var beforeHits, beforeMisses uint64
 		if q := cache.qwen4; q != nil {
 			beforeHits, beforeMisses = q.ple.hits, q.ple.misses
@@ -105,7 +110,9 @@ func TestDecoderComparison(t *testing.T) {
 			layerBatched = cache.inkling.decode.layerBatched()
 			moeBatched = cache.inkling.decode.moeBatched()
 		}
+		stepTimes := make([]time.Duration, decode)
 		started = time.Now()
+		stepStarted := started
 		for i, token := range tokens[prompt:] {
 			var chosen uint32
 			var selected bool
@@ -134,18 +141,32 @@ func TestDecoderComparison(t *testing.T) {
 				}
 			}
 			predictions[i+1] = chosen
+			finished := time.Now()
+			stepTimes[i] = finished.Sub(stepStarted)
+			stepStarted = finished
 		}
 		elapsed := time.Since(started)
+		slices.Sort(stepTimes)
 		releaseInklingDecode(cache)
 		releaseTransientMetalCache(buf, cache, r.workspaceCache)
 		record := map[string]any{
 			"phase": "sample", "rep": rep, "prefill_ns": prefill.Nanoseconds(), "decode_ns": elapsed.Nanoseconds(),
-			"predictions": predictions, "cpu_kv_bytes": kvCacheStorageBytes(cache), "kv_format": [...]string{"f32", "f16", "q8_0"}[cache.kvFormat()],
+			"decode_step_p95_ns": stepTimes[(95*len(stepTimes)+99)/100-1].Nanoseconds(),
+			"predictions":        predictions, "cpu_kv_bytes": kvCacheStorageBytes(cache), "kv_format": [...]string{"f32", "f16", "q8_0"}[cache.kvFormat()],
 			"inkling_resident_prefill_tokens": residentPrefill, "inkling_resident_decode_tokens": residentDecode,
 			"inkling_layer_batched_tokens": layerBatched, "inkling_moe_batched_tokens": moeBatched,
 		}
+		if hot := r.qwen4.expertCache; hot != nil {
+			s := hot.stats
+			record["qwen4_expert_cache_hits"], record["qwen4_expert_cache_misses"] = s.hits-expertBefore.hits, s.misses-expertBefore.misses
+			record["qwen4_expert_cache_admissions"], record["qwen4_expert_cache_evictions"] = s.admissions-expertBefore.admissions, s.evictions-expertBefore.evictions
+			record["qwen4_expert_cache_copied_bytes"] = s.copiedBytes - expertBefore.copiedBytes
+			record["qwen4_expert_cache_allocated_bytes"], record["qwen4_expert_cache_reserved_bytes"] = s.allocatedBytes, hot.reservedBytes
+		}
 		if q := cache.qwen4; q != nil {
 			record["qwen4_resident_decode_tokens"] = q.device.count()
+			record["qwen4_metal_prefill_input_batches"] = buf.qwen4.prefill.metalInputBatches
+			record["qwen4_metal_prefill_output_batches"] = buf.qwen4.prefill.metalOutputBatches
 			q.device.benchmarkStats(record)
 			if useMetal && os.Getenv("GOPHERLLM_QWEN4_RESIDENT") == "1" && q.device.count() != decode {
 				t.Errorf("Qwen4 resident decoder ran %d of %d decode steps", q.device.count(), decode)

@@ -1551,6 +1551,7 @@ static void gllm_metal_release_weight(void* handle) {
 #include "qwen4_head.h"
 #include "qwen4_qsa.h"
 #include "qwen4_graph.h"
+#include "qwen4_prefill.h"
 #include "decode.h"
 #include "geglu.h"
 
@@ -2346,6 +2347,70 @@ func (g *Qwen4Graph) Close() {
 		C.gllm_qwen4_graph_release(g.ptr)
 		g.ptr = nil
 	}
+}
+
+func qwen4PrefillShape(w Qwen4GraphWeight, batch int) bool {
+	return w.Weight != nil && w.Weight.ptr != nil && batch >= 2 && batch <= int(C.GLLM_QWEN4_PREFILL_MAX) &&
+		w.Weight.rows > 0 && w.Weight.cols > 0 &&
+		w.Weight.rows <= int(C.GLLM_QWEN4_PREFILL_FLOATS)/batch &&
+		w.Weight.cols <= int(C.GLLM_QWEN4_PREFILL_FLOATS)/batch && inklingGraphProjection(w.Type)
+}
+
+// Qwen4PrefillInputs submits independent input projections together. It reuses
+// existing prepared weights and queue scratch, retaining FP32 activations.
+// Invalid buffers or a failed submission leave both output slices untouched.
+func Qwen4PrefillInputs(qkv, beta Qwen4GraphWeight, input, qkvOut, betaOut []float32, batch int) bool {
+	if !qwen4PrefillShape(qkv, batch) || !qwen4PrefillShape(beta, batch) || qkv.Weight.cols != beta.Weight.cols ||
+		len(input) != batch*qkv.Weight.cols || len(qkvOut) != batch*qkv.Weight.rows || len(betaOut) != batch*beta.Weight.rows ||
+		!inklingGraphInit() {
+		return false
+	}
+	ok := C.gllm_qwen4_prefill_inputs_raw(qkv.Weight.ptr, C.uint32_t(qkv.Type), beta.Weight.ptr, C.uint32_t(beta.Type),
+		floatPtr(input), floatPtr(qkvOut), floatPtr(betaOut), C.uint32_t(batch))
+	runtime.KeepAlive(qkv)
+	runtime.KeepAlive(beta)
+	return bool(ok)
+}
+
+// Qwen4PrefillOutput accepts the consumed QKV slab's row stride, so packing
+// DeltaNet outputs does not add another retained Go activation slab.
+func Qwen4PrefillOutput(weight Qwen4GraphWeight, input []float32, stride int, output []float32, batch int) bool {
+	if !qwen4PrefillShape(weight, batch) || stride < weight.Weight.cols || stride > int(C.GLLM_QWEN4_PREFILL_FLOATS)/batch ||
+		len(input) < (batch-1)*stride+weight.Weight.cols || len(output) != batch*weight.Weight.rows || !inklingGraphInit() {
+		return false
+	}
+	ok := C.gllm_qwen4_prefill_output_raw(weight.Weight.ptr, C.uint32_t(weight.Type), floatPtr(input),
+		C.uint32_t(stride), floatPtr(output), C.uint32_t(batch))
+	runtime.KeepAlive(weight)
+	return bool(ok)
+}
+
+func (g *Qwen4Graph) deltaPrefillReady(layer, batch int) bool {
+	return g != nil && g.ptr != nil && layer >= 0 && layer < g.cfg.Layers && batch >= 2 && batch <= int(C.GLLM_QWEN4_PREFILL_MAX) &&
+		g.cfg.Dim > 0 && g.cfg.Dim <= 8192 && g.cfg.DeltaHeads > 0 && g.cfg.DeltaHeads <= 256 &&
+		g.cfg.DeltaGroups > 0 && g.cfg.DeltaGroups <= 256
+}
+
+// DeltaInputsBatch borrows one recurrent layer's already prepared projections.
+// It changes neither CPU recurrence nor the resident graph's request state.
+func (g *Qwen4Graph) DeltaInputsBatch(layer int, input, qkvOut, betaOut []float32, batch int) bool {
+	if !g.deltaPrefillReady(layer, batch) || len(input) != batch*g.cfg.Dim ||
+		len(qkvOut) != batch*256*(g.cfg.DeltaHeads+g.cfg.DeltaGroups) || len(betaOut) != batch*2*g.cfg.DeltaHeads {
+		return false
+	}
+	ok := C.gllm_qwen4_graph_prefill_inputs(g.ptr, C.uint32_t(layer), floatPtr(input), floatPtr(qkvOut), floatPtr(betaOut), C.uint32_t(batch))
+	runtime.KeepAlive(g)
+	return bool(ok)
+}
+
+func (g *Qwen4Graph) DeltaOutputBatch(layer int, input []float32, stride int, output []float32, batch int) bool {
+	if !g.deltaPrefillReady(layer, batch) || stride < 128*g.cfg.DeltaHeads || stride > int(C.GLLM_QWEN4_PREFILL_FLOATS)/batch ||
+		len(input) < (batch-1)*stride+128*g.cfg.DeltaHeads || len(output) != batch*g.cfg.Dim {
+		return false
+	}
+	ok := C.gllm_qwen4_graph_prefill_output(g.ptr, C.uint32_t(layer), floatPtr(input), C.uint32_t(stride), floatPtr(output), C.uint32_t(batch))
+	runtime.KeepAlive(g)
+	return bool(ok)
 }
 
 type Qwen4GraphState struct {

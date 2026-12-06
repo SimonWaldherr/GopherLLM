@@ -10,12 +10,14 @@ package engine
 // paths grow their scratch on first use. Not safe for concurrent use;
 // Runner.genLock serializes requests.
 type DecodeBuffer struct {
-	qwen4        *qwen4Scratch
-	inkling      inklingScratch
-	coreMLFFN    coreMLFFNSet // installed only for ordinary prompt prefill
-	metalDense   *metalDenseState
-	metalMapping []byte
-	X            []float32
+	qwen4              *qwen4Scratch
+	inkling            inklingScratch
+	coreMLFFN          coreMLFFNSet // installed only for ordinary prompt prefill
+	coreMLFFNProbe     *int
+	coreMLFFNQualified bool
+	metalDense         *metalDenseState
+	metalMapping       []byte
+	X                  []float32
 	// PosEmbd is scratch space for the gathered absolute-position-embedding
 	// row (GPT-2/StarCoder v1 only; see Config.usesAbsolutePositionEmbd).
 	PosEmbd  []float32

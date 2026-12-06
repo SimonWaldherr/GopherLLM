@@ -134,7 +134,7 @@ func TestCoreMLConfiguredFFN(t *testing.T) {
 			r.standard.Layers[manifest.Layer] = LayerWeights{W1: weights[0], W3: weights[1], W2: weights[2]}
 		}
 		var log bytes.Buffer
-		if err := r.setCoreMLFFN([]string{manifestPath}, CoreMLFFNOptions{AutoTune: true, LogWriter: &log}, func(path string, units coremlbackend.ComputeUnits) (coreMLFFNPredictor, error) {
+		if err := r.setCoreMLFFN([]string{manifestPath}, CoreMLFFNOptions{AutoTune: true, LogWriter: &log}, nil, func(path string, units coremlbackend.ComputeUnits) (coreMLFFNPredictor, error) {
 			return coremlbackend.OpenFFN(path, units)
 		}); err != nil {
 			t.Fatalf("calibration failed: %v\n%s", err, &log)

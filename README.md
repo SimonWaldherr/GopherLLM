@@ -612,10 +612,9 @@ applications are active.
 An optional [FFN exporter and runtime](benchmarks/coreml/ffn.md) can execute
 selected dense Qwen/Ministral SwiGLU blocks through Core ML during ordinary
 prefill. It reuses native buffers and checks source hashes, embedded graph
-metadata and numerical parity before attaching an export. Complete Metal
-prefill chunks retain priority; decode, speculative verification and Qwen MTP
-prefill retain their current arithmetic. Build with `-tags 'metal coreml'` and
-enable exports explicitly through `Runner.SetCoreMLFFN`.
+metadata and numerical parity before attaching an export. Decode, speculative
+verification and Qwen MTP prefill retain their current arithmetic. Build with
+`-tags 'metal coreml'` and enable exports through `Runner.SetCoreMLFFN`.
 
 `CoreMLFFNOptions{AutoTune: true, LogWriter: os.Stderr}` optionally compares
 CPU-only and CPU/Neural Engine execution for each export at attachment time.
@@ -624,9 +623,12 @@ are valid, CPU-only replaces the default after two measurements show at least
 10% lower latency. Calibrate on an otherwise idle machine. This adds startup
 work and keeps the GPU available to Metal.
 
-This adds separately compiled weights and is not a RAM-saving setting.
-Benchmark the actual prompt/model before enabling it; layer timings do not
-establish an end-to-end generation speedup.
+Use `Runner.QualifyCoreMLFFN` with representative token IDs to require a win
+against the runner's native full-prompt prefill. The probe checks the final logits,
+interleaves native and Core ML runs, and reports setup separately. It also lets a
+hybrid Core ML path compete with a complete Metal prompt graph. An admitted
+export is enabled for the measured prompt shape, KV format and kernel settings.
+Exports add separately compiled weights. [Full-prompt qualification](benchmarks/coreml/ffn.md#qualify-a-complete-prompt).
 
 ### Tools with a Go function
 

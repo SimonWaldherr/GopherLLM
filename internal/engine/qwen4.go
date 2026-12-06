@@ -42,6 +42,7 @@ type qwen4Layer struct {
 	qsa                qwen4QSALayer
 	moe                *SparseMoEWeights
 	metalExperts       *inklingMetalExpertWeight
+	expertCache        *qwen4ExpertLayerCache
 	recurrent          bool
 	slot               int
 }
@@ -57,6 +58,9 @@ type qwen4Weights struct {
 	qsaSlots          int
 	draft             *qwen4DraftWeights
 	pleCacheBytes     int
+	cacheBudget       int64
+	mtpMemoryNormal   func() bool
+	expertCache       *qwen4ExpertCache
 	batchedExperts    bool
 	resident          *qwen4ResidentGraph
 }
@@ -377,11 +381,19 @@ func loadQwen4(data []byte, g *GGUFFile, borrow, metal bool) (cfg Config, w qwen
 	if err != nil {
 		return
 	}
+	w.cacheBudget = budget
 	pleBudget, err := qwen4MemoryOption("GOPHERLLM_QWEN4_PLE_CACHE_MIB", 0, 0, 128)
 	if err != nil {
 		return
 	}
 	w.pleCacheBytes = int(pleBudget)
+	expertBudget, err := qwen4MemoryOption("GOPHERLLM_QWEN4_EXPERT_CACHE_MIB", 0, 0, 256)
+	if err != nil {
+		return
+	}
+	if borrow {
+		w.expertCache = newQwen4ExpertCache(w.layers, expertBudget)
+	}
 	cfg.MaxSeqLen = qwen4MaxContext(cfg, w, budget)
 	if cfg.MaxSeqLen < 2 {
 		err = fmt.Errorf("Qwen4 cache budget does not fit the recurrent and attention states")
@@ -584,9 +596,16 @@ func (l *qwen4Layer) forwardAttention(c Config, w *qwen4Weights, delta *Qwen35Ca
 }
 
 func (l *qwen4Layer) forwardMoE(input []float32, b *DecodeBuffer) {
-	if !inklingMetalExperts(l.metalExperts, l.moe, input, b) {
-		sparseMoEForward(l.moe, input, b)
+	if inklingMetalExperts(l.metalExperts, l.moe, input, b) {
+		return
 	}
+	if l.expertCache == nil {
+		sparseMoEForward(l.moe, input, b)
+		return
+	}
+	selected, routing := sparseMoERoute(l.moe, input, b)
+	l.expertCache.prepare(l.moe, selected)
+	sparseMoEForwardSelected(l.moe, input, b, selected, routing)
 }
 
 func (l *qwen4Layer) forwardDelta(c Config, state *Qwen35Cache, s *qwen4Scratch, b *DecodeBuffer) {
@@ -649,6 +668,9 @@ func qwen4MaxContext(c Config, w qwen4Weights, budget int64) int {
 	// state and a decoded-row cache if requested.
 	prefillQKV := int64(qwen4PrefillQKVRows(w.layers)) * qwen4PLEPrefetchSpan * 4
 	budget -= delta + int64(w.pleCacheBytes) + (2 << 20) + prefillQKV
+	if w.expertCache != nil {
+		budget -= w.expertCache.reservedBytes
+	}
 	block := int64(qwen4QSAPage * w.qsa.IndexPool)
 	// Reserve the draft's one extra sparse-attention cache so that opting
 	// into NextN at generation time stays within the same limit.

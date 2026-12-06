@@ -706,7 +706,7 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 	if config.Arch == "phi2" {
 		qScale, scale = scale, 1
 	}
-	if ropePairs == 64 {
+	if ropePairs == 64 && !qualifiedCoreMLFFNChunk(buf, p) {
 		handled, err := tryMetalDensePrefill(ctx, config, weights, cache, buf, startPos, p, allStates, allStates || poolSum != nil, computeLast)
 		if err != nil {
 			return err
