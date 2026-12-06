@@ -184,7 +184,7 @@ func TestQwen4ReferenceLogits(t *testing.T) {
 		t.Errorf("input IDs %v, llama.cpp %v", ids, referenceIDs)
 	}
 	if useMetal && os.Getenv("GOPHERLLM_QWEN4_RESIDENT") == "1" && draft == nil && cache.qwen4.device.count() != count-1 {
-		t.Errorf("resident Metal ran %d of %d decode positions", cache.qwen4.device.count(), count-1)
+		t.Errorf("resident Metal ran %d of %d decode positions: %s", cache.qwen4.device.count(), count-1, MetalError())
 	}
 	var trailing [1]byte
 	if n, err := fixture.Read(trailing[:]); n != 0 || err != io.EOF {

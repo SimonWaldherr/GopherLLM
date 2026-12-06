@@ -27,6 +27,9 @@ func openModelMapping(path string, outOfCore bool) (*MmapFile, error) {
 	if outOfCore {
 		return nil, fmt.Errorf("out-of-core loading requires an OS memory map: %w", err)
 	}
+	if size, statErr := pathModelBytes(path); statErr == nil && mappedModelExceedsBudget(size, hostModelMemory()) {
+		return nil, fmt.Errorf("model exceeds the memory budget and requires an OS memory map: %w", err)
+	}
 	if qwen4NeedsMappedModel(path) {
 		return nil, fmt.Errorf("Qwen4 requires mapped weights: %w", err)
 	}

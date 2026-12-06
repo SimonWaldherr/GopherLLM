@@ -41,10 +41,12 @@ type LoadOptions struct {
 	BorrowQuantized bool
 	// OutOfCore keeps scalar and quantized matrices as views of a real mmap,
 	// disables GPU/prepared copies, and avoids prewarming sparse expert banks.
-	// It requires a single-file GGUF opened from a filesystem path.
+	// This requires a filesystem GGUF, including split files. Path loads also
+	// select this mode automatically when the model exceeds the memory budget.
 	OutOfCore bool
 	// Prefault selects the mmap warm-up policy. The zero value preserves the
 	// historical full warm-up; OutOfCore changes its effective policy to core.
+	// Models over the memory budget skip warm-up entirely.
 	Prefault  MmapPrefaultMode
 	LogWriter io.Writer
 	// VisionProjectorPath/VisionProjectorBytes optionally load a companion
@@ -127,13 +129,11 @@ type Runner struct {
 	mistralKVPrefixCacheMu sync.Mutex
 	mistralKVPrefixCache   mistralKVPrefixCache
 	mappedFile             *MmapFile
-	// metalMapping proves which raw weight views can be borrowed by a lazily
-	// created dense decoder, including during load-time pipeline warmup.
-	metalMapping []byte
-	// extraMappedFiles holds the additional shard mappings of an out-of-core
-	// split GGUF. Those models have no single mappedFile: every weight is a
-	// view into one of these, so all of them must outlive the Runner and all
-	// of them are closed by Close.
+	// These views let the dense Metal decoder verify a weight's backing
+	// mapping before borrowing it, including during pipeline warmup.
+	metalMapping       []byte
+	metalShardMappings [][]byte
+	// extraMappedFiles owns the shard mappings that back split GGUF weights.
 	extraMappedFiles []*MmapFile
 	outOfCore        bool
 	// vision, when non-nil, is a loaded Pixtral-style vision encoder paired
@@ -370,7 +370,7 @@ func runnerFromGGUFBytes(data []byte, borrowQuantized bool, options LoadOptions)
 // split out from runnerFromGGUFBytes so the split-file loader (gguf_split.go)
 // can hand in a synthetic GGUFFile assembled from multiple shard files
 // without needing a real single-file byte stream to re-parse.
-func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, options LoadOptions) (*Runner, error) {
+func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, options LoadOptions, metalShards ...[]byte) (*Runner, error) {
 	if err := validateLoadOptions(options); err != nil {
 		return nil, err
 	}
@@ -432,6 +432,7 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 	r := &Runner{gguf: gguf, arch: arch, tok: tok, outOfCore: options.OutOfCore}
 	if options.UseMetal && borrowQuantized && arch != inklingArch {
 		r.metalMapping = data
+		r.metalShardMappings = metalShards
 	}
 	if options.OutOfCore {
 		fmt.Fprintln(logw, "Out-of-core: CPU mmap mode; sparse experts remain demand-paged (Metal and prepared quantization disabled)")
@@ -527,7 +528,7 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		visionData := options.VisionProjectorBytes
 		var visionFile *MmapFile
 		if len(visionData) == 0 {
-			mmap, err := OpenMmap(options.VisionProjectorPath)
+			mmap, err := openModelMapping(options.VisionProjectorPath, options.OutOfCore)
 			if err != nil {
 				return nil, fmt.Errorf("loading vision projector: %w", err)
 			}
@@ -585,6 +586,7 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 		return nil, LoadInfo{}, err
 	}
 	t0 := time.Now()
+	capacity := hostModelMemory()
 	mmap, err := openModelMapping(path, options.OutOfCore)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && looksLikeHubReference(path) {
@@ -598,13 +600,22 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 		return nil, LoadInfo{}, err
 	}
 	if _, _, ok := splitInfo(header); ok {
-		r, modelBytes, err := loadSplitRunner(path, header, mmap, options)
+		r, modelBytes, err := loadSplitRunner(path, header, mmap, options, capacity)
 		if err != nil {
 			return nil, LoadInfo{}, err
 		}
-		return r, LoadInfo{FileSizeBytes: int(modelBytes), LoadTime: time.Since(t0), OutOfCore: options.OutOfCore}, nil
+		return r, LoadInfo{FileSizeBytes: int(modelBytes), LoadTime: time.Since(t0), OutOfCore: r.outOfCore}, nil
 	}
 	arch, _ := ResolveArchitecture(header)
+	workingBytes := modelLoadBytes(int64(mmap.Len()), options)
+	if !options.OutOfCore && modelWidensMappedScalars(arch, header) {
+		workingBytes = addModelBytes(workingBytes, mappedScalarExpansion(header, mmap.Len()))
+	}
+	options = admitMappedModel(options, workingBytes, capacity)
+	if options.OutOfCore && !mmap.IsMapped() {
+		_ = mmap.Close()
+		return nil, LoadInfo{}, fmt.Errorf("out-of-core loading requires an OS memory map")
+	}
 	if arch == qwen4Arch && !mmap.IsMapped() {
 		_ = mmap.Close()
 		return nil, LoadInfo{}, fmt.Errorf("Qwen4 requires mapped weights")
@@ -643,10 +654,10 @@ func (r *Runner) Config() Config            { return r.config }
 func (r *Runner) ModelName() (string, bool) { return r.gguf.GetString("general.name") }
 func (r *Runner) OutOfCore() bool           { return r != nil && r.outOfCore }
 
-// IsMapped reports whether the main GGUF was opened through the OS mapping
-// backend. It is informational only; mappings remain owned by Runner.Close.
+// IsMapped reports whether the GGUF (including any shards) stays mapped.
+// Runner.Close owns the lifetime of those mappings.
 func (r *Runner) IsMapped() bool {
-	return r != nil && r.mappedFile != nil && r.mappedFile.IsMapped()
+	return r != nil && (r.mappedFile != nil && r.mappedFile.IsMapped() || len(r.extraMappedFiles) != 0)
 }
 
 // VisionConfig returns the paired vision encoder's hyperparameters, if one
@@ -701,13 +712,14 @@ func (r *Runner) Close() error {
 	r.workspaceCache = nil
 	r.workspaceBuf = nil
 	r.metalMapping = nil
+	r.metalShardMappings = nil
 	r.bertScratch = bertEmbeddingScratch{}
 	r.prefixCache = prefixCacheState{}
 	r.conversations = conversationCache{}
 	r.shieldstral = nil
 	r.DisableMistralPromptPrefixCache()
 	r.DisableMistralKVPrefixCache()
-	// Close every shard of an out-of-core split model, keeping the first
+	// Close every shard of a split model, keeping the first
 	// error but never leaving a mapping behind: on Windows a live mapping
 	// keeps the file locked.
 	var err error

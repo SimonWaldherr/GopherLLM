@@ -22,7 +22,7 @@ func (r *Runner) prepareInklingMetal(options LoadOptions) {
 		return
 	}
 	canBorrow := func(raw []byte) bool {
-		if r.IsMapped() && weightBytesInMapping(raw, r.mappedFile.Bytes()) {
+		if r.mappedFile != nil && r.mappedFile.IsMapped() && weightBytesInMapping(raw, r.mappedFile.Bytes()) {
 			return true
 		}
 		for _, m := range r.extraMappedFiles {

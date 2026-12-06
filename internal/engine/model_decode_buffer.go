@@ -17,6 +17,7 @@ type DecodeBuffer struct {
 	coreMLFFNQualified bool
 	metalDense         *metalDenseState
 	metalMapping       []byte
+	metalShardMappings [][]byte
 	X                  []float32
 	// PosEmbd is scratch space for the gathered absolute-position-embedding
 	// row (GPT-2/StarCoder v1 only; see Config.usesAbsolutePositionEmbd).

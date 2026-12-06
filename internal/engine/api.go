@@ -77,9 +77,8 @@ func WithMetal(enabled bool) Option {
 // into an owned float32 copy, and sparse MoE expert banks are not prewarmed.
 // It cannot be combined with Metal or prepared quantized weights.
 //
-// Split (sharded) models are supported and are the main reason to use this:
-// each shard stays mapped separately and no merged copy is ever materialised,
-// so peak memory tracks resident pages rather than model size.
+// CPU loads keep split shards mapped independently. Path loads also switch to
+// out-of-core automatically when the GGUF set exceeds the memory budget.
 func WithOutOfCore(enabled bool) Option {
 	return func(s *loadSettings) { s.outOfCore = enabled }
 }
@@ -87,7 +86,8 @@ func WithOutOfCore(enabled bool) Option {
 // WithMmapPrefault sets the explicit mmap warm-up policy. The zero value
 // (MmapPrefaultAll) preserves normal eager readiness; MmapPrefaultNone is
 // useful for profiling demand paging. WithOutOfCore changes All to Core so
-// sparse expert banks stay cold by default.
+// sparse expert banks stay cold by default. Models over the memory budget
+// skip warm-up regardless of the requested mode.
 func WithMmapPrefault(mode MmapPrefaultMode) Option {
 	return func(s *loadSettings) { s.prefault = mode }
 }

@@ -291,6 +291,10 @@ func (r *Runner) validateCoreMLFFNManifest(m coreMLFFNManifest) error {
 		fmt.Sprintf("blk.%d.ffn_up.weight", m.Layer):   {up, m.HiddenDimension, m.Dimension},
 		fmt.Sprintf("blk.%d.ffn_down.weight", m.Layer): {down, m.Dimension, m.HiddenDimension},
 	}
+	var mapped []byte
+	if r.mappedFile != nil {
+		mapped = r.mappedFile.Bytes()
+	}
 	for _, entry := range m.Weights {
 		x, ok := expected[entry.Name]
 		if !ok || len(entry.Shape) != 2 || entry.Shape[0] != x.rows || entry.Shape[1] != x.cols {
@@ -299,12 +303,12 @@ func (r *Runner) validateCoreMLFFNManifest(m coreMLFFNManifest) error {
 		delete(expected, entry.Name)
 		raw := x.w.Raw
 		rows, cols, typ := x.w.Rows, x.w.Cols, x.w.Type
-		if r.mappedFile != nil && r.gguf != nil {
+		if r.gguf != nil {
 			for _, tensor := range r.gguf.Tensors {
-				if tensor.Name != entry.Name {
+				if tensor.Name != entry.Name || mapped == nil && tensor.Shard == nil {
 					continue
 				}
-				data, offset := tensorContainer(r.mappedFile.Bytes(), r.gguf.DataOffset, tensor)
+				data, offset := tensorContainer(mapped, r.gguf.DataOffset, tensor)
 				n, valid := tensor.DType.DataSize(tensor.Numel())
 				if valid && offset >= 0 && offset <= len(data) && n <= len(data)-offset {
 					raw = data[offset : offset+n]

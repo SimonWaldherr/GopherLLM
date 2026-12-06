@@ -1434,9 +1434,11 @@ throughput. See [Benchmarking and Profiling](#benchmarking-and-profiling).
   explicitly selected.
 - **Memory and paging:** `--prefault core` is the CLI default. It warms backbone
   tensors while leaving sparse expert banks and untied packed embeddings
-  demand-paged. Avoid `--prepare-quant` when extra tables would exhaust RAM.
-  For models that do not fit comfortably, `--out-of-core` uses CPU inference
-  and maps GGUF shards separately. It does not impose a hard RSS limit.
+  demand-paged. GGUF sets above the memory budget automatically use demand-paged
+  CPU inference and skip warm-up. CPU loads map shards individually.
+  Use `--out-of-core` to select this CPU mode explicitly, or set
+  `GOPHERLLM_MODEL_MEMORY_MIB` to lower the automatic budget for a shared machine.
+  See [Runtime choices](docs/performance.md#runtime-choices).
 - **Repeated requests:** prefix caching and prepared prompts reduce repeated
   prompt work. Speculative decoding remains opt-in; its benefit depends on
   acceptance and verification cost. See [Speculative decoding](#speculative-decoding)
@@ -1776,9 +1778,10 @@ projections in chunks of up to 32 tokens while preserving the existing chronolog
 convolution/DeltaNet recurrence and causal attention. MTP prefill uses the same
 batches and catches its separate draft head up with every target hidden state.
 Dense Metal hybrids preserve their decode arithmetic while batching supported
-projections and FFNs, including with F16/I8 KV. Other accelerator-backed
-layouts and dense out-of-core models retain serial prefill. With active MTP, quantized CPU-only projections
-retain serial prefill when Q8 activations are disabled.
+projections and FFNs, including with F16/I8 KV. Dense out-of-core CPU models
+also batch prefill with a 32-token bound. Active MTP on out-of-core models
+and quantized CPU-only projections with Q8 activations disabled retain the
+serial path.
 `GOPHERLLM_NO_BATCH_PREFILL=1` disables hybrid batching.
 CPU float projection kernels can reduce sums differently from serial decode;
 F16/I8 cache rounding can therefore produce different stored bytes.

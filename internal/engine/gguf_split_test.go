@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -12,6 +14,10 @@ import (
 // tensors and split.no=1. Neither shard alone is a loadable model — only the
 // merge is.
 func splitTinyLlamaGGUF() (shard1, shard2 []byte) {
+	return splitTinyStandardGGUF("llama")
+}
+
+func splitTinyStandardGGUF(arch string) (shard1, shard2 []byte) {
 	const (
 		dim    = 8
 		heads  = 2
@@ -32,19 +38,19 @@ func splitTinyLlamaGGUF() (shard1, shard2 []byte) {
 		scores[i] = float32(0)
 	}
 	baseKVs := []ggufKV{
-		{"general.architecture", ggufStr, "llama"},
+		{"general.architecture", ggufStr, arch},
 		{"general.name", ggufStr, "tiny-split"},
-		{"llama.embedding_length", ggufU32, uint32(dim)},
-		{"llama.block_count", ggufU32, uint32(1)},
-		{"llama.attention.head_count", ggufU32, uint32(heads)},
-		{"llama.attention.head_count_kv", ggufU32, uint32(kv)},
-		{"llama.attention.key_length", ggufU32, uint32(hdim)},
-		{"llama.attention.value_length", ggufU32, uint32(hdim)},
-		{"llama.feed_forward_length", ggufU32, uint32(hidden)},
-		{"llama.context_length", ggufU32, uint32(1024)},
-		{"llama.attention.layer_norm_rms_epsilon", ggufF32, float32(1e-5)},
-		{"llama.rope.freq_base", ggufF32, float32(10000)},
-		{"llama.rope.dimension_count", ggufU32, uint32(hdim)},
+		{arch + ".embedding_length", ggufU32, uint32(dim)},
+		{arch + ".block_count", ggufU32, uint32(1)},
+		{arch + ".attention.head_count", ggufU32, uint32(heads)},
+		{arch + ".attention.head_count_kv", ggufU32, uint32(kv)},
+		{arch + ".attention.key_length", ggufU32, uint32(hdim)},
+		{arch + ".attention.value_length", ggufU32, uint32(hdim)},
+		{arch + ".feed_forward_length", ggufU32, uint32(hidden)},
+		{arch + ".context_length", ggufU32, uint32(1024)},
+		{arch + ".attention.layer_norm_rms_epsilon", ggufF32, float32(1e-5)},
+		{arch + ".rope.freq_base", ggufF32, float32(10000)},
+		{arch + ".rope.dimension_count", ggufU32, uint32(hdim)},
 		{"tokenizer.ggml.model", ggufStr, "llama"},
 		{"tokenizer.ggml.tokens", ggufArr, ggufArray{ggufStr, toks}},
 		{"tokenizer.ggml.scores", ggufArr, ggufArray{ggufF32, scores}},
@@ -164,7 +170,7 @@ func TestSplitShardPathRoundTrips(t *testing.T) {
 	}
 }
 
-func TestLoadSplitGGUFMergesShards(t *testing.T) {
+func TestLoadSplitGGUFBorrowsShards(t *testing.T) {
 	dir := t.TempDir()
 	shard1, shard2 := splitTinyLlamaGGUF()
 	path1 := filepath.Join(dir, "tiny-split-00001-of-00002.gguf")
@@ -188,11 +194,19 @@ func TestLoadSplitGGUFMergesShards(t *testing.T) {
 	if name, _ := r.ModelName(); name != "tiny-split" {
 		t.Fatalf("model name = %q, want merged metadata from shard 1", name)
 	}
-	if len(r.GGUF().Tensors) != 12 {
-		t.Fatalf("merged tensor count = %d, want 12", len(r.GGUF().Tensors))
+	for _, tensor := range r.GGUF().Tensors {
+		if tensor.Shard == nil {
+			t.Fatalf("tensor %s has no shard view", tensor.Name)
+		}
 	}
-	if info.FileSizeBytes <= 0 {
-		t.Fatalf("merged FileSizeBytes = %d", info.FileSizeBytes)
+	if got := len(r.GGUF().Tensors); got != 12 {
+		t.Fatalf("tensor count = %d, want 12", got)
+	}
+	if want := len(shard1) + len(shard2); info.FileSizeBytes != want {
+		t.Fatalf("FileSizeBytes = %d, want %d", info.FileSizeBytes, want)
+	}
+	if info.OutOfCore || len(r.extraMappedFiles) != 2 {
+		t.Fatalf("ordinary CPU load: OutOfCore=%v, mappings=%d", info.OutOfCore, len(r.extraMappedFiles))
 	}
 
 	opts := DefaultGenerationOptions()
@@ -201,7 +215,7 @@ func TestLoadSplitGGUFMergesShards(t *testing.T) {
 	opts.Sampler.Temperature = 0
 	opts.Sampler.TopK = 1
 	if _, err := r.Generate("a b c", opts); err != nil {
-		t.Fatalf("generate on merged split model: %v", err)
+		t.Fatalf("generate on split model: %v", err)
 	}
 }
 
@@ -286,50 +300,85 @@ func TestOutOfCoreSplitGGUFLoadsWithoutMerging(t *testing.T) {
 	}
 }
 
-// The out-of-core and merging paths must agree exactly. They resolve tensor
-// bytes through different code (per-shard views vs one concatenated buffer),
-// so a rebasing bug in either shows up as different logits for the same input.
-func TestOutOfCoreSplitMatchesMergedSplit(t *testing.T) {
-	write := func(dir string) string {
-		shard1, shard2 := splitTinyLlamaGGUF()
-		path1 := filepath.Join(dir, "tiny-split-00001-of-00002.gguf")
-		path2 := filepath.Join(dir, "tiny-split-00002-of-00002.gguf")
-		if err := os.WriteFile(path1, shard1, 0o644); err != nil {
+func TestSplitOutOfCoreMatchesSingleGGUF(t *testing.T) {
+	single, err := RunnerFromGGUFBytes(buildTinyLlamaGGUF())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer single.Close()
+
+	shard1, shard2 := splitTinyLlamaGGUF()
+	prefix := filepath.Join(t.TempDir(), "tiny-split")
+	for i, data := range [][]byte{shard1, shard2} {
+		if err := os.WriteFile(splitShardPath(prefix, i+1, 2), data, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path2, shard2, 0o644); err != nil {
+	}
+
+	logits := func(r *Runner) []float32 {
+		k, v, head, kv, val := r.cacheDims()
+		return Forward(r.config, r.standard, NewKVCache(r.config.NLayers, k, v, 1),
+			NewDecodeBuffer(r.config, head, kv, val), 3, 0)
+	}
+	want := logits(single)
+	for _, options := range []LoadOptions{{}, {OutOfCore: true}} {
+		r, _, err := RunnerFromPathWithOptions(splitShardPath(prefix, 2, 2), options)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return path1
+		got := logits(r)
+		r.Close()
+		if !options.OutOfCore {
+			if !slices.Equal(got, want) {
+				t.Fatalf("split logits %v differ from single-file %v", got, want)
+			}
+			continue
+		}
+		// Lazy scalar weights use a different CPU dot-product kernel.
+		for i, value := range got {
+			if math.Abs(float64(value-want[i])) > 1e-6 {
+				t.Fatalf("out-of-core split logits %v differ from single-file %v", got, want)
+			}
+		}
 	}
+}
 
-	merged, _, err := RunnerFromPathWithOptions(write(t.TempDir()), LoadOptions{})
-	if err != nil {
-		t.Fatalf("merged load: %v", err)
-	}
-	defer merged.Close()
+func TestSplitGGUFAdmitsByTotalSize(t *testing.T) {
+	t.Setenv("GOPHERLLM_MODEL_MEMORY_MIB", "1")
+	for _, tc := range []struct {
+		name      string
+		arch      string
+		shardSize int64
+		paged     bool
+	}{
+		{"aggregate exceeds budget", "llama", 600 << 10, true},
+		{"mapped Metal aggregate fits", "llama", 300 << 10, false},
+		{"aggregate fits until Metal merges it", "qwen2", 300 << 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shard1, shard2 := splitTinyStandardGGUF(tc.arch)
+			prefix := filepath.Join(t.TempDir(), "tiny-split")
+			for i, data := range [][]byte{shard1, shard2} {
+				path := splitShardPath(prefix, i+1, 2)
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(path, tc.shardSize); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	ooc, _, err := RunnerFromPathWithOptions(write(t.TempDir()), LoadOptions{OutOfCore: true})
-	if err != nil {
-		t.Fatalf("out-of-core load: %v", err)
-	}
-	defer ooc.Close()
-
-	opts := DefaultGenerationOptions()
-	opts.MaxTokens = 6
-	opts.SystemPrompt = ""
-	opts.Sampler.Temperature = 0
-	opts.Sampler.TopK = 1
-
-	want, err := merged.Generate("a b c", opts)
-	if err != nil {
-		t.Fatalf("merged generate: %v", err)
-	}
-	got, err := ooc.Generate("a b c", opts)
-	if err != nil {
-		t.Fatalf("out-of-core generate: %v", err)
-	}
-	if got.Text != want.Text {
-		t.Fatalf("out-of-core split output %q != merged split output %q", got.Text, want.Text)
+			r, info, err := RunnerFromPathWithOptions(splitShardPath(prefix, 2, 2), LoadOptions{
+				UseMetal: true, PrepareQuantized: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if info.OutOfCore != tc.paged || r.OutOfCore() != tc.paged || int64(info.FileSizeBytes) != 2*tc.shardSize || len(r.extraMappedFiles) != 2 {
+				t.Fatalf("incorrect split admission: %+v, runner OutOfCore=%v, mappings=%d",
+					info, r.OutOfCore(), len(r.extraMappedFiles))
+			}
+		})
 	}
 }

@@ -158,7 +158,7 @@ func metalDenseLittleBitLayer(l *LayerWeights) ([7]*metalbackend.LittleBitWeight
 	return handles, true
 }
 
-func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte) *metalDenseState {
+func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte, shards ...[]byte) *metalDenseState {
 	scale := c.AttentionScale
 	if scale == 0 {
 		scale = float32(1 / math.Sqrt(128))
@@ -205,7 +205,7 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte) *m
 			if !ok || !s.decoder.BindLittleBitLayer(i, handles, l.AttnNorm, l.FFNNorm, l.AttnQNorm, l.AttnKNorm, window) {
 				return fail()
 			}
-		} else if !s.bindQuantizedLayer(c, l, i, window, mapping) {
+		} else if !s.bindQuantizedLayer(c, l, i, window, mapping, shards) {
 			return fail()
 		}
 	}
@@ -226,7 +226,7 @@ func metalDenseLayerProjections(c Config, l *LayerWeights) ([7]Weight, bool) {
 	return matrices, true
 }
 
-func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, window int, mapping []byte) bool {
+func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, window int, mapping []byte, shards [][]byte) bool {
 	matrices, ok := metalDenseLayerProjections(c, l)
 	if !ok {
 		return false
@@ -253,7 +253,7 @@ func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, windo
 			}
 		}
 		if p == nil {
-			borrow := weightBytesInMapping(m.Raw, mapping)
+			borrow := weightBytesInMetalMappings(m.Raw, mapping, shards)
 			switch quant[j] {
 			case 4:
 				p = metalbackend.PrepareQ4K(m.Raw, m.Rows, m.Cols, borrow)
@@ -541,7 +541,7 @@ func metalDenseFor(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer) *metal
 		s = nil
 	}
 	if s == nil {
-		s = newMetalDenseState(c, w, k, b.metalMapping)
+		s = newMetalDenseState(c, w, k, b.metalMapping, b.metalShardMappings...)
 		if s == nil {
 			return nil
 		}

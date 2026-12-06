@@ -76,10 +76,14 @@ func (c *KVCache) kvFormat() kvFormat {
 // NewKVCache allocates an f32 cache for `layers` layers of maxLen positions
 // with the given per-position K and V widths (see KVCache).
 func NewKVCache(layers, kDim, vDim, maxLen int) *KVCache {
-	return newKVCacheF32WithRows(layers, kDim, vDim, maxLen, nil)
+	return newKVCacheF32WithRows(layers, kDim, vDim, maxLen, nil, false)
 }
 
-func newKVCacheF32WithRows(layers, kDim, vDim, maxLen int, rows func(int) int) *KVCache {
+func newKVCacheF32WithRows(layers, kDim, vDim, maxLen int, rows func(int) int, cpuOnly bool) *KVCache {
+	allocate := makeKVF32
+	if cpuOnly {
+		allocate = makeCPUKV[float32]
+	}
 	k := make([][]float32, layers)
 	v := make([][]float32, layers)
 	for i := range layers {
@@ -87,18 +91,22 @@ func newKVCacheF32WithRows(layers, kDim, vDim, maxLen int, rows func(int) int) *
 		if rows != nil {
 			length = rows(i)
 		}
-		k[i] = makeKVF32(length * kDim)
-		v[i] = makeKVF32(length * vDim)
+		k[i] = allocate(length * kDim)
+		v[i] = allocate(length * vDim)
 	}
 	return &KVCache{K: k, V: v, PerPosKDim: kDim, PerPosVDim: vDim, MaxLen: maxLen}
 }
 
 // NewKVCacheF16 is NewKVCache with half-precision row storage.
 func NewKVCacheF16(layers, kDim, vDim, maxLen int) *KVCache {
-	return newKVCacheF16WithRows(layers, kDim, vDim, maxLen, nil)
+	return newKVCacheF16WithRows(layers, kDim, vDim, maxLen, nil, false)
 }
 
-func newKVCacheF16WithRows(layers, kDim, vDim, maxLen int, rows func(int) int) *KVCache {
+func newKVCacheF16WithRows(layers, kDim, vDim, maxLen int, rows func(int) int, cpuOnly bool) *KVCache {
+	allocate := makeKVF16
+	if cpuOnly {
+		allocate = makeCPUKV[uint16]
+	}
 	k := make([][]uint16, layers)
 	v := make([][]uint16, layers)
 	for i := range layers {
@@ -106,8 +114,8 @@ func newKVCacheF16WithRows(layers, kDim, vDim, maxLen int, rows func(int) int) *
 		if rows != nil {
 			length = rows(i)
 		}
-		k[i] = makeKVF16(length * kDim)
-		v[i] = makeKVF16(length * vDim)
+		k[i] = allocate(length * kDim)
+		v[i] = allocate(length * vDim)
 	}
 	return &KVCache{K16: k, V16: v, F16: true, PerPosKDim: kDim, PerPosVDim: vDim, MaxLen: maxLen}
 }
@@ -152,19 +160,22 @@ func desiredKVFormat(allowI8 bool) kvFormat {
 }
 
 func newKVCacheWithFormat(layers, kDim, vDim, maxLen int, format kvFormat) *KVCache {
-	return newKVCacheWithRows(layers, kDim, vDim, maxLen, format, nil)
+	return newKVCacheWithRows(layers, kDim, vDim, maxLen, format, nil, false)
 }
 
-func newKVCacheWithRows(layers, kDim, vDim, maxLen int, format kvFormat, rows func(int) int) *KVCache {
+func newKVCacheWithRows(layers, kDim, vDim, maxLen int, format kvFormat, rows func(int) int, cpuOnly bool) *KVCache {
 	switch format {
 	case kvI8:
 		return newKVCacheI8WithRows(layers, kDim, vDim, maxLen, rows)
 	case kvF16:
-		return newKVCacheF16WithRows(layers, kDim, vDim, maxLen, rows)
+		return newKVCacheF16WithRows(layers, kDim, vDim, maxLen, rows, cpuOnly)
 	default:
-		return newKVCacheF32WithRows(layers, kDim, vDim, maxLen, rows)
+		return newKVCacheF32WithRows(layers, kDim, vDim, maxLen, rows, cpuOnly)
 	}
 }
+
+// CPU-only caches cannot be bound to Metal and need no page-rounding headroom.
+func makeCPUKV[T float32 | uint16](n int) []T { return make([]T, n) }
 
 // layerCount reports the number of layers the cache was allocated for,
 // regardless of element format.

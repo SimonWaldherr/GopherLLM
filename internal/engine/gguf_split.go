@@ -9,31 +9,15 @@ package engine
 // tokenizer, rope, ...), while the others carry only their own tensor data
 // plus the split keys.
 //
-// There are two loading strategies, and which one runs is decided by
-// LoadOptions.OutOfCore and the tensor layout.
-//
-// The default MERGES. GopherLLM's tensor-loading path assumes one contiguous
-// byte slice with every TensorInfo.Offset relative to one GGUFFile.DataOffset,
-// so loadSplitRunner reconstructs an equivalent single-buffer view: it
-// concatenates each shard's tensor-data region (from that shard's own
-// DataOffset to its file end) back to back, rebasing every tensor's Offset by
-// how many bytes were copied before it. The merged buffer is byte-for-byte
-// what a single-file GGUF with these tensors would look like, at the cost of
-// one full copy of the model's weights into anonymous memory.
-//
-// OutOfCore and mmap-backed LittleBit, Inkling and Mistral Small 4 files keep the shards separate. A copy
-// makes the merging path unusable for very large models — a 400 GB checkpoint would
-// need 400 GB of RAM before the first token. Instead each shard keeps its own
-// mmap and every TensorInfo carries a view of the shard it lives in
-// (TensorInfo.Shard), which model.go's tensorContainer resolves against. A
-// tensor never spans shards, so no tensor-level stitching is needed, and the
-// Runner takes ownership of all the mappings (Runner.extraMappedFiles).
-// TestOutOfCoreSplitMatchesMergedSplit pins the two strategies to identical
-// output.
+// CPU loads use separate mmap views whenever all shards can be mapped. A
+// tensor never spans shards, so each TensorInfo can point at its shard's
+// data region. Metal backends without per-shard support, and in-memory
+// fallbacks for smaller files, use one contiguous copy with rebased offsets.
 
 import (
 	"fmt"
 	"math"
+	"os"
 	"reflect"
 	"strings"
 )
@@ -115,21 +99,50 @@ func splitInfo(gguf *GGUFFile) (no, count int, ok bool) {
 // layout, which no longer exists once the shards are merged into one buffer.
 var splitKeys = []string{"split.no", "split.count", "split.tensors.count"}
 
-// loadSplitRunner merges the shard set that path belongs to (detected via
-// firstGGUF's split.no/split.count metadata) into one synthetic in-memory
-// GGUF and loads it exactly like a single-file model. firstMmap is the
-// caller's already-open mapping of path; it is reused for whichever shard
-// path turns out to be (avoiding opening it twice) and closed, along with
-// every other shard's mapping, once their tensor bytes are copied out.
-func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, options LoadOptions) (*Runner, int64, error) {
-	// This function owns firstMmap and every shard mapping it opens. The
-	// merging path closes all of them (it has copied the tensor bytes out
-	// first); leaving one mapped would keep the file locked on Windows.
-	//
-	// The out-of-core path is the exception: its whole point is that the
-	// weights stay as views of the live mappings, so on success it transfers
-	// ownership to the Runner and sets keepMappings, and only the error paths
-	// still unmap.
+func metalStandardShardViews(arch string) bool {
+	switch arch {
+	case "llama", "llama2", "llama3", "mistral", "mistral3", "ministral":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitModelBytes uses the already-open shard size and stats the siblings
+// before any fallback could read them into memory.
+func splitModelBytes(path string, firstBytes int64, count int) (int64, error) {
+	// The on-disk split naming convention has exactly five decimal digits.
+	if count < 2 || count > 99999 {
+		return 0, fmt.Errorf("split model: split.count=%d is outside the split filename range", count)
+	}
+	prefix, isSplitFilename := splitPathPrefix(path)
+	if !isSplitFilename {
+		return 0, fmt.Errorf("model declares split.count=%d but its filename %q does not match the "+
+			"<prefix>-NNNNN-of-MMMMM.gguf split convention; rename it to match its sibling shards", count, path)
+	}
+	var total int64
+	for i := 1; i <= count; i++ {
+		shardPath := splitShardPath(prefix, i, count)
+		size := firstBytes
+		if shardPath != path {
+			info, err := os.Stat(shardPath)
+			if err != nil {
+				return 0, fmt.Errorf("split model: failed to stat shard %d/%d (%s): %w", i, count, shardPath, err)
+			}
+			size = info.Size()
+		}
+		if size < 0 || size > math.MaxInt64-total {
+			return 0, fmt.Errorf("split model: combined file size exceeds int64")
+		}
+		total += size
+	}
+	return total, nil
+}
+
+// loadSplitRunner assembles the metadata and tensor descriptors for the
+// shard set. It owns every mapping on entry and transfers the live mappings
+// to the Runner when weights borrow them.
+func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, options LoadOptions, capacity uint64) (*Runner, int64, error) {
 	type shard struct {
 		gguf *GGUFFile
 		mmap *MmapFile
@@ -151,20 +164,20 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 	}()
 
 	_, count, _ := splitInfo(firstGGUF)
-	// The on-disk split naming convention has exactly five decimal digits.
-	if count < 2 || count > 99999 {
-		return nil, 0, fmt.Errorf("split model: split.count=%d is outside the split filename range", count)
+	estimatedBytes, err := splitModelBytes(path, int64(firstMmap.Len()), count)
+	if err != nil {
+		return nil, 0, err
+	}
+	options = admitMappedModel(options, modelLoadBytes(estimatedBytes, options), capacity)
+	if estimatedBytes > math.MaxInt {
+		return nil, 0, fmt.Errorf("split model: combined file size exceeds host integer size")
 	}
 
-	prefix, isSplitFilename := splitPathPrefix(path)
-	if !isSplitFilename {
-		return nil, 0, fmt.Errorf("model declares split.count=%d but its filename %q does not match the "+
-			"<prefix>-NNNNN-of-MMMMM.gguf split convention; rename it to match its sibling shards", count, path)
-	}
-
+	prefix, _ := splitPathPrefix(path)
 	shards = make([]shard, count)
 	littleBit, allMapped := false, true
 	firstUsed := false
+	var modelBytes int64
 	initialArch, _ := ResolveArchitecture(firstGGUF)
 	requireMapping := options.OutOfCore || initialArch == qwen4Arch
 	for i := 1; i <= count; i++ {
@@ -187,6 +200,10 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		if g.DataOffset > mm.Len() {
 			return nil, 0, fmt.Errorf("split model: shard %d has a data offset past EOF", i)
 		}
+		if int64(mm.Len()) > math.MaxInt-modelBytes {
+			return nil, 0, fmt.Errorf("split model: combined file size exceeds host integer size")
+		}
+		modelBytes += int64(mm.Len())
 		if i == 1 && !requireMapping {
 			// A continuation shard may omit the architecture metadata.
 			firstArch, _ := ResolveArchitecture(g)
@@ -199,6 +216,12 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 			no = i - 1 // tolerate a shard missing/mismatching its own split metadata; filename order still wins
 		}
 		shards[i-1] = shard{gguf: g, mmap: mm, no: no, path: shardPath}
+	}
+	if modelBytes != estimatedBytes {
+		options = admitMappedModel(options, modelLoadBytes(modelBytes, options), capacity)
+	}
+	if options.OutOfCore && !allMapped {
+		return nil, 0, fmt.Errorf("out-of-core loading requires an OS memory map for every shard")
 	}
 
 	// Order shards by their declared split.no (0-based) rather than trusting
@@ -238,32 +261,44 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		}
 	}
 
-	// Out-of-core: no concatenation at all. Each tensor keeps a view of its
-	// own shard's mapping, so a 400 GB sharded model costs address space and
-	// demand-paged residency rather than 400 GB of anonymous memory. This is
-	// the only way out-of-core is useful in practice — every model large
-	// enough to want it ships sharded.
 	arch, _ := ResolveArchitecture(byNo[0].gguf)
 	inkling := arch == inklingArch
-	borrowShards := littleBit || inkling || arch == "mistral4" || arch == ergoArch || arch == qwen4Arch
+	metalStandardShards := metalStandardShardViews(arch)
+	metalShardViews := metalStandardShards || littleBit || inkling || arch == "mistral4" || arch == ergoArch || arch == qwen4Arch
+	widensScalars := modelWidensMappedScalars(arch, byNo[0].gguf)
+	mergesShards := !allMapped || (options.UseMetal && !metalShardViews)
+	if !options.OutOfCore && (widensScalars || mergesShards) {
+		workingBytes := modelLoadBytes(modelBytes, options)
+		for _, s := range byNo {
+			if mergesShards {
+				workingBytes = addModelBytes(workingBytes, int64(s.mmap.Len()-s.gguf.DataOffset))
+			}
+			if widensScalars {
+				workingBytes = addModelBytes(workingBytes, mappedScalarExpansion(s.gguf, s.mmap.Len()))
+			}
+		}
+		options = admitMappedModel(options, workingBytes, capacity)
+		if options.OutOfCore && !allMapped {
+			return nil, 0, fmt.Errorf("out-of-core loading requires an OS memory map for every shard")
+		}
+	}
 	if arch == qwen4Arch && !allMapped {
 		return nil, 0, fmt.Errorf("Qwen4 requires mapped weights for every shard")
 	}
 	if arch == ergoArch && !allMapped {
 		return nil, 0, fmt.Errorf("ergo: split GGUF weights require a memory map for every shard")
 	}
-	if options.OutOfCore || (borrowShards && allMapped) {
+	if allMapped && (!options.UseMetal || metalShardViews) {
 		var shardedTensors []TensorInfo
 		var metadata map[string]MetaValue
-		var mappedBytes int64
+		var metalShards [][]byte
 		var pleShard shard
 		var pleFileOffset int64
 		readPLEFromSSD := arch == qwen4Arch && qwen4PLESSDEnabled()
 		for _, s := range byNo {
 			region := s.mmap.Bytes()[s.gguf.DataOffset:]
-			mappedBytes += int64(len(region))
-			if borrowShards {
-				mappedBytes += int64(s.gguf.DataOffset)
+			if options.UseMetal && metalStandardShards {
+				metalShards = append(metalShards, s.mmap.Bytes())
 			}
 			for _, t := range s.gguf.Tensors {
 				if readPLEFromSSD && t.Name == qwen4PLETableName {
@@ -290,7 +325,7 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		}
 		combined := &GGUFFile{Metadata: metadata, Tensors: shardedTensors, DataOffset: 0, Version: firstGGUF.Version}
 		// Every borrowed slice points into a live mapping the Runner owns.
-		r, err := runnerFromParsedGGUF(nil, combined, true, options)
+		r, err := runnerFromParsedGGUF(nil, combined, true, options, metalShards...)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -312,7 +347,7 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 			_ = firstMmap.Close()
 		}
 		keepMappings = true
-		return r, mappedBytes, nil
+		return r, modelBytes, nil
 	}
 
 	totalBytes := 0
@@ -358,5 +393,5 @@ func loadSplitRunner(path string, firstGGUF *GGUFFile, firstMmap *MmapFile, opti
 		return nil, 0, err
 	}
 	r.prepareInklingMetal(options)
-	return r, int64(len(merged)), nil
+	return r, modelBytes, nil
 }

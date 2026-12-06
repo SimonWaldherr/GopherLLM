@@ -188,7 +188,9 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		cache.qwen4DeviceDisabled = qwen4Draft != nil || options.MaxTokens <= 1 ||
 			!w.residentContextFits(cacheLen) || !w.resident.admitsRequest()
 		defer func() {
-			if ctx.Err() != nil && cache.qwen4 != nil {
+			// A completed request can leave its history attached until
+			// the next prompt. Free it when the auto policy detects pressure.
+			if cache.qwen4 != nil && (ctx.Err() != nil || (w.resident != nil && !w.resident.admitsRequest())) {
 				cache.qwen4.device.reset()
 			}
 		}()

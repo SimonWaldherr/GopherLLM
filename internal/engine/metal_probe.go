@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -42,7 +43,11 @@ type MetalProbe struct {
 // configuration the caller already asked for.
 const metalProbeMinGain = 1.05
 
-const metalProbeVersion = 1
+const metalProbeVersion = 2
+
+const metalProbeOversizedReason = "model exceeds the in-memory load budget; using demand-paged CPU inference"
+
+var errMetalProbeDemandPaged = errors.New(metalProbeOversizedReason)
 
 // SummaryLine renders the verdict as one line for the CLI.
 func (p MetalProbe) SummaryLine() string {
@@ -58,7 +63,8 @@ func (p MetalProbe) SummaryLine() string {
 
 // metalProbeKey identifies a model+machine pairing. The file's size and
 // modification time stand in for its contents, which is enough to notice a
-// swapped or re-quantized model without hashing gigabytes. FNV-1a for the same
+// swapped or re-quantized model without hashing gigabytes. Cache entries also
+// depend on the effective memory limit. FNV-1a for the same
 // reason as autoTuneKey: this only names a file in the caller's cache
 // directory, so there is no adversary to defend against, and a cryptographic
 // hash would pull the whole crypto tree into the dependency closure of every
@@ -69,8 +75,8 @@ func metalProbeKey(path string) (string, error) {
 		return "", err
 	}
 	h := fnv.New128a()
-	fmt.Fprintf(h, "metal-v%d|%s|%d|%d|%s",
-		metalProbeVersion, filepath.Base(path), info.Size(), info.ModTime().UnixNano(), hostFingerprint())
+	fmt.Fprintf(h, "metal-v%d|%s|%d|%d|%s|%d",
+		metalProbeVersion, filepath.Base(path), info.Size(), info.ModTime().UnixNano(), hostFingerprint(), hostModelMemory())
 	return hex.EncodeToString(h.Sum(nil))[:24], nil
 }
 
@@ -129,6 +135,9 @@ func measureDecodeMsPerToken(path string, options LoadOptions, tokens int) (floa
 		return 0, err
 	}
 	defer runner.Close()
+	if runner.OutOfCore() {
+		return 0, errMetalProbeDemandPaged
+	}
 
 	genOptions := DefaultGenerationOptions()
 	genOptions.MaxTokens = tokens
@@ -157,13 +166,51 @@ func withMaxTokens(o GenerationOptions, n int) GenerationOptions {
 	return o
 }
 
+func metalProbeMemoryReason(base LoadOptions, modelBytes int64, capacity uint64) string {
+	if base.OutOfCore {
+		return "out-of-core loading uses demand-paged CPU inference"
+	}
+	if mappedModelExceedsBudget(modelLoadBytes(modelBytes, base), capacity) {
+		return metalProbeOversizedReason
+	}
+	return ""
+}
+
+func metalProbeMemoryDecision(path string, base LoadOptions) (MetalProbe, bool, error) {
+	if !MetalAvailable() {
+		return MetalProbe{}, false, nil
+	}
+	var modelBytes int64
+	if !base.OutOfCore {
+		var err error
+		modelBytes, err = pathModelBytes(path)
+		if err != nil {
+			return MetalProbe{}, false, err
+		}
+	}
+	reason := metalProbeMemoryReason(base, modelBytes, hostModelMemory())
+	if reason == "" {
+		return MetalProbe{}, false, nil
+	}
+	key, err := metalProbeKey(path)
+	return MetalProbe{Version: metalProbeVersion, Key: key, Available: true, Reason: reason}, true, err
+}
+
 // ProbeMetal measures this model on this machine with and without Metal and
 // reports which is faster. tokens is the generation length per side; 0 picks a
 // sensible default.
 //
 // It loads the weights twice and discards both runners, so callers should use
-// the cached path (ProbeMetalOrCached) rather than calling this per run.
+// the cached path (ProbeMetalOrCached) rather than calling this per run. Models
+// admitted to demand-paged CPU inference skip both measurements.
 func ProbeMetal(path string, base LoadOptions, tokens int) (MetalProbe, error) {
+	if probe, skip, err := metalProbeMemoryDecision(path, base); skip || err != nil {
+		return probe, err
+	}
+	return measureMetalProbe(path, base, tokens)
+}
+
+func measureMetalProbe(path string, base LoadOptions, tokens int) (MetalProbe, error) {
 	key, err := metalProbeKey(path)
 	if err != nil {
 		return MetalProbe{}, err
@@ -187,6 +234,11 @@ func ProbeMetal(path string, base LoadOptions, tokens int) (MetalProbe, error) {
 	cpuOptions := base
 	cpuOptions.UseMetal = false
 	cpuMs, err := measureDecodeMsPerToken(path, cpuOptions, tokens)
+	if err == errMetalProbeDemandPaged {
+		probe.Reason = metalProbeOversizedReason
+		probe.MeasuredAt = time.Time{}
+		return probe, nil
+	}
 	if err != nil {
 		return probe, fmt.Errorf("pure-Go probe: %w", err)
 	}
@@ -194,6 +246,11 @@ func ProbeMetal(path string, base LoadOptions, tokens int) (MetalProbe, error) {
 	metalOptions := base
 	metalOptions.UseMetal = true
 	metalMs, err := measureDecodeMsPerToken(path, metalOptions, tokens)
+	if err == errMetalProbeDemandPaged {
+		probe.Reason = metalProbeOversizedReason
+		probe.MeasuredAt = time.Time{}
+		return probe, nil
+	}
 	if err != nil {
 		// A Metal load that fails is a definitive answer, not an error: run
 		// without it.
@@ -224,6 +281,9 @@ func ProbeMetal(path string, base LoadOptions, tokens int) (MetalProbe, error) {
 // refresh forces a new measurement for models that use calibration. The bool
 // reports whether the result came from the cache.
 func ProbeMetalOrCached(path string, base LoadOptions, tokens int, refresh bool) (MetalProbe, bool, error) {
+	if probe, skip, err := metalProbeMemoryDecision(path, base); skip || err != nil {
+		return probe, false, err
+	}
 	if MetalAvailable() && qwen4NeedsMappedModel(path) {
 		useMetal, reason := qwen4ResidentPolicy(os.Getenv("GOPHERLLM_QWEN4_RESIDENT"), base.OutOfCore, kvF16Setting() == "1")
 		return MetalProbe{Version: metalProbeVersion, Available: true, UseMetal: useMetal, Reason: reason}, false, nil
@@ -233,13 +293,13 @@ func ProbeMetalOrCached(path string, base LoadOptions, tokens int, refresh bool)
 			return probe, true, nil
 		}
 	}
-	probe, err := ProbeMetal(path, base, tokens)
+	probe, err := measureMetalProbe(path, base, tokens)
 	if err != nil {
 		return probe, false, err
 	}
 	// Only a real measurement is worth caching; an "unavailable" verdict is
 	// cheap to recompute and would go stale the moment the build changes.
-	if probe.Available {
+	if probe.Available && !probe.MeasuredAt.IsZero() {
 		if saveErr := SaveMetalProbe(probe); saveErr != nil {
 			return probe, false, nil
 		}

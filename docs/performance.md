@@ -86,30 +86,32 @@ For complete recent experiments with raw data and reproduction commands, see
   its 360 MiB packed input embedding demand-paged. These are tensor/array sizes,
   not measurements of total RSS or paging performance. Tied embeddings, including
   Ministral 3 3B's vocabulary output, retain their output-projection resources.
-- Use `--out-of-core` when a GGUF, especially a large sparse-MoE
-  model, does not fit comfortably in RAM or Apple unified memory. It keeps the
-  model CPU-only, disables Metal and prepared-quant copies, leaves F16/F32/BF16
-  matrices as mmap-backed scalar bytes, and does not prewarm the rank-3 expert
-  banks (including fused `ffn_gate_up_exps` layouts). The operating system
-  pages selected experts in on demand; this is not
-  a hard RSS limit, so a cold expert can add SSD/page-fault latency and dense
-  models that are far larger than RAM can still thrash.
-  Split GGUFs named `-00001-of-000NN.gguf` are supported. Each shard stays
-  mapped independently and no
-  merged copy is materialised, so peak memory tracks resident pages rather than
-  model size; the default (non-out-of-core) split path still concatenates the
-  shards into one buffer, which needs RAM for the whole model.
-  Out-of-core loads fail immediately if an OS mapping is unavailable for the
-  model or any shard, avoiding a full read into the Go heap.
+- Path-based GGUF loads automatically select out-of-core CPU inference when
+  the model would exceed the memory budget. The loader counts every shard,
+  the supplied vision projector, temporary Metal shard merges and the
+  estimated cost of widening F16/BF16 matrices. It reserves part of physical
+  RAM or unified memory for decode state and other processes. Linux container
+  limits also apply. Set `GOPHERLLM_MODEL_MEMORY_MIB=24576` to plan around
+  24 GiB on a shared machine. The setting lowers the detected capacity before
+  the reserve is deducted. The threshold controls load-time admission.
+  In oversized mode the loader skips eager page warm-up, disables Metal and
+  prepared quantization, and keeps F16/F32/BF16 matrices in their mapped
+  on-disk form. CPU loads keep GGUF shards mapped individually. If a required
+  mapping fails, an oversized load returns an error instead of reading the
+  checkpoint into the Go heap.
+  Dense CPU paths that support batch prefill read each layer across up to 32
+  prompt positions. Decode uses the original weight precision and grows the KV
+  cache to the requested length without geometric over-allocation or Metal
+  page-alignment padding. Cold expert accesses can still wait on the SSD, and
+  dense decoding can reread weights when the active set exceeds memory.
   Eligible Qwen3.5-MoE checkpoints group up to 32 prompt tokens by their
   selected experts on CPU with F32, F16 or Q8_0 KV caches. The gate buffer
   also holds the activated input to the down projection, saving four scratch
   bytes per token, active expert and hidden channel. Set
   `GOPHERLLM_NO_MOE_PREFILL=1` for serial prefill.
-  It intentionally rejects `--metal`, `--prepare-quant`, `--auto`, and byte-backed loads.
-  Library users can use
-  `gopherllm.WithOutOfCore(true)` and optionally
-  `WithMmapPrefault(gopherllm.MmapPrefaultNone)` for fully lazy paging.
+  `--out-of-core` and `gopherllm.WithOutOfCore(true)` select CPU mode even
+  when the model fits. Use `--prefault none` or
+  `WithMmapPrefault(gopherllm.MmapPrefaultNone)` to skip warm-up in that case.
 - Use `--temp 0 --top-k 1` for deterministic greedy output.
 - Use `--min-p <F>` (e.g. `0.05`) for min-p nucleus sampling; `0` disables it.
 - `--bench-json` and `--kernel-bench-json` are intended for repeatable performance
@@ -611,11 +613,11 @@ Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
 ## KV cache and paging
 
 - Split GGUFs (llama.cpp's `gguf-split` naming convention,
-  `<name>-00001-of-00005.gguf`) are detected from any one shard's
-  `split.count` metadata; every sibling is located next to it, and their
-  tensor data is merged into one in-memory buffer before loading. This costs
-  one full copy of the model's weights at load time. Use `--out-of-core`
-  to map shards separately without that merged allocation, as described above.
+  `<name>-00001-of-00005.gguf`) are detected from any shard's `split.count`
+  metadata. CPU inference borrows tensors from the individual mappings. On
+  Metal, Llama, Mistral and Ministral can also borrow weights directly from
+  their shards, including weights bound later by the dense decoder. Layouts
+  that still require a merged copy must fit the load budget with that copy.
 - On x86-64 (F16C) the KV cache stores K/V rows as f16 by default: half the
   cache memory (double the context fits the reusable-workspace cap) and half
   the bytes attention streams per generated token, with rows converted

@@ -57,11 +57,11 @@ func (r *Runner) canVerifyQwen35() bool {
 	// Quantized float-only row kernels and batched float reductions have
 	// different operation trees. Keep that backend's established MTP schedule
 	// until multi-position verification has its own numerical parity coverage.
-	return r.canBatchQwen35() && (useQ8Activations.Load() || !qwen35HasQuantizedProjections(r.qwen35))
+	return !r.outOfCore && r.canBatchQwen35() && (useQ8Activations.Load() || !qwen35HasQuantizedProjections(r.qwen35))
 }
 
 func (r *Runner) canVerifyBlock(cache *KVCache) bool {
-	if os.Getenv("GOPHERLLM_NO_BLOCK_VERIFY") != "" || cache == nil {
+	if r.outOfCore || os.Getenv("GOPHERLLM_NO_BLOCK_VERIFY") != "" || cache == nil {
 		return false
 	}
 	if r.kind == loadedQwen35 {

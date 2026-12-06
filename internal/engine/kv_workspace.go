@@ -324,7 +324,7 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 	compatible := shapeCompatible && old.MaxLen >= cacheLen
 	if !compatible {
 		targetLen := cacheLen
-		if shapeCompatible {
+		if shapeCompatible && !r.outOfCore {
 			targetLen = grownKVCacheLen(old.MaxLen, cacheLen, r.config.MaxSeqLen, r.config)
 		}
 		if ergoLinear {
@@ -424,20 +424,21 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 		r.workspaceBuf = NewDecodeBuffer(r.config, maxHead, maxKV, maxVal)
 	}
 	r.workspaceBuf.metalMapping = r.metalMapping
+	r.workspaceBuf.metalShardMappings = r.metalShardMappings
 	return cache, r.workspaceBuf
 }
 
 func (r *Runner) allocateGenerationKV(layers, kDim, vDim, length int, format kvFormat) *KVCache {
 	window := r.config.SlidingWindow
 	if r.arch != ergoArch || window <= 0 || window >= length-window {
-		return newKVCacheWithFormat(layers, kDim, vDim, length, format)
+		return newKVCacheWithRows(layers, kDim, vDim, length, format, nil, r.outOfCore)
 	}
 	cache := newKVCacheWithRows(layers, kDim, vDim, length, format, func(layer int) int {
 		if r.config.layerUsesSWA(layer) {
 			return 2 * window
 		}
 		return length
-	})
+	}, r.outOfCore)
 	cache.ergoWindow, cache.ergoLocal = window, r.config.SWAPattern
 	return cache
 }

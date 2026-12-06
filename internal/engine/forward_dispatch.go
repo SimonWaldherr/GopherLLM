@@ -211,7 +211,7 @@ func (r *Runner) batchPrefillWeights() (ModelWeights, bool) {
 // canBatchPrefill reports whether the model uses the standard non-fused
 // transformer path that ForwardBatchInto supports.
 func (r *Runner) canBatchPrefill() bool {
-	if r.outOfCore || r.config.UsesMLA || r.arch == ergoArch {
+	if r.config.UsesMLA || r.arch == ergoArch {
 		return false
 	}
 	weights, ok := r.batchPrefillWeights()
@@ -238,7 +238,7 @@ func (r *Runner) canBatchPrefill() bool {
 // does not implement. CPU and packed Q2_0 Metal projections use the same
 // batched Weight dispatch, including any activation rotation.
 func (r *Runner) canBatchQwen35() bool {
-	if r.kind != loadedQwen35 || r.outOfCore || r.config.Arch == "qwen35moe" || len(r.qwen35.Layers) == 0 || os.Getenv("GOPHERLLM_NO_BATCH_PREFILL") != "" {
+	if r.kind != loadedQwen35 || r.config.Arch == "qwen35moe" || len(r.qwen35.Layers) == 0 || os.Getenv("GOPHERLLM_NO_BATCH_PREFILL") != "" {
 		return false
 	}
 	batchable := func(w Weight) bool { return w.GPU == nil && (w.Metal == nil || w.Type == GGMLTypeQ2_0) }
@@ -358,6 +358,11 @@ func prefillChunkSize(config Config) int {
 // non-standard graph retain the established CPU default.
 func (r *Runner) prefillChunkSize() int {
 	chunk := prefillChunkSize(r.config)
+	if r.outOfCore {
+		// Reuse mapped projection rows across prompt tokens without creating
+		// the larger activation slabs used by in-memory dense models.
+		return min(chunk, 32)
+	}
 	if prefillChunkOverrideValue() > 0 || strings.TrimSpace(os.Getenv("GOPHERLLM_PREFILL_CHUNK")) != "" {
 		return chunk
 	}

@@ -113,8 +113,8 @@ func TestMetalBatchFFNPrefillChunkUsesVerifiedAllLayerHandles(t *testing.T) {
 	}
 	r.kind = loadedStandard
 	r.outOfCore = true
-	if got := r.prefillChunkSize(); got != 128 {
-		t.Fatalf("out-of-core runner chunk = %d, want ordinary default 128", got)
+	if got := r.prefillChunkSize(); got != 32 {
+		t.Fatalf("out-of-core runner chunk = %d, want CPU mmap limit 32", got)
 	}
 }
 

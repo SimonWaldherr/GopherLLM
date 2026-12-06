@@ -358,8 +358,8 @@ func TestQwen35ChunkedPrefillRuntimePrefixAndMTPStates(t *testing.T) {
 func TestQwen35ChunkedPrefillCapabilityFallbacks(t *testing.T) {
 	r := qwen35DenseRuntimeRunner(t, false)
 	r.outOfCore = true
-	if r.canBatchQwen35() {
-		t.Fatal("out-of-core hybrid entered batching")
+	if !r.canBatchQwen35() || r.canVerifyQwen35() {
+		t.Fatal("out-of-core hybrid should batch prefill and keep serial verification")
 	}
 	r.outOfCore = false
 	r.config.Arch = "qwen35moe"

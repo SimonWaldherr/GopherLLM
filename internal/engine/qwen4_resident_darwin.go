@@ -267,7 +267,7 @@ func (r *Runner) qwen4GPUStart(cache *KVCache) bool {
 	if w.ple.enabled() && !s.UploadPLE(q.ple.conv) {
 		return false
 	}
-	if !s.SetPosition(q.next) || !s.RefreshResidency() {
+	if !w.resident.admitsRequest() || !s.SetPosition(q.next) || !s.RefreshResidency() {
 		return false
 	}
 	d.ple = qwen4PLECache{tokens: q.ple.tokens, tokenCount: q.ple.tokenCount,

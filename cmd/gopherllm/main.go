@@ -475,7 +475,7 @@ func run() error {
 	// Select the load-time Metal backend before tuning the loaded runner.
 	// Explicit --metal takes precedence over automatic backend selection.
 	if cfg.autoTune && !cfg.metalExplicit && metalAvailable {
-		base := gopherllm.LoadOptions{PrepareQuantized: cfg.prepareQuant, Prefault: cfg.prefault}
+		base := gopherllm.LoadOptions{PrepareQuantized: cfg.prepareQuant, Prefault: cfg.prefault, VisionProjectorPath: visionProjectorPath}
 		probe, cached, probeErr := gopherllm.ProbeMetalOrCached(modelPath, base, 0, cfg.autoTuneRefresh)
 		switch {
 		case probeErr != nil:
@@ -519,7 +519,12 @@ func run() error {
 	// bench) so all of them share the measured configuration.
 	var appliedAutoTune *gopherllm.AutoTuneResult
 	var baselineRuntimeTuning *gopherllm.RuntimeTuning
-	if cfg.autoTune {
+	if cfg.autoTune && runner.OutOfCore() {
+		if cfg.autoTuneJSON {
+			return fmt.Errorf("--auto-json requires a model that can be calibrated in memory")
+		}
+		fmt.Fprintln(os.Stderr, "Auto: skipping calibration for demand-paged inference")
+	} else if cfg.autoTune {
 		baseline := gopherllm.CaptureRuntimeTuning()
 		baselineRuntimeTuning = &baseline
 		res, done, err := runAutoTune(runner, cfg)

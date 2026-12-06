@@ -113,6 +113,9 @@ func (r *Runner) embedDecoderLocked(ctx context.Context, text string) (Embedding
 		// per chunk and accumulates those states before its scratch is reused.
 		weights, _ := r.batchPrefillWeights()
 		chunk := prefillChunkSize(r.config)
+		if r.outOfCore {
+			chunk = r.prefillChunkSize()
+		}
 		for start := 0; start < len(tokens); start += chunk {
 			if err := ctx.Err(); err != nil {
 				return EmbeddingResult{}, err

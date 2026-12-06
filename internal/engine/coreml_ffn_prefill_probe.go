@@ -41,6 +41,7 @@ func (r *Runner) qualifyCoreMLPrefill(ffn coreMLFFNSet, tokens []uint32, setup t
 	cache := r.allocateGenerationKV(layers, k, v, length, format)
 	buf := NewDecodeBuffer(r.config, head, kvHeads, valueHead)
 	buf.metalMapping = r.metalMapping
+	buf.metalShardMappings = r.metalShardMappings
 	defer releaseTransientMetalCache(buf, cache, nil)
 	forward := r.prefillBatchedWithCoreML
 	if r.kind == loadedQwen35 {

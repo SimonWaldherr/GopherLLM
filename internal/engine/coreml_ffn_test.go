@@ -366,35 +366,67 @@ func TestCoreMLPrefillQualificationRequiresRepeatedGainAndMatchingLogits(t *test
 }
 
 func TestCoreMLFFNMappedScalarSourceBinding(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "tiny.gguf")
-	if err := os.WriteFile(path, buildTinyLlamaGGUF(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	r, _, err := RunnerFromPathWithOptions(path, LoadOptions{Prefault: MmapPrefaultNone})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	// The binding uses tensor storage metadata, rather than the F32 Weight's
-	// omitted Rows/Cols/Type. Architecture eligibility is independent of that.
-	r.arch = "ministral"
-	m := coreMLFFNManifest{Architecture: r.arch, Layer: 0, Tokens: 2, Dimension: r.config.Dim, HiddenDimension: r.config.HiddenDim}
-	for _, tensor := range r.gguf.Tensors {
-		if tensor.Name != "blk.0.ffn_gate.weight" && tensor.Name != "blk.0.ffn_up.weight" && tensor.Name != "blk.0.ffn_down.weight" {
-			continue
-		}
-		n, ok := tensor.DType.DataSize(tensor.Numel())
-		if !ok {
-			t.Fatal("fixture has no scalar storage size")
-		}
-		data, offset := tensorContainer(r.mappedFile.Bytes(), r.gguf.DataOffset, tensor)
-		digest := sha256.Sum256(data[offset : offset+n])
-		m.Weights = append(m.Weights, coreMLFFNWeightBinding{tensor.Name, []int{int(tensor.Dims[1]), int(tensor.Dims[0])}, int(tensor.DType), hex.EncodeToString(digest[:])})
-	}
-	if len(m.Weights) != 3 || r.standard.Layers[0].W1.Rows != 0 || r.standard.Layers[0].W1.F32 == nil {
-		t.Fatal("fixture does not exercise scalar loaded weights")
-	}
-	if err := r.validateCoreMLFFNManifest(m); err != nil {
-		t.Fatalf("mapped scalar weights were rejected: %v", err)
+	first, second := splitTinyLlamaGGUF()
+	for _, tc := range []struct {
+		name    string
+		sources [][]byte
+	}{
+		{"single", [][]byte{buildTinyLlamaGGUF()}},
+		{"split", [][]byte{first, second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := filepath.Join(t.TempDir(), "tiny")
+			var path string
+			for i, source := range tc.sources {
+				path = prefix + ".gguf"
+				if len(tc.sources) > 1 {
+					path = splitShardPath(prefix, i+1, len(tc.sources))
+				}
+				if err := os.WriteFile(path, source, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r, _, err := RunnerFromPathWithOptions(path, LoadOptions{Prefault: MmapPrefaultNone})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			// Validate the original scalar bytes even though loaded F32 weights
+			// omit the packed representation and its shape and type metadata.
+			r.arch = "ministral"
+			m := coreMLFFNManifest{Architecture: r.arch, Layer: 0, Tokens: 2, Dimension: r.config.Dim, HiddenDimension: r.config.HiddenDim}
+			for _, source := range tc.sources {
+				header, err := ParseGGUFQuiet(source)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, tensor := range header.Tensors {
+					switch tensor.Name {
+					case "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight":
+					default:
+						continue
+					}
+					n, ok := tensor.DType.DataSize(tensor.Numel())
+					if !ok {
+						t.Fatal("fixture has no scalar storage size")
+					}
+					offset := header.DataOffset + int(tensor.Offset)
+					digest := sha256.Sum256(source[offset : offset+n])
+					m.Weights = append(m.Weights, coreMLFFNWeightBinding{
+						Name: tensor.Name, Shape: []int{int(tensor.Dims[1]), int(tensor.Dims[0])}, TensorType: int(tensor.DType), SHA256: hex.EncodeToString(digest[:]),
+					})
+				}
+			}
+			if len(m.Weights) != 3 || r.standard.Layers[0].W1.Rows != 0 || r.standard.Layers[0].W1.F32 == nil {
+				t.Fatal("fixture does not exercise scalar loaded weights")
+			}
+			if err := r.validateCoreMLFFNManifest(m); err != nil {
+				t.Fatalf("mapped scalar weights were rejected: %v", err)
+			}
+			m.Weights[0].SHA256 = strings.Repeat("0", 64)
+			if err := r.validateCoreMLFFNManifest(m); err == nil {
+				t.Fatal("mismatched scalar tensor digest was accepted")
+			}
+		})
 	}
 }

@@ -12,3 +12,15 @@ func weightBytesInMapping(raw, mapping []byte) bool {
 	address := uintptr(unsafe.Pointer(unsafe.SliceData(raw)))
 	return address >= base && address-base <= uintptr(len(mapping)-len(raw))
 }
+
+func weightBytesInMetalMappings(raw, primary []byte, shards [][]byte) bool {
+	if weightBytesInMapping(raw, primary) {
+		return true
+	}
+	for _, shard := range shards {
+		if weightBytesInMapping(raw, shard) {
+			return true
+		}
+	}
+	return false
+}

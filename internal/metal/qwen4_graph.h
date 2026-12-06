@@ -289,11 +289,10 @@ static void gllm_qwen4_graph_resident_weight(id<MTLResidencySet> set, const GLLM
     gllm_qwen4_graph_resident_buffers(set, buffers, sizeof(buffers) / sizeof(*buffers));
 }
 
-// Keep mapped model banks and the reused GPU workspace in the set. Engram
-// table pages remain host-only and are fetched by the embedding lookup.
+// Form the model's set before allocating request state. Engram table pages
+// remain host-only and are fetched by the embedding lookup.
 API_AVAILABLE(macos(15.0))
-static id<MTLResidencySet> gllm_qwen4_graph_make_residency(const GLLMQwen4GraphState* s) {
-    const GLLMQwen4Graph* g = s->owner;
+static id<MTLResidencySet> gllm_qwen4_graph_make_residency(const GLLMQwen4Graph* g) {
     MTLResidencySetDescriptor* desc = [MTLResidencySetDescriptor new];
     desc.label = @"GopherLLM Qwen4 decode";
     desc.initialCapacity = 32 + 32 * (NSUInteger)g->cfg.layers;
@@ -303,8 +302,7 @@ static id<MTLResidencySet> gllm_qwen4_graph_make_residency(const GLLMQwen4GraphS
     id<MTLBuffer> common[] = {
         g->residual, g->normalized, g->mixed, g->gamma, g->rope, g->convolved, g->delta_out,
         g->attention_out, g->scores, g->routed, g->ple_embedding, g->recent, g->argmax,
-        g->moe->scores, g->moe->choices, g->moe->hidden, g->moe->down,
-        s->conv, s->delta, s->kv, s->ple
+        g->moe->scores, g->moe->choices, g->moe->hidden, g->moe->down
     };
     gllm_qwen4_graph_resident_buffers(set, common, sizeof(common) / sizeof(*common));
     gllm_qwen4_graph_resident_weight(set, g->head_down);
@@ -327,25 +325,18 @@ static id<MTLResidencySet> gllm_qwen4_graph_make_residency(const GLLMQwen4GraphS
 }
 
 API_AVAILABLE(macos(15.0))
-static bool gllm_qwen4_graph_request_residency(GLLMQwen4Graph* g, GLLMQwen4GraphState* s) {
-    @synchronized(gllm_queue) {
-        uint64_t started = gllm_qwen4_graph_now();
-        id<MTLResidencySet> set = gllm_qwen4_graph_make_residency(s);
-        uint64_t bytes = [set allocatedSize];
-        if (bytes == 0 || bytes > [gllm_device recommendedMaxWorkingSetSize]) {
-            [set release];
-            return false;
-        }
-        // A dedicated queue carries its residency once for the lifetime of
-        // the set. Other model backends keep their existing shared queue.
-        [g->queue addResidencySet:set];
-        [set requestResidency];
-        s->residency = set;
-        s->residency_queue = [g->queue retain];
-        s->stats.residency_bytes = bytes;
-        s->stats.residency_setup_ms = (gllm_qwen4_graph_now() - started) / 1e6;
-        return true;
-    }
+static bool gllm_qwen4_graph_residency_fits(id<MTLResidencySet> set, uint64_t extra) {
+    uint64_t used = [set allocatedSize], limit = [gllm_device recommendedMaxWorkingSetSize];
+    return used != 0 && used <= limit && extra <= limit - used;
+}
+
+API_AVAILABLE(macos(15.0))
+static void gllm_qwen4_graph_end_residency(GLLMQwen4GraphState* s) {
+    if (s->residency_queue == nil) return;
+    [s->residency_queue removeResidencySet:s->residency];
+    [s->residency endResidency];
+    [s->residency_queue release];
+    s->residency_queue = nil;
 }
 #endif
 
@@ -354,10 +345,8 @@ static void gllm_qwen4_graph_state_release(void* handle) {
     if (s == NULL) return;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
-        [s->residency_queue removeResidencySet:s->residency];
-        [s->residency endResidency];
+        gllm_qwen4_graph_end_residency(s);
         [s->residency release];
-        [s->residency_queue release];
     }
 #endif
     [s->conv release]; [s->delta release]; [s->kv release]; [s->ple release];
@@ -375,6 +364,31 @@ static void* gllm_qwen4_graph_state_new(void* handle, uint32_t capacity) {
         NSUInteger conv = 3 * (NSUInteger)g->channels * g->cfg.recurrent_slots;
         NSUInteger delta = (NSUInteger)g->inner * GLLM_QWEN4_DELTA_WIDTH * g->cfg.recurrent_slots;
         NSUInteger kv = 2 * (NSUInteger)g->kv_width * capacity * g->cfg.attention_slots;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) {
+            const char* setting = getenv("GOPHERLLM_QWEN4_RESIDENCY");
+            if (setting == NULL || strcmp(setting, "0") != 0) {
+                uint64_t started = gllm_qwen4_graph_now();
+                s->residency = gllm_qwen4_graph_make_residency(g);
+                // Reserve the four page-rounded state allocations before
+                // allocating or touching them. The finished set is checked
+                // again using Metal's actual allocation sizes.
+                NSUInteger bytes[] = {conv * sizeof(float), delta * sizeof(float), kv * sizeof(float),
+                    g->ple != NULL ? g->ple->ring_bytes : 0};
+                NSUInteger page = (NSUInteger)getpagesize();
+                uint64_t extra = 0;
+                for (size_t i = 0; i < sizeof(bytes) / sizeof(*bytes); i++) {
+                    extra += (bytes[i] + page - 1) & ~(page - 1);
+                }
+                if (!gllm_qwen4_graph_residency_fits(s->residency, extra)) {
+                    gllm_set_error(@"Qwen4 decode exceeds the Metal working-set budget", nil);
+                    gllm_qwen4_graph_state_release(s);
+                    return NULL;
+                }
+                s->stats.residency_setup_ms = (gllm_qwen4_graph_now() - started) / 1e6;
+            }
+        }
+#endif
         s->conv = gllm_qwen4_graph_buffer(conv, MTLResourceStorageModeShared);
         s->delta = gllm_qwen4_graph_buffer(delta, MTLResourceStorageModeShared);
         s->kv = gllm_qwen4_graph_buffer(kv, MTLResourceStorageModeShared);
@@ -385,17 +399,25 @@ static void* gllm_qwen4_graph_state_new(void* handle, uint32_t capacity) {
             gllm_qwen4_graph_state_release(s);
             return NULL;
         }
-        if (conv != 0) memset([s->conv contents], 0, conv * sizeof(float));
-        if (delta != 0) memset([s->delta contents], 0, delta * sizeof(float));
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
-            const char* setting = getenv("GOPHERLLM_QWEN4_RESIDENCY");
-            if ((setting == NULL || strcmp(setting, "0") != 0) && !gllm_qwen4_graph_request_residency(g, s)) {
-                gllm_qwen4_graph_state_release(s);
-                return NULL;
+            if (s->residency != nil) {
+                uint64_t started = gllm_qwen4_graph_now();
+                id<MTLBuffer> state[] = {s->conv, s->delta, s->kv, s->ple};
+                gllm_qwen4_graph_resident_buffers(s->residency, state, sizeof(state) / sizeof(*state));
+                [s->residency commit];
+                if (!gllm_qwen4_graph_residency_fits(s->residency, 0)) {
+                    gllm_set_error(@"Qwen4 decode exceeds the Metal working-set budget", nil);
+                    gllm_qwen4_graph_state_release(s);
+                    return NULL;
+                }
+                s->stats.residency_bytes = [s->residency allocatedSize];
+                s->stats.residency_setup_ms += (gllm_qwen4_graph_now() - started) / 1e6;
             }
         }
 #endif
+        if (conv != 0) memset([s->conv contents], 0, conv * sizeof(float));
+        if (delta != 0) memset([s->delta contents], 0, delta * sizeof(float));
         return s;
     }
 }
@@ -446,7 +468,7 @@ static bool gllm_qwen4_graph_position(void* handle, uint32_t position) {
     return true;
 }
 
-// Reuse the wired allocations. Before setting the new position, the caller
+// Reuse the allocated buffers. Before setting the new position, the caller
 // uploads recurrent state, the visible KV rows, and the Engram ring for the
 // new CPU prefix. Rows outside that prefix are overwritten before use.
 static bool gllm_qwen4_graph_state_rewind(void* handle) {
@@ -454,15 +476,19 @@ static bool gllm_qwen4_graph_state_rewind(void* handle) {
     if (s == NULL) return false;
     @synchronized(gllm_queue) {
         if (s->failed) return false;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) {
+            gllm_qwen4_graph_end_residency(s);
+        }
+#endif
         s->next = 0;
         s->stats = (GLLMQwen4GraphStats){.residency_bytes = s->stats.residency_bytes};
         return true;
     }
 }
 
-// CPU prefill may run long enough for the driver to age the resident set.
-// Refresh after the new prefix has been uploaded. A freshly wired request
-// already paid for its residency, so leave that request's timings unchanged.
+// Attach only after uploading the new CPU prefix. The model pages can still
+// be reclaimed during CPU prefill and history transfer.
 static bool gllm_qwen4_graph_refresh_residency(void* handle) {
     GLLMQwen4GraphState* s = handle;
     if (s == NULL) return false;
@@ -470,10 +496,15 @@ static bool gllm_qwen4_graph_refresh_residency(void* handle) {
         if (s->failed) return false;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
-            if (s->residency != nil && s->stats.residency_setup_ms == 0) {
+            if (s->residency != nil && s->residency_queue == nil) {
                 uint64_t started = gllm_qwen4_graph_now();
+                if (!gllm_qwen4_graph_residency_fits(s->residency, 0)) return false;
+                // Use the graph's dedicated queue, leaving other model
+                // backends on the ordinary shared queue.
+                s->residency_queue = [s->owner->queue retain];
+                [s->residency_queue addResidencySet:s->residency];
                 [s->residency requestResidency];
-                s->stats.residency_setup_ms = (gllm_qwen4_graph_now() - started) / 1e6;
+                s->stats.residency_setup_ms += (gllm_qwen4_graph_now() - started) / 1e6;
             }
         }
 #endif
