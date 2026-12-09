@@ -58,9 +58,19 @@ static bool gllm_qwen4_hc_init(const char* source) {
     return gllm_qwen4_hc_norm_pipe != nil;
 }
 
-static void gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
+static bool gllm_qwen4_hc_weight(const GLLMMetalWeight* w, uint32_t type, uint32_t rows, uint32_t cols) {
+    if (w == NULL || w->weights == nil || w->out == nil || w->rows != (int)rows || w->cols != (int)cols) return false;
+    switch (type) {
+        case 8: return cols % 32 == 0 && w->row_bytes == (int)(cols / 32 * 34);
+        case 12: return cols % 256 == 0 && w->row_bytes == (int)(cols / 256 * 144);
+        case 14: return cols % 256 == 0 && w->row_bytes == (int)(cols / 256 * 210);
+        default: return false;
+    }
+}
+
+static bool gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
         const GLLMQwen4HCShape* p, id<MTLBuffer> residual, id<MTLBuffer> gamma, NSUInteger gamma_offset,
-        GLLMMetalWeight* down, GLLMMetalWeight* up, uint32_t up_type,
+        GLLMMetalWeight* down, GLLMMetalWeight* up, uint32_t down_type, uint32_t up_type,
         id<MTLBuffer> normalized, id<MTLBuffer> mixed) {
     const MTLSize threads = MTLSizeMake(128, 1, 1);
     [enc setComputePipelineState:gllm_qwen4_hc_norm_pipe];
@@ -71,7 +81,7 @@ static void gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
     [enc dispatchThreadgroups:MTLSizeMake(p->streams, 1, 1) threadsPerThreadgroup:threads];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    gllm_metal_encode_q8_0_to(enc, down, normalized, down->out, 1);
+    if (!gllm_ig_project(enc, down, down_type, normalized)) return false;
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     [enc setComputePipelineState:gllm_qwen4_hc_silu_pipe];
@@ -89,14 +99,10 @@ static void gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
         [enc setBytes:p length:sizeof(*p) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)p->dim + 3) / 4, 1, 1) threadsPerThreadgroup:threads];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        return;
+        return true;
     }
 
-    if (up_type == 14) {
-        gllm_metal_encode_q6k(enc, up, down->out, 4);
-    } else {
-        gllm_metal_encode_q8_0_to(enc, up, down->out, up->out, 1);
-    }
+    if (!gllm_ig_project(enc, up, up_type, down->out)) return false;
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     [enc setComputePipelineState:gllm_qwen4_hc_mix_pipe];
@@ -106,6 +112,7 @@ static void gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
     [enc setBytes:p length:sizeof(*p) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)p->dim + 127) / 128, 1, 1) threadsPerThreadgroup:threads];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    return true;
 }
 
 static void gllm_qwen4_hc_encode_scatter(id<MTLComputeCommandEncoder> enc,
@@ -125,7 +132,7 @@ static void gllm_qwen4_hc_encode_scatter(id<MTLComputeCommandEncoder> enc,
 typedef struct {
     GLLMQwen4HCShape shape;
     GLLMMetalWeight *down, *up;
-    uint32_t up_type;
+    uint32_t down_type, up_type;
     bool inject;
     id<MTLBuffer> residual, gamma, normalized, mixed, update;
 } GLLMQwen4HC;
@@ -138,7 +145,7 @@ static void gllm_qwen4_hc_release(void* handle) {
     free(h);
 }
 
-static void* gllm_qwen4_hc_new(void* down_handle, void* up_handle, uint32_t up_type,
+static void* gllm_qwen4_hc_new(void* down_handle, void* up_handle, uint32_t down_type, uint32_t up_type,
         uint32_t dim, uint32_t streams, float epsilon, const float* gamma) {
     @autoreleasepool {
         GLLMMetalWeight *down = down_handle, *up = up_handle;
@@ -147,17 +154,14 @@ static void* gllm_qwen4_hc_new(void* down_handle, void* up_handle, uint32_t up_t
                 dim > INT32_MAX / streams || up->cols <= 0 || up->cols > INT32_MAX - (int)streams) return NULL;
         uint32_t width = dim * streams;
         bool inject = down->rows == up->cols + (int)streams;
-        if (down->cols != (int)width || up->rows != (int)width ||
-                (!inject && down->rows != up->cols) ||
-                width % 32 != 0 || down->row_bytes != width / 32 * 34 ||
-                (up_type != 8 && up_type != 14) ||
-                (up_type == 8 ? up->cols % 32 != 0 || up->row_bytes != up->cols / 32 * 34 :
-                    up->cols % 256 != 0 || up->row_bytes != up->cols / 256 * 210)) return NULL;
+        if (!gllm_qwen4_hc_weight(down, down_type, up->cols + (inject ? streams : 0), width) ||
+            !gllm_qwen4_hc_weight(up, up_type, width, up->cols)) return NULL;
         GLLMQwen4HC* h = calloc(1, sizeof(*h));
         if (h == NULL) return NULL;
         h->shape = (GLLMQwen4HCShape){dim, streams, (uint32_t)up->cols, epsilon};
         h->down = down;
         h->up = up;
+        h->down_type = down_type;
         h->up_type = up_type;
         h->inject = inject;
         NSUInteger wide_bytes = (NSUInteger)width * sizeof(float), dim_bytes = (NSUInteger)dim * sizeof(float);
@@ -188,8 +192,11 @@ static bool gllm_qwen4_hc_step(void* handle, float* residual, float* mixed,
             id<MTLCommandBuffer> cb = gllm_metal_new_command_buffer();
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             if (e == nil) return false;
-            gllm_qwen4_hc_encode_mix(e, p, h->residual, h->gamma, 0,
-                h->down, h->up, h->up_type, h->normalized, h->mixed);
+            if (!gllm_qwen4_hc_encode_mix(e, p, h->residual, h->gamma, 0,
+                h->down, h->up, h->down_type, h->up_type, h->normalized, h->mixed)) {
+                [e endEncoding];
+                return false;
+            }
             if (update != NULL) gllm_qwen4_hc_encode_scatter(e, p, h->residual, h->update, h->down->out);
             [e endEncoding];
             [cb commit];

@@ -26,8 +26,8 @@ typedef struct {
 
 static id<MTLComputePipelineState> gllm_inkling_gate_up = nil;
 static id<MTLComputePipelineState> gllm_inkling_down = nil;
-static id<MTLComputePipelineState> gllm_qwen4_gate_up = nil;
-static id<MTLComputePipelineState> gllm_qwen4_down = nil;
+static id<MTLComputePipelineState> gllm_qwen4_gate_up[2] = {nil};
+static id<MTLComputePipelineState> gllm_qwen4_down[2] = {nil};
 static id<MTLLibrary> gllm_inkling_library = nil;
 static id<MTLComputePipelineState> gllm_inkling_specialized[2][2][41];
 static id<MTLComputePipelineState> gllm_inkling_reduce = nil;
@@ -166,36 +166,42 @@ static void* gllm_metal_new_inkling(const void* gate_up, long gate_up_len, const
     }
 }
 
+static id<MTLComputePipelineState> gllm_qwen4_expert_pipeline(NSString* name, uint32_t type,
+        id<MTLComputePipelineState>* entry) {
+    @synchronized(gllm_inkling_library) {
+        if (*entry == nil) {
+            NSError* error = nil;
+            id<MTLFunction> fn = gllm_inkling_new_expert_function(gllm_inkling_library, name, type, &error);
+            id<MTLComputePipelineState> state = fn != nil ? [gllm_device newComputePipelineStateWithFunction:fn error:&error] : nil;
+            [fn release];
+            if ([state threadExecutionWidth] != 32 || [state maxTotalThreadsPerThreadgroup] < 128) {
+                [state release];
+                gllm_set_error(@"failed to create Qwen4 expert pipeline", error);
+                return nil;
+            }
+            *entry = state;
+        }
+        return *entry;
+    }
+}
+
 static void* gllm_metal_new_qwen4_experts(const void* gate, const void* up, long gate_len,
         const void* down, long down_len, uint32_t experts, const GLLMInklingParams* params, bool no_copy) {
     @autoreleasepool {
-        if (gllm_inkling_library == nil || up == NULL) return NULL;
-        @synchronized(gllm_inkling_library) {
-            if (gllm_qwen4_gate_up == nil) {
-                NSError* error = nil;
-                NSString* names[] = {@"qwen4_gate_up", @"qwen4_down"};
-                id<MTLComputePipelineState> states[2] = {nil, nil};
-                for (int i = 0; i < 2; i++) {
-                    id<MTLFunction> fn = [gllm_inkling_library newFunctionWithName:names[i]];
-                    if (fn != nil) states[i] = [gllm_device newComputePipelineStateWithFunction:fn error:&error];
-                    [fn release];
-                    if ([states[i] threadExecutionWidth] != 32 || [states[i] maxTotalThreadsPerThreadgroup] < 128) {
-                        for (int j = 0; j <= i; j++) [states[j] release];
-                        gllm_set_error(@"failed to create Qwen4 expert pipeline", error);
-                        return NULL;
-                    }
-                }
-                gllm_qwen4_gate_up = states[0];
-                gllm_qwen4_down = states[1];
-            }
-        }
+        if (gllm_inkling_library == nil || up == NULL || params == NULL) return NULL;
+        uint32_t gate_type = params->gate_up_type, down_type = params->down_type;
+        id<MTLComputePipelineState> gate_pipeline = gllm_qwen4_expert_pipeline(@"qwen4_gate_up", gate_type,
+            &gllm_qwen4_gate_up[gate_type == 12]);
+        id<MTLComputePipelineState> down_pipeline = gllm_qwen4_expert_pipeline(@"qwen4_down", down_type,
+            &gllm_qwen4_down[down_type == 14]);
+        if (gate_pipeline == nil || down_pipeline == nil) return NULL;
         GLLMInklingExperts* w = gllm_metal_new_inkling(gate, gate_len, down, down_len,
             NULL, 0, NULL, 0, experts, params, no_copy);
         if (w == NULL) return NULL;
         w->separate_up = gllm_metal_new_weight_buffer(up, gate_len, no_copy, &w->separate_up_offset);
         if (w->separate_up == nil) { gllm_metal_release_inkling(w); return NULL; }
-        w->gate_up_pipeline = gllm_qwen4_gate_up;
-        w->down_pipeline = gllm_qwen4_down;
+        w->gate_up_pipeline = gate_pipeline;
+        w->down_pipeline = down_pipeline;
         return w;
     }
 }

@@ -1977,23 +1977,29 @@ func PrepareInklingExperts(banks InklingExpertBanks, noCopy bool) *InklingExpert
 	return w
 }
 
-// PrepareQwen4Experts uses independent IQ4_XS gate and up tensors and the
-// model's packed down tensor. The same routed scratch and reduction are shared
-// with the adjacent expert backend. Borrowed weights stay file-backed.
-func PrepareQwen4Experts(gate, up, down []byte, downType uint32, dim, hidden, experts int, noCopy bool) *InklingExperts {
-	if dim <= 0 || dim > 16384 || hidden <= 0 || hidden > 32768 || experts <= 0 || experts > 4096 || downType != 12 {
+// PrepareQwen4Experts binds independent packed gate, up and down tensors.
+// Borrowed weights stay file-backed for the lifetime of the expert bank.
+func PrepareQwen4Experts(gate, up, down []byte, gateType, downType uint32, dim, hidden, experts int, noCopy bool) *InklingExperts {
+	if dim <= 0 || dim > 16384 || hidden <= 0 || hidden > 32768 || experts <= 0 || experts > 4096 ||
+		(gateType != 12 && gateType != 23) || (downType != 12 && downType != 14) {
 		return nil
 	}
+	gateBytes := 144
+	if gateType == 23 { // IQ4_XS
+		gateBytes = 136
+	}
+	_, downBytes := inklingQuantLayout(downType)
 	gateRows := hidden * experts
-	gate = quantizedWeightData(gate, gateRows, dim, 256, 136)
-	up = quantizedWeightData(up, gateRows, dim, 256, 136)
-	down = quantizedWeightData(down, dim*experts, hidden, 256, 144)
+	gate = quantizedWeightData(gate, gateRows, dim, 256, gateBytes)
+	up = quantizedWeightData(up, gateRows, dim, 256, gateBytes)
+	down = quantizedWeightData(down, dim*experts, hidden, 256, downBytes)
 	if len(gate) == 0 || len(up) == 0 || len(down) == 0 || !inklingExpertsInit() {
 		return nil
 	}
 	p := C.GLLMInklingParams{
 		dim: C.uint32_t(dim), hidden: C.uint32_t(hidden),
-		gate_up_row_bytes: C.uint32_t(dim / 256 * 136), down_row_bytes: C.uint32_t(hidden / 256 * 144),
+		gate_up_row_bytes: C.uint32_t(dim / 256 * gateBytes), down_row_bytes: C.uint32_t(hidden / 256 * downBytes),
+		gate_up_type: C.uint32_t(gateType), down_type: C.uint32_t(downType),
 	}
 	ptr := C.gllm_metal_new_qwen4_experts(unsafe.Pointer(&gate[0]), unsafe.Pointer(&up[0]), C.long(len(gate)),
 		unsafe.Pointer(&down[0]), C.long(len(down)), C.uint32_t(experts), &p, C.bool(noCopy))
@@ -2136,21 +2142,22 @@ type Qwen4PLE struct {
 	dim, streams, ring int
 }
 
-func NewQwen4PLE(dim, streams, kernel, dilation int, eps float32, normKey, normQuery, normConv, conv []float32, key, value *Weight) *Qwen4PLE {
+func NewQwen4PLE(dim, streams, kernel, dilation int, eps float32, normKey, normQuery, normConv, conv []float32, key, value Qwen4GraphWeight) *Qwen4PLE {
 	if dim <= 0 || dim > 8192 || streams <= 0 || streams > 16 || kernel <= 0 || kernel > 16 ||
-		dilation <= 0 || dilation > 16 || key == nil || value == nil || !(eps > 0) || math.IsInf(float64(eps), 0) {
+		dilation <= 0 || dilation > 16 || key.Weight == nil || value.Weight == nil || !(eps > 0) || math.IsInf(float64(eps), 0) {
 		return nil
 	}
 	wide := dim * streams
 	if len(normKey) != wide || len(normQuery) != wide || len(normConv) != wide || len(conv) != wide*kernel || !qwen4PLEInit() {
 		return nil
 	}
-	ptr := C.gllm_qwen4_ple_new_handle(key.ptr, value.ptr, C.uint32_t(dim), C.uint32_t(streams), C.uint32_t(kernel), C.uint32_t(dilation),
+	ptr := C.gllm_qwen4_ple_new_handle(key.Weight.ptr, value.Weight.ptr, C.uint32_t(key.Type), C.uint32_t(value.Type),
+		C.uint32_t(dim), C.uint32_t(streams), C.uint32_t(kernel), C.uint32_t(dilation),
 		C.float(eps), floatPtr(normKey), floatPtr(normQuery), floatPtr(normConv), floatPtr(conv))
 	if ptr == nil {
 		return nil
 	}
-	return &Qwen4PLE{ptr: ptr, key: key, value: value, dim: dim, streams: streams, ring: (kernel - 1) * dilation * wide}
+	return &Qwen4PLE{ptr: ptr, key: key.Weight, value: value.Weight, dim: dim, streams: streams, ring: (kernel - 1) * dilation * wide}
 }
 
 func (h *Qwen4PLE) Close() {
@@ -2209,16 +2216,17 @@ type Qwen4HC struct {
 	dim, streams int
 }
 
-func NewQwen4HC(dim, streams int, eps float32, gamma []float32, down, up *Weight, upType uint32) *Qwen4HC {
+func NewQwen4HC(dim, streams int, eps float32, gamma []float32, down, up Qwen4GraphWeight) *Qwen4HC {
 	if dim <= 0 || streams <= 0 || streams > 16 || dim > math.MaxInt32/streams || len(gamma) != dim*streams ||
-		down == nil || up == nil || !qwen4HCInit() {
+		down.Weight == nil || up.Weight == nil || !qwen4HCInit() {
 		return nil
 	}
-	ptr := C.gllm_qwen4_hc_new(down.ptr, up.ptr, C.uint32_t(upType), C.uint32_t(dim), C.uint32_t(streams), C.float(eps), floatPtr(gamma))
+	ptr := C.gllm_qwen4_hc_new(down.Weight.ptr, up.Weight.ptr, C.uint32_t(down.Type), C.uint32_t(up.Type),
+		C.uint32_t(dim), C.uint32_t(streams), C.float(eps), floatPtr(gamma))
 	if ptr == nil {
 		return nil
 	}
-	return &Qwen4HC{ptr: ptr, down: down, up: up, dim: dim, streams: streams}
+	return &Qwen4HC{ptr: ptr, down: down.Weight, up: up.Weight, dim: dim, streams: streams}
 }
 
 func (h *Qwen4HC) Step(residual, mixed, update []float32) (float64, bool) {
@@ -2309,7 +2317,8 @@ func NewQwen4Graph(cfg Qwen4GraphConfig, headDown, headUp Qwen4GraphWeight, gamm
 	if ple != nil {
 		plePtr, pleRing = ple.ptr, ple.ring
 	}
-	ptr := C.gllm_qwen4_graph_new(&p, headDown.Weight.ptr, headUp.Weight.ptr, C.uint32_t(headUp.Type), floatPtr(gamma), output.Weight.ptr, C.uint32_t(output.Type), plePtr)
+	ptr := C.gllm_qwen4_graph_new(&p, headDown.Weight.ptr, headUp.Weight.ptr, C.uint32_t(headDown.Type), C.uint32_t(headUp.Type),
+		floatPtr(gamma), output.Weight.ptr, C.uint32_t(output.Type), plePtr)
 	if ptr == nil {
 		return nil
 	}

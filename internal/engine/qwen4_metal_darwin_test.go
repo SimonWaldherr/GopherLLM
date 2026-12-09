@@ -14,29 +14,36 @@ import (
 	"github.com/SimonWaldherr/GopherLLM/internal/mmapfile"
 )
 
-func qwen4MetalTestWeights(tb testing.TB, dim, hidden int) (*SparseMoEWeights, []float32) {
+func qwen4MetalTestWeights(tb testing.TB, dim, hidden int, gateType, downType GGMLType) (*SparseMoEWeights, []float32) {
 	tb.Helper()
 	const experts, used = 9, 8
 	rng := rand.New(rand.NewSource(82631))
-	makeIQ := func() []byte {
-		data := make([]byte, experts*hidden*dim/iqBlockSize*iq4XSBlockBytes)
-		rng.Read(data)
-		for i := 0; i < len(data); i += iq4XSBlockBytes {
-			// Use small, nonzero half-precision scales in both banks.
-			binary.LittleEndian.PutUint16(data[i:], uint16(0x0400+i%64))
+	makeBank := func(input, output int, typ GGMLType) []byte {
+		rowBytes, _ := typ.DataSize(input)
+		if typ == GGMLTypeIQ4_XS {
+			data := make([]byte, experts*output*rowBytes)
+			rng.Read(data)
+			for i := 0; i < len(data); i += iq4XSBlockBytes {
+				// Use small, nonzero half-precision scales in both banks.
+				binary.LittleEndian.PutUint16(data[i:], uint16(0x0400+i%64))
+			}
+			return data
+		}
+		quantize := QuantizeRowQ4K
+		if typ == GGMLTypeQ6_K {
+			quantize = QuantizeRowQ6K
+		}
+		data := make([]byte, 0, experts*output*rowBytes)
+		values := make([]float32, input)
+		for range experts * output {
+			for i := range values {
+				values[i] = (rng.Float32() - 0.5) * 0.125
+			}
+			data = append(data, quantize(values, input)...)
 		}
 		return data
 	}
-	gate, up := makeIQ(), makeIQ()
-	downRowBytes, _ := GGMLTypeQ4_K.DataSize(hidden)
-	down := make([]byte, 0, experts*dim*downRowBytes)
-	values := make([]float32, hidden)
-	for range experts * dim {
-		for i := range values {
-			values[i] = (rng.Float32() - 0.5) * 0.125
-		}
-		down = append(down, QuantizeRowQ4K(values, hidden)...)
-	}
+	gate, up, down := makeBank(dim, hidden, gateType), makeBank(dim, hidden, gateType), makeBank(hidden, dim, downType)
 	// Non-page-aligned offsets exercise the same borrowed Metal views as GGUF.
 	const padding = 32
 	weights := make([]byte, padding, padding+len(gate)+len(up)+len(down))
@@ -60,9 +67,9 @@ func qwen4MetalTestWeights(tb testing.TB, dim, hidden int) (*SparseMoEWeights, [
 	router := randomVec(rng, dim*experts)
 	moe := &SparseMoEWeights{
 		Router:        Weight{F32: router, Rows: experts, Cols: dim, Type: GGMLTypeF32},
-		Gate:          expert(data[:len(gate)], GGMLTypeIQ4_XS, dim, hidden),
-		Up:            expert(data[len(gate):len(gate)+len(up)], GGMLTypeIQ4_XS, dim, hidden),
-		Down:          expert(data[len(gate)+len(up):], GGMLTypeQ4_K, hidden, dim),
+		Gate:          expert(data[:len(gate)], gateType, dim, hidden),
+		Up:            expert(data[len(gate):len(gate)+len(up)], gateType, dim, hidden),
+		Down:          expert(data[len(gate)+len(up):], downType, hidden, dim),
 		ExpertUsed:    used,
 		Scale:         1,
 		NormalizeTopK: true,
@@ -75,7 +82,7 @@ func TestQwen4MetalSelectedExperts(t *testing.T) {
 		t.Skipf("Metal unavailable: %s", MetalError())
 	}
 	const dim, hidden = 512, 256
-	moe, x := qwen4MetalTestWeights(t, dim, hidden)
+	moe, x := qwen4MetalTestWeights(t, dim, hidden, GGMLTypeIQ4_XS, GGMLTypeQ4_K)
 	metal := prepareQwen4MetalExperts(moe, true)
 	if metal == nil {
 		t.Fatalf("could not prepare mmap expert banks: %s", MetalError())
@@ -114,8 +121,21 @@ func TestQwen4MetalResidentExperts(t *testing.T) {
 	if !MetalAvailable() {
 		t.Skipf("Metal unavailable: %s", MetalError())
 	}
-	const dim, hidden = 512, 256
-	moe, x := qwen4MetalTestWeights(t, dim, hidden)
+	for _, formats := range []struct{ gate, down GGMLType }{
+		{GGMLTypeIQ4_XS, GGMLTypeQ4_K},
+		{GGMLTypeQ4_K, GGMLTypeQ4_K},
+		{GGMLTypeQ4_K, GGMLTypeQ6_K},
+	} {
+		t.Run(formats.gate.String()+"/"+formats.down.String(), func(t *testing.T) {
+			testQwen4MetalResidentExperts(t, formats.gate, formats.down)
+		})
+	}
+}
+
+func testQwen4MetalResidentExperts(t *testing.T, gateType, downType GGMLType) {
+	t.Helper()
+	const dim, hidden = 512, 512
+	moe, x := qwen4MetalTestWeights(t, dim, hidden, gateType, downType)
 	moe.Scale = 1.375
 	metal := prepareQwen4MetalExperts(moe, true)
 	if metal == nil {
@@ -156,7 +176,7 @@ func BenchmarkQwen4MetalSelectedExperts(b *testing.B) {
 	if !MetalAvailable() {
 		b.Skipf("Metal unavailable: %s", MetalError())
 	}
-	moe, x := qwen4MetalTestWeights(b, 2048, 512)
+	moe, x := qwen4MetalTestWeights(b, 2048, 512, GGMLTypeIQ4_XS, GGMLTypeQ4_K)
 	metal := prepareQwen4MetalExperts(moe, true)
 	if metal == nil {
 		b.Fatalf("could not prepare mmap expert banks: %s", MetalError())

@@ -96,7 +96,7 @@ can round differently from a per-token target, especially near a logit tie.
 | `GOPHERLLM_QWEN4_EXPERT_CACHE_MIB` | Optional CPU cache for packed routed experts, 0–256 MiB, disabled by default. Its reserved arenas are charged to the Qwen4 cache budget. |
 | `GOPHERLLM_QWEN4_METAL_EXPERTS=1` | Enables Metal expert offload during CPU prefill and fallback. On the 32 GiB M2 Max, whole-model measurements favored leaving this off. |
 | `GOPHERLLM_QWEN4_METAL_PREFILL=1` | Experimental batched Metal projections for recurrent layers. Requires a prepared compatible Metal graph and falls back to native CPU projections when unavailable. |
-| `GOPHERLLM_QWEN4_RESIDENT` | Unset selects resident decoding automatically when Metal is enabled. `0` disables the resident path. `1` overrides automatic host and memory-pressure checks. Request eligibility and the Metal working-set limit still apply. |
+| `GOPHERLLM_QWEN4_RESIDENT` | Unset selects resident decoding for eligible checkpoints within the host budget. `0` disables the resident path. `1` overrides automatic host and memory-pressure checks. Request eligibility and the Metal working-set limit still apply. |
 
 K/V pages grow on demand in 64-token increments. With the published header
 and the 512 MiB cache budget, the context cap is 9,984 tokens with FP32 K/V
@@ -360,3 +360,32 @@ four warm passes per configuration, median prefill including the residency
 handoff was 11.59 s native and 10.71 s with the new projection groups. Paging
 and residency varied enough between passes that this does not establish a
 repeatable speedup.
+
+## Single-file Q4_K_M
+
+The 33.60 GiB Q4_K_M GGUF has a 13.11 GiB Q5_0 Engram table. Its rows
+stay file-backed. The packed Engram projections and residual mixers use
+Q4_K, with Q6_K also used for some mixer and expert down projections.
+Metal can borrow these tensors and run the complete decode graph.
+
+When the single file exceeds the host memory budget but its tensors apart
+from Engram fit, Metal defaults to vocabulary offload. Recurrent, attention
+and expert steps use the CPU's mapped weights. Setting
+`GOPHERLLM_QWEN4_RESIDENT=1` requests the complete graph, still subject to the
+context and device working-set limits.
+
+On the 32 GiB M2 Max, a short request with five prompt tokens and eight
+generated tokens took 34.53 s on the first run with the complete graph.
+Running that graph without eager residency took 34.39 s and shifted the
+page-ins into decode. Both runs read about 22 GiB from disk as attributed
+to the process. The selective `--auto` path produced the same eight greedy
+tokens in 6.24 s on its first run. Warm selective requests recorded zero
+process page-ins and disk reads. The first request of each process ran
+with the OS file cache left in its existing state.
+
+A same-binary CPU/`--auto` comparison alternated four fresh processes in
+ABBA order, with two warm samples per process. Warm median decode rates
+were 8.35 and 9.19 steps/s, respectively, and the sample ranges overlapped.
+Both routes recorded zero warm page-ins or process-attributed disk reads.
+All eight fixed-input greedy predictions matched. The largest relative
+logit L2 difference between CPU and selective Metal was `2.60e-7`.

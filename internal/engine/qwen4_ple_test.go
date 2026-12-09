@@ -384,3 +384,39 @@ func TestQwen4PLERejectsOverlappingTensor(t *testing.T) {
 		})
 	}
 }
+
+func TestQwen4PLEPackedProjection(t *testing.T) {
+	const name, cols, rows = "blk.1.ple_key.weight", 256, 2
+	var input, weights [cols]float32
+	for i := range input {
+		input[i] = float32(math.Sin(float64(i)))
+		weights[i] = float32(math.Cos(float64(i) / 5))
+	}
+	row := QuantizeRowQ4K(weights[:], cols)
+	data := append(slices.Clone(row), row...)
+	tensors := map[string]TensorInfo{name: {Name: name, DType: GGMLTypeQ4_K, Dims: []uint64{cols, rows}}}
+	loader := qwen4Loader{data: data, tensors: tensors, sizes: map[string]int{name: len(data)}}
+	w, err := loader.pleProjection(name, cols, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.F32 != nil || len(w.Raw) != len(data) || &w.Raw[0] != &data[0] || !w.fp32Input {
+		t.Fatal("packed projection did not borrow its data with FP32 activations")
+	}
+	want := DotF32(DequantRowQ4K(row, cols), input[:])
+	for i, got := range w.Matvec(input[:]) {
+		if !finite32(got) || math.Abs(float64(got-want)) > 1e-5 {
+			t.Fatalf("row %d: got %g, want %g", i, got, want)
+		}
+	}
+	loader.sizes[name]--
+	if _, err := loader.pleProjection(name, cols, rows); err == nil {
+		t.Fatal("accepted a packed projection that overlaps the next tensor")
+	}
+	info := tensors[name]
+	info.Dims = []uint64{cols - 1, rows}
+	tensors[name] = info
+	if _, err := loader.pleProjection(name, cols-1, rows); err == nil {
+		t.Fatal("accepted a packed projection with a partial quantization block")
+	}
+}

@@ -91,7 +91,7 @@ func prepareQwen4Resident(c Config, w *qwen4Weights, borrow, metal bool) *qwen4R
 	if p.enabled() {
 		key, value := g.matrix(p.key), g.matrix(p.value)
 		g.engram = metalbackend.NewQwen4PLE(c.Dim, w.streams, p.kernel, len(p.multipliers),
-			c.RMSNormEps, p.normKey, p.normQuery, p.normConv, p.conv, key.Weight, value.Weight)
+			c.RMSNormEps, p.normKey, p.normQuery, p.normConv, p.conv, key, value)
 		if g.engram == nil {
 			g.close()
 			return nil

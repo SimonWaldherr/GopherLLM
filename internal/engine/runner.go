@@ -608,6 +608,9 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 	}
 	arch, _ := ResolveArchitecture(header)
 	workingBytes := modelLoadBytes(int64(mmap.Len()), options)
+	if arch == qwen4Arch && options.UseMetal && mmap.IsMapped() {
+		workingBytes -= qwen4EngramBytes(header, int64(mmap.Len()))
+	}
 	if !options.OutOfCore && modelWidensMappedScalars(arch, header) {
 		workingBytes = addModelBytes(workingBytes, mappedScalarExpansion(header, mmap.Len()))
 	}

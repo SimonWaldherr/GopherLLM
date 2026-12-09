@@ -188,7 +188,12 @@ func metalProbeMemoryDecision(path string, base LoadOptions) (MetalProbe, bool, 
 			return MetalProbe{}, false, err
 		}
 	}
-	reason := metalProbeMemoryReason(base, modelBytes, hostModelMemory())
+	capacity := hostModelMemory()
+	reason := metalProbeMemoryReason(base, modelBytes, capacity)
+	if reason == metalProbeOversizedReason {
+		modelBytes -= qwen4EngramBytes(readModelHeader(path), modelBytes)
+		reason = metalProbeMemoryReason(base, modelBytes, capacity)
+	}
 	if reason == "" {
 		return MetalProbe{}, false, nil
 	}
@@ -285,7 +290,13 @@ func ProbeMetalOrCached(path string, base LoadOptions, tokens int, refresh bool)
 		return probe, false, err
 	}
 	if MetalAvailable() && qwen4NeedsMappedModel(path) {
-		useMetal, reason := qwen4ResidentPolicy(os.Getenv("GOPHERLLM_QWEN4_RESIDENT"), base.OutOfCore, kvF16Setting() == "1")
+		setting := os.Getenv("GOPHERLLM_QWEN4_RESIDENT")
+		useMetal, reason := qwen4ResidentPolicy(setting, base.OutOfCore, kvF16Setting() == "1")
+		if useMetal {
+			if size, err := pathModelBytes(path); err == nil && qwen4PreferSelectiveMetal(setting, size, hostModelMemory()) {
+				reason = "Qwen4 vocabulary offload selected for this oversized checkpoint"
+			}
+		}
 		return MetalProbe{Version: metalProbeVersion, Available: true, UseMetal: useMetal, Reason: reason}, false, nil
 	}
 	if !refresh {

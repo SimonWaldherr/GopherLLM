@@ -40,26 +40,13 @@ func openModelMapping(path string, outOfCore bool) (*MmapFile, error) {
 // could read a Qwen4 shard into the Go heap. Only the first shard declares
 // the architecture.
 func qwen4NeedsMappedModel(path string) bool {
-	readHeader := func(path string) *GGUFFile {
-		file, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer file.Close()
-		data, err := io.ReadAll(io.LimitReader(file, 16<<20))
-		if err != nil {
-			return nil
-		}
-		header, _ := ParseGGUFQuiet(data)
-		return header
-	}
-	header := readHeader(path)
+	header := readModelHeader(path)
 	if header == nil {
 		return false
 	}
 	if no, count, ok := splitInfo(header); ok && no != 0 && count <= 99999 {
 		if prefix, ok := splitPathPrefix(path); ok {
-			header = readHeader(splitShardPath(prefix, 1, count))
+			header = readModelHeader(splitShardPath(prefix, 1, count))
 		}
 	}
 	if header == nil {
@@ -67,6 +54,20 @@ func qwen4NeedsMappedModel(path string) bool {
 	}
 	arch, _ := header.GetString("general.architecture")
 	return arch == qwen4Arch
+}
+
+func readModelHeader(path string) *GGUFFile {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 16<<20))
+	if err != nil {
+		return nil
+	}
+	header, _ := ParseGGUFQuiet(data)
+	return header
 }
 
 type mmapByteRange struct {

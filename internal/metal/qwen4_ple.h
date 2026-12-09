@@ -1,4 +1,4 @@
-// Engram's dense BF16 projections and causal update share the graph's
+// Engram's key/value projections and causal update share the graph's
 // encoder. Token hashing and packed-table reads stay outside this component.
 typedef struct {
     uint32_t dim, streams, tap_count, dilation, pos;
@@ -8,6 +8,7 @@ typedef struct {
 typedef struct {
     GLLMQwen4PLEParams params;
     GLLMMetalWeight *key, *value;
+    uint32_t key_type, value_type;
     id<MTLBuffer> weights, key_out, value_out;
     NSUInteger ring_bytes;
 } GLLMQwen4PLE;
@@ -59,7 +60,13 @@ static void gllm_qwen4_ple_release(void* handle) {
     free(h);
 }
 
-static GLLMQwen4PLE* gllm_qwen4_ple_new(void* key_handle, void* value_handle,
+static bool gllm_qwen4_ple_projection(const GLLMMetalWeight* w, uint32_t type, uint32_t cols, uint32_t rows) {
+    if (w == NULL || w->weights == nil || w->cols != (int)cols || w->rows != (int)rows) return false;
+    if (type == 12) return cols % 256 == 0 && w->row_bytes == (int)(cols / 256 * 144);
+    return type == 30 && cols % 16 == 0 && w->row_bytes == (int)(cols * 2);
+}
+
+static GLLMQwen4PLE* gllm_qwen4_ple_new(void* key_handle, void* value_handle, uint32_t key_type, uint32_t value_type,
         uint32_t dim, uint32_t streams, uint32_t kernel, uint32_t dilation, float eps,
         const float* norm_key, const float* norm_query, const float* norm_conv, const float* conv) {
     @autoreleasepool {
@@ -69,13 +76,15 @@ static GLLMQwen4PLE* gllm_qwen4_ple_new(void* key_handle, void* value_handle,
                 streams == 0 || streams > 16 || kernel < 2 || kernel > 16 || dilation == 0 || dilation > 8 ||
                 !isfinite(eps) || eps <= 0.0f) return NULL;
         const uint32_t wide = dim * streams;
-        if (key->cols != (int)dim || key->rows != (int)wide || key->row_bytes != (int)dim * 2 ||
-                value->cols != (int)dim || value->rows != (int)dim || value->row_bytes != (int)dim * 2) return NULL;
+        if (!gllm_qwen4_ple_projection(key, key_type, dim, wide) ||
+                !gllm_qwen4_ple_projection(value, value_type, dim, dim)) return NULL;
         GLLMQwen4PLE* h = calloc(1, sizeof(*h));
         if (h == NULL) return NULL;
         h->params = (GLLMQwen4PLEParams){dim, streams, kernel, dilation, 0, eps, 1.0f / sqrtf((float)dim)};
         h->key = key;
         h->value = value;
+        h->key_type = key_type;
+        h->value_type = value_type;
         const NSUInteger row = (NSUInteger)wide * sizeof(float);
         h->ring_bytes = row * (kernel - 1) * dilation;
         h->weights = [gllm_device newBufferWithLength:row * (3 + kernel) options:MTLResourceStorageModeShared];
@@ -94,10 +103,10 @@ static GLLMQwen4PLE* gllm_qwen4_ple_new(void* key_handle, void* value_handle,
     }
 }
 
-static void* gllm_qwen4_ple_new_handle(void* key, void* value,
+static void* gllm_qwen4_ple_new_handle(void* key, void* value, uint32_t key_type, uint32_t value_type,
         uint32_t dim, uint32_t streams, uint32_t kernel, uint32_t dilation, float eps,
         const float* norm_key, const float* norm_query, const float* norm_conv, const float* conv) {
-    return gllm_qwen4_ple_new(key, value, dim, streams, kernel, dilation, eps, norm_key, norm_query, norm_conv, conv);
+    return gllm_qwen4_ple_new(key, value, key_type, value_type, dim, streams, kernel, dilation, eps, norm_key, norm_query, norm_conv, conv);
 }
 
 static id<MTLBuffer> gllm_qwen4_ple_new_ring(const GLLMQwen4PLE* h) {
@@ -107,12 +116,22 @@ static id<MTLBuffer> gllm_qwen4_ple_new_ring(const GLLMQwen4PLE* h) {
     return h != NULL ? [gllm_device newBufferWithLength:h->ring_bytes options:MTLResourceStorageModePrivate] : nil;
 }
 
+static bool gllm_qwen4_ple_project(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w, uint32_t type,
+        id<MTLBuffer> embedding, id<MTLBuffer> out) {
+    if (type == 12) {
+        if ([embedding length] < (NSUInteger)w->cols * sizeof(float)) return false;
+        gllm_metal_encode_q4k_to(enc, w, embedding, out, 1, 4);
+        return true;
+    }
+    return gllm_metal_encode_bf16_head(enc, w, embedding, out);
+}
+
 static bool gllm_qwen4_ple_encode(id<MTLComputeCommandEncoder> enc, const GLLMQwen4PLE* h,
         id<MTLBuffer> embedding, id<MTLBuffer> residual, id<MTLBuffer> ring, uint32_t pos) {
     if (h == NULL || residual == nil || ring == nil || [ring length] < h->ring_bytes ||
             [residual length] < (NSUInteger)h->params.dim * h->params.streams * sizeof(float) ||
-            !gllm_metal_encode_bf16_head(enc, h->key, embedding, h->key_out) ||
-            !gllm_metal_encode_bf16_head(enc, h->value, embedding, h->value_out)) return false;
+            !gllm_qwen4_ple_project(enc, h->key, h->key_type, embedding, h->key_out) ||
+            !gllm_qwen4_ple_project(enc, h->value, h->value_type, embedding, h->value_out)) return false;
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     GLLMQwen4PLEParams p = h->params;
     p.pos = pos;

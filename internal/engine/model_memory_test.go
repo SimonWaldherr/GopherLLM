@@ -37,6 +37,49 @@ func TestMappedModelMemoryAdmission(t *testing.T) {
 	}
 }
 
+func TestQwen4EngramExcludedFromMetalAdmission(t *testing.T) {
+	const fileBytes = int64(36078191840)
+	const tableBytes = int64(14080315392)
+	const capacity = uint64(32 << 30)
+	gguf := &GGUFFile{
+		Metadata:   map[string]MetaValue{"general.architecture": {Kind: "str", Value: qwen4Arch}},
+		DataOffset: 32,
+		Tensors: []TensorInfo{
+			{Name: qwen4PLETableName, DType: GGMLTypeQ5_0, Dims: []uint64{128, 160003584}, Offset: 4096},
+			{Name: "output.weight", DType: GGMLTypeQ6_K, Dims: []uint64{2048, 248320}, Offset: 4096 + uint64(tableBytes)},
+		},
+	}
+	if got := qwen4EngramBytes(gguf, fileBytes); got != tableBytes {
+		t.Fatalf("Engram occupies %d bytes, want %d", got, tableBytes)
+	}
+	metal := LoadOptions{UseMetal: true}
+	if before, after := admitMappedModel(metal, fileBytes, capacity), admitMappedModel(metal, fileBytes-tableBytes, capacity); !before.OutOfCore || after.OutOfCore || !after.UseMetal {
+		t.Fatalf("unexpected admission: full file %+v, active tensors %+v", before, after)
+	}
+	if !qwen4PreferSelectiveMetal("", fileBytes, capacity) ||
+		qwen4PreferSelectiveMetal("1", fileBytes, capacity) || qwen4PreferSelectiveMetal("", fileBytes, 64<<30) {
+		t.Fatal("oversized Qwen4 should use selective offload unless residency is explicitly requested")
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*GGUFFile)
+	}{
+		{"overlap at end", func(g *GGUFFile) { g.Tensors[1].Offset-- }},
+		{"overlap at start", func(g *GGUFFile) { g.Tensors[1].Offset = 0 }},
+		{"past EOF", func(g *GGUFFile) { g.Tensors[0].Offset = uint64(fileBytes) - 1024 }},
+		{"overflowing dimensions", func(g *GGUFFile) { g.Tensors[0].Dims = []uint64{128, 1 << 60} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			broken := *gguf
+			broken.Tensors = append([]TensorInfo(nil), gguf.Tensors...)
+			tc.change(&broken)
+			if got := qwen4EngramBytes(&broken, fileBytes); got != 0 {
+				t.Fatalf("discounted %d bytes for an invalid tensor", got)
+			}
+		})
+	}
+}
+
 func TestOversizedMappedDecoderBatchesWithoutExpandingWeights(t *testing.T) {
 	t.Setenv("GOPHERLLM_MODEL_MEMORY_MIB", "1")
 	t.Setenv("GOPHERLLM_PREFILL_CHUNK", "128")

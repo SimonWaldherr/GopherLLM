@@ -61,6 +61,51 @@ func modelLoadBytes(modelBytes int64, options LoadOptions) int64 {
 	return addModelBytes(modelBytes, projectorBytes)
 }
 
+// The Qwen4 resident graph reads Engram rows through the host's mmap. Only
+// discount a complete table with a range bounded by the actual file layout.
+func qwen4EngramBytes(gguf *GGUFFile, fileBytes int64) int64 {
+	if gguf == nil || gguf.DataOffset < 0 || int64(gguf.DataOffset) >= fileBytes {
+		return 0
+	}
+	arch, _ := gguf.GetString("general.architecture")
+	if arch != qwen4Arch {
+		return 0
+	}
+	if _, _, split := splitInfo(gguf); split {
+		return 0
+	}
+	region := uint64(fileBytes - int64(gguf.DataOffset))
+	for i, t := range gguf.Tensors {
+		if t.Name != qwen4PLETableName {
+			continue
+		}
+		size, err := compressionTensorSize(t)
+		if err != nil || len(t.Dims) != 2 || t.Offset >= region || uint64(size) > region-t.Offset {
+			return 0
+		}
+		for j, other := range gguf.Tensors {
+			if i == j {
+				continue
+			}
+			if other.Name == qwen4PLETableName {
+				return 0
+			}
+			if other.Offset >= t.Offset+uint64(size) {
+				continue
+			}
+			if other.Offset >= t.Offset {
+				return 0
+			}
+			otherSize, err := compressionTensorSize(other)
+			if err != nil || uint64(otherSize) > t.Offset-other.Offset {
+				return 0
+			}
+		}
+		return int64(size)
+	}
+	return 0
+}
+
 func addModelBytes(a, b int64) int64 {
 	if b > math.MaxInt64-a {
 		return math.MaxInt64

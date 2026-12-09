@@ -30,7 +30,7 @@ typedef struct {
     GLLMQwen4GraphConfig cfg;
     GLLMQwen4HCShape hc;
     GLLMMetalWeight *head_down, *head_up, *output;
-    uint32_t head_up_type, output_type, ready;
+    uint32_t head_down_type, head_up_type, output_type, ready;
     uint32_t channels, inner, query, kv_width;
     GLLMQwen4PLE* ple;
     GLLMQwen4GraphLayer* layers;
@@ -95,21 +95,18 @@ static bool gllm_qwen4_graph_matrix(const GLLMMetalWeight* w, uint32_t type, uin
     if (w == NULL || w->weights == nil || w->out == nil || w->rows != (int)rows || w->cols != (int)cols) return false;
     switch (type) {
         case 0: return gllm_ig_pipe[IG_F32] != nil && w->row_bytes == (int)cols * 4;
-        case 8: return cols % 32 == 0 && w->row_bytes == (int)(cols / 32 * 34);
-        case 12: return cols % 256 == 0 && w->row_bytes == (int)(cols / 256 * 144);
+        case 8: case 12: case 14: return gllm_qwen4_hc_weight(w, type, rows, cols);
         case 13: return cols % 256 == 0 && w->row_bytes == (int)(cols / 256 * 176);
-        case 14: return cols % 256 == 0 && w->row_bytes == (int)(cols / 256 * 210);
         case 30: return cols % 16 == 0 && w->row_bytes == (int)cols * 2;
         default: return false;
     }
 }
 
 static bool gllm_qwen4_graph_hc(const GLLMQwen4GraphConfig* c,
-        const GLLMMetalWeight* down, const GLLMMetalWeight* up, uint32_t up_type, bool inject) {
+        const GLLMMetalWeight* down, const GLLMMetalWeight* up, uint32_t down_type, uint32_t up_type, bool inject) {
     uint32_t wide = c->dim * c->streams;
-    return (up_type == 8 || up_type == 14) &&
-        gllm_qwen4_graph_matrix(down, 8, c->rank + (inject ? c->streams : 0), wide) &&
-        gllm_qwen4_graph_matrix(up, up_type, wide, c->rank);
+    return gllm_qwen4_hc_weight(down, down_type, c->rank + (inject ? c->streams : 0), wide) &&
+        gllm_qwen4_hc_weight(up, up_type, wide, c->rank);
 }
 
 static id<MTLBuffer> gllm_qwen4_graph_buffer(NSUInteger floats, MTLResourceOptions mode) {
@@ -135,7 +132,7 @@ static void gllm_qwen4_graph_release(void* handle) {
 }
 
 static void* gllm_qwen4_graph_new(const GLLMQwen4GraphConfig* c, void* head_down, void* head_up,
-        uint32_t head_up_type, const float* gamma, void* output, uint32_t output_type, void* ple_handle) {
+        uint32_t head_down_type, uint32_t head_up_type, const float* gamma, void* output, uint32_t output_type, void* ple_handle) {
     @autoreleasepool {
         GLLMMetalWeight* head = output;
         GLLMQwen4PLE* ple = ple_handle;
@@ -151,7 +148,7 @@ static void* gllm_qwen4_graph_new(const GLLMQwen4GraphConfig* c, void* head_down
                 ple->params.dim != c->dim || ple->params.streams != c->streams)) ||
             gllm_qwen4_hc_norm_pipe == nil || gllm_qwen4_delta_recurrent_pipeline == nil ||
             gllm_qwen4_attention_pipeline[GLLM_QWEN4_ATTN_PREPARE] == nil ||
-            !gllm_qwen4_graph_hc(c, head_down, head_up, head_up_type, false) ||
+            !gllm_qwen4_graph_hc(c, head_down, head_up, head_down_type, head_up_type, false) ||
             !gllm_qwen4_graph_matrix(head, output_type, (uint32_t)head->rows, c->dim) ||
             !gllm_qwen4_graph_init()) return NULL;
 
@@ -160,7 +157,7 @@ static void* gllm_qwen4_graph_new(const GLLMQwen4GraphConfig* c, void* head_down
         g->cfg = *c;
         g->hc = (GLLMQwen4HCShape){c->dim, c->streams, c->rank, c->epsilon};
         g->head_down = head_down; g->head_up = head_up; g->output = output;
-        g->head_up_type = head_up_type; g->output_type = output_type;
+        g->head_down_type = head_down_type; g->head_up_type = head_up_type; g->output_type = output_type;
         g->channels = GLLM_QWEN4_DELTA_WIDTH * (c->delta_heads + 2 * c->delta_groups);
         g->inner = GLLM_QWEN4_DELTA_WIDTH * c->delta_heads;
         g->query = c->heads * c->head_dim;
@@ -222,9 +219,8 @@ static bool gllm_qwen4_graph_layer(void* handle, uint32_t index, bool recurrent,
         uint32_t dim = g->cfg.dim;
         GLLMMetalWeight** m = l->matrix;
         const uint32_t* t = l->type;
-        if (t[Q4G_ATTN_DOWN] != 8 || t[Q4G_FFN_DOWN] != 8 ||
-            !gllm_qwen4_graph_hc(&g->cfg, m[Q4G_ATTN_DOWN], m[Q4G_ATTN_UP], t[Q4G_ATTN_UP], true) ||
-            !gllm_qwen4_graph_hc(&g->cfg, m[Q4G_FFN_DOWN], m[Q4G_FFN_UP], t[Q4G_FFN_UP], true)) return false;
+        if (!gllm_qwen4_graph_hc(&g->cfg, m[Q4G_ATTN_DOWN], m[Q4G_ATTN_UP], t[Q4G_ATTN_DOWN], t[Q4G_ATTN_UP], true) ||
+            !gllm_qwen4_graph_hc(&g->cfg, m[Q4G_FFN_DOWN], m[Q4G_FFN_UP], t[Q4G_FFN_DOWN], t[Q4G_FFN_UP], true)) return false;
         if (recurrent) {
             if (!gllm_qwen4_graph_matrix(m[Q4G_Q], t[Q4G_Q], g->channels + g->inner, dim) ||
                 !gllm_qwen4_graph_matrix(m[Q4G_K], t[Q4G_K], 2 * g->cfg.delta_heads, dim) ||
@@ -600,18 +596,20 @@ static bool gllm_qwen4_graph_encode(id<MTLComputeCommandEncoder> e, GLLMQwen4Gra
         const GLLMQwen4GraphLayer* l = &g->layers[i];
         if ((int32_t)i == g->cfg.ple_layer &&
             !gllm_qwen4_ple_encode(e, g->ple, g->ple_embedding, g->residual, s->ple, position)) return false;
-        gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, l->normals, 0,
-            l->matrix[Q4G_ATTN_DOWN], l->matrix[Q4G_ATTN_UP], l->type[Q4G_ATTN_UP], g->normalized, g->mixed);
+        if (!gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, l->normals, 0,
+            l->matrix[Q4G_ATTN_DOWN], l->matrix[Q4G_ATTN_UP],
+            l->type[Q4G_ATTN_DOWN], l->type[Q4G_ATTN_UP], g->normalized, g->mixed)) return false;
         id<MTLBuffer> attention = gllm_qwen4_graph_attention(e, g, l, s, position);
         if (attention == nil) return false;
         gllm_qwen4_hc_encode_scatter(e, &g->hc, g->residual, attention, l->matrix[Q4G_ATTN_DOWN]->out);
-        gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, l->normals, wide_bytes,
-            l->matrix[Q4G_FFN_DOWN], l->matrix[Q4G_FFN_UP], l->type[Q4G_FFN_UP], g->normalized, g->mixed);
+        if (!gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, l->normals, wide_bytes,
+            l->matrix[Q4G_FFN_DOWN], l->matrix[Q4G_FFN_UP],
+            l->type[Q4G_FFN_DOWN], l->type[Q4G_FFN_UP], g->normalized, g->mixed)) return false;
         if (!gllm_qwen4_graph_ffn(e, g, l)) return false;
         gllm_qwen4_hc_encode_scatter(e, &g->hc, g->residual, g->routed, l->matrix[Q4G_FFN_DOWN]->out);
     }
-    gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, g->gamma, 0,
-        g->head_down, g->head_up, g->head_up_type, g->normalized, g->mixed);
+    if (!gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, g->gamma, 0,
+        g->head_down, g->head_up, g->head_down_type, g->head_up_type, g->normalized, g->mixed)) return false;
     bool projected = g->output_type == 14 && gllm_qwen4_encode_head(e, g->output, g->mixed, g->output->out);
     if (!projected && !gllm_ig_project(e, g->output, g->output_type, g->mixed)) return false;
     if (select) {

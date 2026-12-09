@@ -19,6 +19,12 @@ func TestQwen4PLEMetal(t *testing.T) {
 	if !MetalAvailable() {
 		t.Skipf("Metal unavailable: %s", MetalError())
 	}
+	for _, typ := range []GGMLType{GGMLTypeBF16, GGMLTypeQ4_K} {
+		t.Run(typ.String(), func(t *testing.T) { testQwen4PLEMetal(t, typ) })
+	}
+}
+
+func testQwen4PLEMetal(t *testing.T, typ GGMLType) {
 	const dim, streams, heads = 512, 4, 16
 	const wide, kernel, dilation, epsilon = dim * streams, 4, 3, 1e-5
 	const steps, prefixLen = 22, 11
@@ -44,12 +50,21 @@ func TestQwen4PLEMetal(t *testing.T) {
 	for _, value := range randomVec(rng, heads*7*p.rowDim) {
 		p.table = binary.LittleEndian.AppendUint32(p.table, math.Float32bits(value))
 	}
-	const keyBytes = 2 * wide * dim
-	weights := make([]byte, 0, keyBytes+2*dim*dim)
-	for _, value := range randomVec(rng, (wide+dim)*dim) {
-		weights = binary.LittleEndian.AppendUint16(weights, uint16(math.Float32bits(value*.125)>>16))
+	rowBytes, _ := typ.DataSize(dim)
+	keyBytes := wide * rowBytes
+	weights := make([]byte, 0, (wide+dim)*rowBytes)
+	for range wide + dim {
+		row := randomVec(rng, dim)
+		ScaleF32(row, .125)
+		if typ == GGMLTypeQ4_K {
+			weights = append(weights, QuantizeRowQ4K(row, dim)...)
+		} else {
+			for _, v := range row {
+				weights = binary.LittleEndian.AppendUint16(weights, uint16(math.Float32bits(v)>>16))
+			}
+		}
 	}
-	path := filepath.Join(t.TempDir(), "projections.bf16")
+	path := filepath.Join(t.TempDir(), "projections.bin")
 	if err := os.WriteFile(path, weights, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -59,13 +74,12 @@ func TestQwen4PLEMetal(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = file.Close() })
 	data := file.Bytes()
-	p.key = Weight{Raw: data[:keyBytes], Rows: wide, Cols: dim, Type: GGMLTypeBF16}
-	p.value = Weight{Raw: data[keyBytes:], Rows: dim, Cols: dim, Type: GGMLTypeBF16}
-	key := metalbackend.PrepareBorrowedBF16Head(p.key.Raw, wide, dim)
-	value := metalbackend.PrepareBorrowedBF16Head(p.value.Raw, dim, dim)
+	p.key = Weight{Raw: data[:keyBytes], Rows: wide, Cols: dim, Type: typ, fp32Input: true}
+	p.value = Weight{Raw: data[keyBytes:], Rows: dim, Cols: dim, Type: typ, fp32Input: true}
+	graph := new(qwen4ResidentGraph)
+	key, value := graph.matrix(p.key), graph.matrix(p.value)
 	t.Cleanup(func() {
-		metalbackend.Release(key)
-		metalbackend.Release(value)
+		graph.close()
 	})
 	device := metalbackend.NewQwen4PLE(dim, streams, kernel, dilation, epsilon, p.normKey, p.normQuery, p.normConv, p.conv, key, value)
 	if device == nil {

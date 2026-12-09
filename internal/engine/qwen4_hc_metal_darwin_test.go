@@ -11,7 +11,7 @@ import (
 	metalbackend "github.com/SimonWaldherr/GopherLLM/internal/metal"
 )
 
-func qwen4HCMetalFixture(tb testing.TB, dim int, upType GGMLType, inject bool) (qwen4HC, *metalbackend.Qwen4HC, []float32, []float32) {
+func qwen4HCMetalFixture(tb testing.TB, dim int, downType, upType GGMLType, inject bool) (qwen4HC, *metalbackend.Qwen4HC, []float32, []float32) {
 	tb.Helper()
 	if !MetalAvailable() {
 		tb.Skipf("Metal unavailable: %s", MetalError())
@@ -24,6 +24,8 @@ func qwen4HCMetalFixture(tb testing.TB, dim int, upType GGMLType, inject bool) (
 		switch typ {
 		case GGMLTypeQ8_0:
 			quantize = QuantizeRowQ8_0
+		case GGMLTypeQ4_K:
+			quantize = QuantizeRowQ4K
 		case GGMLTypeQ6_K:
 			quantize = QuantizeRowQ6K
 		default:
@@ -44,7 +46,7 @@ func qwen4HCMetalFixture(tb testing.TB, dim int, upType GGMLType, inject bool) (
 	if inject {
 		downRows += streams
 	}
-	down, up := packed(downRows, wide, GGMLTypeQ8_0), packed(wide, rank, upType)
+	down, up := packed(downRows, wide, downType), packed(wide, rank, upType)
 	norm, residual, update := make([]float32, wide), make([]float32, wide), make([]float32, dim)
 	for i := range norm {
 		norm[i] = 0.65 + float32(i/dim)*0.2 + 0.03*rng.Float32()
@@ -53,22 +55,23 @@ func qwen4HCMetalFixture(tb testing.TB, dim int, upType GGMLType, inject bool) (
 	for i := range update {
 		update[i] = (rng.Float32() - 0.5) * 0.5
 	}
-	downGPU := metalbackend.PrepareQ8_0(down.Raw, down.Rows, down.Cols, false)
-	if downGPU == nil {
-		tb.Fatalf("prepare Q8_0 down projection: %s", MetalError())
+	prepare := func(w Weight) metalbackend.Qwen4GraphWeight {
+		var gpu *metalbackend.Weight
+		switch w.Type {
+		case GGMLTypeQ4_K:
+			gpu = metalbackend.PrepareQ4K(w.Raw, w.Rows, w.Cols, false)
+		case GGMLTypeQ6_K:
+			gpu = metalbackend.PrepareQ6K(w.Raw, w.Rows, w.Cols, false)
+		case GGMLTypeQ8_0:
+			gpu = metalbackend.PrepareQ8_0(w.Raw, w.Rows, w.Cols, false)
+		}
+		if gpu == nil {
+			tb.Fatalf("prepare %s projection: %s", w.Type, MetalError())
+		}
+		tb.Cleanup(func() { metalbackend.Release(gpu) })
+		return metalbackend.Qwen4GraphWeight{Weight: gpu, Type: uint32(w.Type)}
 	}
-	tb.Cleanup(func() { metalbackend.Release(downGPU) })
-	var upGPU *metalbackend.Weight
-	if upType == GGMLTypeQ6_K {
-		upGPU = metalbackend.PrepareQ6K(up.Raw, up.Rows, up.Cols, false)
-	} else {
-		upGPU = metalbackend.PrepareQ8_0(up.Raw, up.Rows, up.Cols, false)
-	}
-	if upGPU == nil {
-		tb.Fatalf("prepare %s up projection: %s", upType, MetalError())
-	}
-	tb.Cleanup(func() { metalbackend.Release(upGPU) })
-	hc := metalbackend.NewQwen4HC(dim, streams, 1e-6, norm, downGPU, upGPU, uint32(upType))
+	hc := metalbackend.NewQwen4HC(dim, streams, 1e-6, norm, prepare(down), prepare(up))
 	if hc == nil {
 		tb.Fatalf("prepare Qwen4 HC: %s", MetalError())
 	}
@@ -85,17 +88,20 @@ func qwen4HCMetalFixture(tb testing.TB, dim int, upType GGMLType, inject bool) (
 
 func TestQwen4MetalHC(t *testing.T) {
 	tests := []struct {
-		name   string
-		up     GGMLType
-		inject bool
+		name     string
+		down, up GGMLType
+		inject   bool
 	}{
-		{name: "attention and FFN", up: GGMLTypeQ6_K, inject: true},
-		{name: "output mixer", up: GGMLTypeQ8_0},
+		{name: "Q8 down and Q6 up", down: GGMLTypeQ8_0, up: GGMLTypeQ6_K, inject: true},
+		{name: "Q8 mixer", down: GGMLTypeQ8_0, up: GGMLTypeQ8_0},
+		{name: "Q4 attention and FFN", down: GGMLTypeQ4_K, up: GGMLTypeQ4_K, inject: true},
+		{name: "Q4 output mixer", down: GGMLTypeQ4_K, up: GGMLTypeQ4_K},
+		{name: "Q6 down and Q4 up", down: GGMLTypeQ6_K, up: GGMLTypeQ4_K, inject: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			const dim, streams, rank = 128, 4, 256
-			cpu, metal, input, update := qwen4HCMetalFixture(t, dim, tc.up, tc.inject)
+			cpu, metal, input, update := qwen4HCMetalFixture(t, dim, tc.down, tc.up, tc.inject)
 			s := qwen4Scratch{residual: slices.Clone(input)}
 			qwen4HCMix(&cpu, Config{Dim: dim, RMSNormEps: 1e-6}, streams, rank, &s)
 			if tc.inject {
@@ -125,7 +131,7 @@ func TestQwen4MetalHC(t *testing.T) {
 
 func BenchmarkQwen4MetalHC(b *testing.B) {
 	const dim, streams, rank = 2048, 4, 256
-	cpu, metal, input, update := qwen4HCMetalFixture(b, dim, GGMLTypeQ6_K, true)
+	cpu, metal, input, update := qwen4HCMetalFixture(b, dim, GGMLTypeQ8_0, GGMLTypeQ6_K, true)
 	c := Config{Dim: dim, RMSNormEps: 1e-6}
 	b.Run("CPU", func(b *testing.B) {
 		s := qwen4Scratch{residual: slices.Clone(input)}

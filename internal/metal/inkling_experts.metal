@@ -330,6 +330,28 @@ kernel void inkling_gate_up(
     }
 }
 
+// Eight lanes share the scales for two Q4_K groups, each reading the two
+// weights packed into the same byte. One SIMD group covers a full superblock.
+static inline float q4_k_pair_dot(const device uchar* block, uint pair, uint quarter, float4 x0, float4 x1) {
+    const uint j = (pair & 1u) * 2;
+    const device uchar* scales = block + 4;
+    uchar2 scale, minimum;
+    if (pair < 2) {
+        scale = uchar2(scales[j], scales[j + 1]) & uchar2(63);
+        minimum = uchar2(scales[j + 4], scales[j + 5]) & uchar2(63);
+    } else {
+        uchar2 high = uchar2(scales[j + 8], scales[j + 9]);
+        scale = (high & uchar2(15)) | (uchar2(scales[j], scales[j + 1]) >> uchar2(6) << uchar2(4));
+        minimum = (high >> uchar2(4)) | (uchar2(scales[j + 4], scales[j + 5]) >> uchar2(6) << uchar2(4));
+    }
+    const float2 d = read_scale(block) * float2(scale);
+    const float2 m = read_scale(block + 2) * float2(minimum);
+    uchar4 packed = *reinterpret_cast<const device packed_uchar4*>(block + 16 + pair * 32 + quarter * 4);
+    float4 lo = d.x * float4(packed & uchar4(15)) - m.x;
+    float4 hi = d.y * float4(packed >> uchar4(4)) - m.y;
+    return dot(lo, x0) + dot(hi, x1);
+}
+
 // Qwen4 stores gate and up as independent expert-major tensors. Reuse each
 // activation tile in the two projections and write only the SwiGLU product.
 kernel void qwen4_gate_up(
@@ -345,13 +367,23 @@ kernel void qwen4_gate_up(
     const device uchar* gate_row = gate_bank + offset;
     const device uchar* up_row = up_bank + offset;
     const device float4* x4 = reinterpret_cast<const device float4*>(x + (choice.slot / p.count) * p.dim);
-    const uint quarter = lane & 3u;
     float gate = 0.0f, up = 0.0f;
-    for (uint tile = lane / 4; tile < p.dim / 32; tile += 8) {
-        const uint i = tile * 8 + quarter;
-        float4 x0 = x4[i], x1 = x4[i + 4];
-        gate += iq4_xs_tile_dot(gate_row, tile, quarter, x0, x1);
-        up += iq4_xs_tile_dot(up_row, tile, quarter, x0, x1);
+    if (inkling_expert_type == 12) { // Q4_K
+        const uint pair = lane / 8, quarter = lane & 7u;
+        for (uint b = 0; b < p.dim / 256; b++) {
+            const uint i = b * 64 + pair * 16 + quarter;
+            float4 x0 = x4[i], x1 = x4[i + 8];
+            gate += q4_k_pair_dot(gate_row + b * 144, pair, quarter, x0, x1);
+            up += q4_k_pair_dot(up_row + b * 144, pair, quarter, x0, x1);
+        }
+    } else { // IQ4_XS
+        const uint quarter = lane & 3u;
+        for (uint tile = lane / 4; tile < p.dim / 32; tile += 8) {
+            const uint i = tile * 8 + quarter;
+            float4 x0 = x4[i], x1 = x4[i + 4];
+            gate += iq4_xs_tile_dot(gate_row, tile, quarter, x0, x1);
+            up += iq4_xs_tile_dot(up_row, tile, quarter, x0, x1);
+        }
     }
     gate = simd_sum(gate) * choice.gate_up_scale;
     up = simd_sum(up) * choice.gate_up_scale;
@@ -362,8 +394,6 @@ kernel void qwen4_gate_up(
     }
 }
 
-// Eight lanes share the scales for two Q4_K groups, each reading the two
-// weights packed into the same byte. One SIMD group covers a full superblock.
 kernel void qwen4_down(
     const device uchar* weights [[buffer(0)]], const device float* hidden [[buffer(1)]],
     device float* down [[buffer(2)]], constant InklingExpertsParams& p [[buffer(3)]],
@@ -374,32 +404,19 @@ kernel void qwen4_down(
     if (row >= p.dim) return;
     const InklingExpertChoice choice = choices[group.y];
     const device uchar* data = weights + (ulong(choice.expert) * p.dim + row) * p.down_row_bytes;
-    const device float4* x4 = reinterpret_cast<const device float4*>(hidden + group.y * p.hidden);
-    const uint quarter = lane & 7u;
-    const uint pair = lane / 8;
+    const device float* x = hidden + group.y * p.hidden;
     float sum = 0.0f;
-    for (uint b = 0; b < p.hidden / 256; b++) {
-        const device uchar* block = data + b * 144;
-        const uint j = (pair & 1u) * 2;
-        const device uchar* scales = block + 4;
-        uchar2 scale, minimum;
-        if (pair < 2) {
-            scale = uchar2(scales[j], scales[j + 1]) & uchar2(63);
-            minimum = uchar2(scales[j + 4], scales[j + 5]) & uchar2(63);
-        } else {
-            uchar2 high = uchar2(scales[j + 8], scales[j + 9]);
-            scale = (high & uchar2(15)) | (uchar2(scales[j], scales[j + 1]) >> uchar2(6) << uchar2(4));
-            minimum = (high >> uchar2(4)) | (uchar2(scales[j + 4], scales[j + 5]) >> uchar2(6) << uchar2(4));
+    if (inkling_expert_type == 12) { // Q4_K
+        const device float4* x4 = reinterpret_cast<const device float4*>(x);
+        const uint pair = lane / 8, quarter = lane & 7u;
+        for (uint b = 0; b < p.hidden / 256; b++) {
+            const uint i = b * 64 + pair * 16 + quarter;
+            sum += q4_k_pair_dot(data + b * 144, pair, quarter, x4[i], x4[i + 8]);
         }
-        const float2 d = read_scale(block) * float2(scale);
-        const float2 m = read_scale(block + 2) * float2(minimum);
-        uchar4 packed = *reinterpret_cast<const device packed_uchar4*>(block + 16 + pair * 32 + quarter * 4);
-        float4 lo = d.x * float4(packed & uchar4(15)) - m.x;
-        float4 hi = d.y * float4(packed >> uchar4(4)) - m.y;
-        const uint i = b * 64 + pair * 16 + quarter;
-        sum += dot(lo, x4[i]) + dot(hi, x4[i + 8]);
+        sum = simd_sum(sum);
+    } else { // Q6_K has no codebook.
+        sum = packed_row_dot(data, x, nullptr, p.hidden, 14, lane);
     }
-    sum = simd_sum(sum);
     if (lane == 0) down[choice.slot * p.dim + row] = choice.weight * (choice.down_scale * sum);
 }
 

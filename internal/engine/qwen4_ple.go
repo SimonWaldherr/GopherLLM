@@ -273,19 +273,18 @@ func (l *qwen4Loader) pleProjection(name string, cols, rows int) (Weight, error)
 	if !ok || !slices.Equal(info.Dims, []uint64{uint64(cols), uint64(rows)}) {
 		return Weight{}, fmt.Errorf("%s must have shape [%d %d]", name, cols, rows)
 	}
-	width := scalarBytesPerElement(info.DType)
-	if width == 0 {
+	if scalarBytesPerElement(info.DType) == 0 && info.DType != GGMLTypeQ4_K {
 		return Weight{}, fmt.Errorf("unsupported %s projection type %s", name, info.DType)
 	}
-	if cols > math.MaxInt/width || rows > math.MaxInt/(cols*width) {
-		return Weight{}, fmt.Errorf("invalid %s projection size", name)
-	}
-	rowBytes := cols * width
-	raw, err := l.pleTensorBytes(info, rows*rowBytes)
+	size, err := compressionTensorSize(info)
 	if err != nil {
 		return Weight{}, err
 	}
-	return Weight{Raw: raw, Type: info.DType, Rows: rows, Cols: cols}, nil
+	raw, err := l.pleTensorBytes(info, size)
+	if err != nil {
+		return Weight{}, err
+	}
+	return Weight{Raw: raw, Type: info.DType, Rows: rows, Cols: cols, fp32Input: true}, nil
 }
 
 func (l *qwen4Loader) pleVector(name string, shapes ...[]uint64) ([]float32, error) {

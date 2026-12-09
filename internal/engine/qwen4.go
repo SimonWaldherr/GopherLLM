@@ -26,6 +26,12 @@ func qwen4ResidentPolicy(setting string, outOfCore, cacheF16 bool) (bool, string
 	}
 }
 
+func qwen4PreferSelectiveMetal(setting string, fileBytes int64, capacity uint64) bool {
+	// Attaching the full expert bank can displace useful CPU pages when the
+	// checkpoint outgrows the host budget, even with Engram demand-paged.
+	return setting != "1" && mappedModelExceedsBudget(fileBytes, capacity)
+}
+
 func (w *qwen4Weights) residentContextFits(length int) bool {
 	return length > 0 && length <= min(w.qsa.IndexTopK, 2048)
 }
@@ -399,7 +405,9 @@ func loadQwen4(data []byte, g *GGUFFile, borrow, metal bool) (cfg Config, w qwen
 		err = fmt.Errorf("Qwen4 cache budget does not fit the recurrent and attention states")
 		return
 	}
-	w.resident = prepareQwen4Resident(cfg, &w, borrow, metal)
+	if metal && !qwen4PreferSelectiveMetal(os.Getenv("GOPHERLLM_QWEN4_RESIDENT"), int64(len(data)), hostModelMemory()) {
+		w.resident = prepareQwen4Resident(cfg, &w, borrow, metal)
+	}
 	return
 }
 

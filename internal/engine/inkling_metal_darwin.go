@@ -83,7 +83,7 @@ func prepareQwen4MetalExperts(w *SparseMoEWeights, borrow bool) *inklingMetalExp
 	}
 	g, u, d := w.Gate, w.Up, w.Down
 	if w.ExpertUsed <= 0 || w.ExpertUsed > 32 || w.ExpertUsed > g.Experts ||
-		g.Weight.Type != GGMLTypeIQ4_XS || u.Weight.Type != GGMLTypeIQ4_XS ||
+		u.Weight.Type != g.Weight.Type ||
 		g.storageRows() != g.Output || u.storageRows() != u.Output || d.storageRows() != d.Output ||
 		g.RowOffset != 0 || u.RowOffset != 0 || d.RowOffset != 0 ||
 		u.Input != g.Input || u.Output != g.Output || u.Experts != g.Experts ||
@@ -91,7 +91,7 @@ func prepareQwen4MetalExperts(w *SparseMoEWeights, borrow bool) *inklingMetalExp
 		(len(w.GateUpScale) != 0 && len(w.GateUpScale) != g.Experts) || (len(w.DownScale) != 0 && len(w.DownScale) != g.Experts) {
 		return nil
 	}
-	bank := metalbackend.PrepareQwen4Experts(g.Weight.Raw, u.Weight.Raw, d.Weight.Raw, uint32(d.Weight.Type), g.Input, g.Output, g.Experts, borrow)
+	bank := metalbackend.PrepareQwen4Experts(g.Weight.Raw, u.Weight.Raw, d.Weight.Raw, uint32(g.Weight.Type), uint32(d.Weight.Type), g.Input, g.Output, g.Experts, borrow)
 	if bank == nil {
 		return nil
 	}
