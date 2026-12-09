@@ -125,8 +125,10 @@ func metalDenseModelEligible(c Config, w ModelWeights) bool {
 
 func (r *Runner) metalKVAutoEligible() bool {
 	c, w := r.config, r.standard
+	ministral3 := c.Dim == 3072 && c.NLayers == 26
+	ministral14 := c.Dim == 5120 && c.HiddenDim == 16384 && c.NLayers == 40
 	if runtime.GOARCH != "arm64" || r.kind != loadedStandard || r.outOfCore || len(r.metalMapping) == 0 ||
-		(c.Arch != "ministral" && c.Arch != "mistral3") || c.Dim != 3072 || c.NHeads != 32 || c.NKVHeads != 8 || c.NLayers != 26 ||
+		(c.Arch != "ministral" && c.Arch != "mistral3") || (!ministral3 && !ministral14) || c.NHeads != 32 || c.NKVHeads != 8 ||
 		c.SlidingWindow != 0 || c.MaxSeqLen < metalF16AutoMinKVLen || !metalDenseF16KVEnabled() ||
 		os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") == "0" || os.Getenv("GOPHERLLM_METAL_WHOLE_PREFILL") == "0" ||
 		!metalBatchAttentionEnabled || !metalFusedFFNEnabled || metalDenseLittleBitModel(w) || !metalDenseModelEligible(c, w) {

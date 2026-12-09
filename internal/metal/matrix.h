@@ -181,6 +181,7 @@ typedef enum { MATRIX_NARROW, MATRIX_WIDE, MATRIX_SPLIT, MATRIX_NARROW_REUSE, MA
 static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t quant, GLLMMatrixMode mode) {
  if(quant!=4 && quant!=6 && quant!=8 && quant!=30) return nil;
  if(quant==30 && (mode==MATRIX_NARROW_REUSE || mode==MATRIX_SPLIT || mode==MATRIX_SHORT)) return nil;
+ static id<MTLLibrary> lib=nil;
  static id<MTLComputePipelineState> pipelines[MATRIX_MODES*4]={nil};
  static bool attempted[MATRIX_MODES*4]={false};
  @synchronized(gllm_queue) {
@@ -188,7 +189,9 @@ static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t q
   if(!attempted[index]) {
    attempted[index]=true;
    NSError* error=nil;
-   id<MTLLibrary> lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_matrix_source] options:nil error:&error];
+   // The GGUF type and tile layout are function constants. Compile the
+   // shared source once, then specialize the requested pipeline lazily.
+   if(lib==nil)lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_matrix_source] options:nil error:&error];
    if(lib==nil) { gllm_set_error(@"failed to compile matrix prefill",error); return nil; }
    bool split=mode==MATRIX_SPLIT, wide=split || mode==MATRIX_WIDE;
    bool compact=mode==MATRIX_SHORT, reuse_block=mode==MATRIX_NARROW_REUSE || compact;
@@ -202,7 +205,7 @@ static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t q
    id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:&error]:nil;
    if(pipe!=nil && [pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=128) pipelines[index]=pipe;
    else { [pipe release]; gllm_set_error(@"matrix prefill pipeline unavailable",error); }
-   [values release]; [fn release]; [lib release];
+   [values release]; [fn release];
   }
   return pipelines[index];
  }

@@ -482,6 +482,8 @@ typedef struct {
 static NSString* const gllm_dec_names[]={@"dec_norm",@"dec_rope",@"dec_copy_kv",@"dec_add",@"dec_attention_part",@"dec_attention_merge",@"dec_q4",@"dec_q6",@"dec_q8",@"dec_batch_attention",@"dec_batch_attention_part",@"dec_batch_attention_merge",@"dec_q4_gate_up",@"dec_argmax_part",@"dec_argmax_merge",@"dec_attention_short",@"dec_attention_medium",@"dec_attention_long",@"dec_q6_gate_up",@"dec_add_norm",@"dec_rope_kv",@"dec_q8_gate_up",@"dec_norm_rope_kv",@"dec_attention_paired_part",@"dec_attention_single"};
 enum { GLLMDecodePairedAttention=23, GLLMDecodeSingleAttention=24, GLLMDecodePipelineCount=sizeof(gllm_dec_names)/sizeof(gllm_dec_names[0]) };
 static id<MTLComputePipelineState> gllm_dec_pipes[GLLMDecodePipelineCount]={nil};
+// Retained until the decoder first needs the FP16 KV specialization.
+static id<MTLLibrary> gllm_dec_library=nil;
 // Two small control pipelines share the shader source and all model buffers.
 static id<MTLComputePipelineState> gllm_dec_q4_reference[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_q4_words[2]={nil};
@@ -555,8 +557,8 @@ static bool gllm_decode_init(void) {
    gllm_dec_wide_attention=gllm_decode_attention_span(lib,options,GLLMDecodeWideAttentionSpan);
    [options release];
   }
-  [lib release];
-  if(!ok){for(int i=0;i<2;i++)[reference[i] release];for(int i=0;i<GLLMDecodePipelineCount;i++)[pipes[i] release];gllm_set_error(@"decode pipelines unavailable",error);return false;}
+  if(!ok){[lib release];for(int i=0;i<2;i++)[reference[i] release];for(int i=0;i<GLLMDecodePipelineCount;i++)[pipes[i] release];gllm_set_error(@"decode pipelines unavailable",error);return false;}
+  gllm_dec_library=lib;
   for(int i=0;i<GLLMDecodePipelineCount;i++)gllm_dec_pipes[i]=pipes[i];
   for(int i=0;i<2;i++)gllm_dec_q4_reference[i]=reference[i];
   return true;
@@ -576,9 +578,9 @@ static bool gllm_decode_init_half(void) {
   static bool attempted=false;
   if(attempted)return gllm_dec_half_pipes[4]!=nil;
   attempted=true;
-  NSError* error=nil;
-  id<MTLLibrary> lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_decode_source] options:nil error:&error];
-  if(lib==nil){gllm_set_error(@"FP16 KV decode shader compilation failed",error);return false;}
+  // gllm_decode_init has already published the library under this lock.
+  id<MTLLibrary> lib=gllm_dec_library;
+  gllm_dec_library=nil;
   bool half=true,ok=true;
   MTLFunctionConstantValues* options=[MTLFunctionConstantValues new];
   [options setConstantValue:&half type:MTLDataTypeBool atIndex:4];
@@ -969,12 +971,14 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
  setting=getenv("GOPHERLLM_METAL_DENSE_MID_ATTENTION");
  bool force_mid=setting!=NULL && strcmp(setting,"1")==0;
  bool force_128=d->halfKV && setting!=NULL && strcmp(setting,"128")==0;
- bool mid_shape=d->dim==3072 && gqa32x8 && (setting==NULL || strcmp(setting,"0")!=0);
+ bool mid_shape=gqa32x8 && (d->dim==3072 || (ministral14 && d->halfKV)) &&
+  (setting==NULL || strcmp(setting,"0")!=0);
  id<MTLComputePipelineState> mid_pipe=d->halfKV?gllm_dec_half_mid_attention:gllm_dec_mid_attention;
  id<MTLComputePipelineState> medium_pipe=d->halfKV?gllm_dec_half_attention128:nil;
  // The FP16 crossover is later than FP32: at short spans the
  // smaller tiles already feed the GPU without reloading much K/V.
  uint32_t mid_start=d->halfKV?2560:1536;
+ uint32_t mid_end=ministral14?4607:4352;
  setting=getenv("GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM");
  bool separate=setting==NULL || strcmp(setting,"0")!=0;
  setting=getenv("GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER");
@@ -1074,7 +1078,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
     split_pipe=medium_pipe;
     paired=true;
    } else if(!littleBit && paired_attention && mid_pipe!=nil &&
-             (force_mid || (mid_shape && visible>=mid_start && visible<=4352))) {
+             (force_mid || (mid_shape && visible>=mid_start && visible<=mid_end))) {
     // At medium spans, 64 rows per tile reduce dispatch and merge work
     // while leaving enough SIMD groups active for the 32:8 geometry.
     chunks=(visible+GLLMDecodeMidAttentionSpan-1)/GLLMDecodeMidAttentionSpan;

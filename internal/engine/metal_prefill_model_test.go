@@ -127,6 +127,9 @@ func testMetalDenseShortPrefillModel(t *testing.T, modelEnv string, architecture
 	sizes := []int{1, 2, 4, 8, 9, 12, 15, 16}
 	setting, route := "GOPHERLLM_METAL_WHOLE_PREFILL", "mixed → resident"
 	switch os.Getenv("GOPHERLLM_PREFILL_SHORT_AB") {
+	case "compact":
+		sizes = []int{4, 5, 6, 7}
+		setting, route = "GOPHERLLM_METAL_SHORT_PREFILL_MATRIX", "vector → automatic tile"
 	case "matrix":
 		sizes = []int{8, 9, 12, 15, 16}
 		setting, route = "GOPHERLLM_METAL_SHORT_PREFILL_MATRIX", "previous → 16-token tile"

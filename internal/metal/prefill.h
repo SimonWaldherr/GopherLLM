@@ -119,11 +119,13 @@ static void gllm_prefill_release(void* ptr) {
  free(p);
 }
 static bool gllm_prefill_init(bool halfKV) {
- if(!gllm_decode_init() || !gllm_metal_init_q6k() || !gllm_metal_init_q8_0())return false;
+ // Packed projection kernels are initialized when their weights are prepared.
+ if(!gllm_decode_init())return false;
+ static id<MTLLibrary> lib=nil;
  @synchronized(gllm_queue) {
   if(gllm_prefill_pipes[halfKV][0]!=nil)return true;
   NSError* error=nil;
-  id<MTLLibrary> lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_prefill_source] options:nil error:&error];
+  if(lib==nil)lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_prefill_source] options:nil error:&error];
   if(lib==nil){gllm_set_error(@"prefill shader compilation failed",error);return false;}
   NSString* names[5]={@"pf_rope_kv",@"pf_attention",@"pf_attention_part",@"pf_attention_merge",@"pf_add_norm"};
   id<MTLComputePipelineState> pipes[5]={nil};bool ok=true;
@@ -135,9 +137,10 @@ static bool gllm_prefill_init(bool halfKV) {
    pipes[i]=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:&error]:nil;[fn release];
    if(pipes[i]==nil || [pipes[i] threadExecutionWidth]!=32 || [pipes[i] maxTotalThreadsPerThreadgroup]<(i==4?256:128))ok=false;
   }
-  [options release];[lib release];
+  [options release];
   if(!ok){for(int i=0;i<5;i++)[pipes[i] release];gllm_set_error(@"prefill pipelines unavailable",error);return false;}
   for(int i=0;i<5;i++)gllm_prefill_pipes[halfKV][i]=pipes[i];
+  if(gllm_prefill_pipes[0][0]!=nil && gllm_prefill_pipes[1][0]!=nil){[lib release];lib=nil;}
   return true;
  }
  return false;
@@ -247,7 +250,7 @@ static void gllm_prefill_quantized(id<MTLComputeCommandEncoder> e,GLLMMetalWeigh
   gllm_decode_quantized_with_schedule(e,w,quant,x,out,projection.single_schedule);
   return;
  }
- if(projection.short_matrix && batch>=8 && batch<=16 && w->cols%32==0){
+ if(projection.short_matrix && batch>=5 && batch<=16 && w->cols%32==0){
   id<MTLComputePipelineState> pipe=gllm_metal_matrix_pipeline_variant(quant,MATRIX_SHORT);
   if(pipe!=nil){
    gllm_metal_dispatch_matrix(e,w,x,out,pipe,0,batch,false,1);
@@ -279,17 +282,27 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   (single==NULL || strcmp(single,"0")!=0) ? gllm_decode_schedule() : -1;
  const char* matrix=getenv("GOPHERLLM_METAL_MATRIX");
  bool matrix_enabled=matrix==NULL || strcmp(matrix,"0")!=0;
+ int short_min=8;
+ // The packed vector path wins on smaller batches. The crossover depends
+ // on projection width. The earlier thresholds were validated with FP32 KV;
+ // a Ministral FP16 run exceeded the short-prefill parity tolerance.
+ if(!verify && !d->halfKV && d->heads==32 && d->kvheads==8 && d->layer[0].quant[0]==4){
+  if(!interleaved && d->dim==4096 && d->hidden==12288)short_min=5;
+  if(interleaved){
+   if(d->dim==3072 && d->hidden==9216 && d->layers==26)short_min=7;
+   if(d->dim==5120 && d->hidden==16384 && d->layers==40)short_min=5;
+  }
+ }
  bool short_matrix=false;
- if(batch>=8 && batch<=16 && output_mode!=GLLM_PREFILL_ALL_ROWS && matrix_enabled){
-  const char* setting=getenv("GOPHERLLM_METAL_SHORT_PREFILL_MATRIX");
+ if(batch>=short_min && batch<=16 && output_mode!=GLLM_PREFILL_ALL_ROWS && matrix_enabled){
+  const char* short_setting=getenv("GOPHERLLM_METAL_SHORT_PREFILL_MATRIX");
   const char* reuse=getenv("GOPHERLLM_NO_METAL_MATRIX_BLOCK_REUSE");
-  short_matrix=(setting==NULL || strcmp(setting,"0")!=0) && (reuse==NULL || strcmp(reuse,"1")!=0);
+  short_matrix=(short_setting==NULL || strcmp(short_setting,"0")!=0) && (reuse==NULL || strcmp(reuse,"1")!=0);
  }
  GLLMPrefillProjection projection={single_schedule,short_matrix};
- // Independent projections overlap on the measured Ministral geometry
- // once the prompt reaches the matrix kernels.
+ // Preserve serial dispatch for the new 5–7 token crossover.
  bool overlap_short=output_mode!=GLLM_PREFILL_ALL_ROWS && d->heads==32 && d->kvheads==8 &&
-  matrix_enabled && (short_matrix || batch>=16);
+  matrix_enabled && ((short_matrix && batch>=8) || batch>=16);
  const char* setting=getenv("GOPHERLLM_METAL_CONCURRENT_PREFILL");
  bool concurrent=batch>=32 || overlap_short;
  if(setting!=NULL && strcmp(setting,"0")==0)concurrent=false;

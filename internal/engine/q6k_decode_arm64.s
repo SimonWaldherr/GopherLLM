@@ -1,6 +1,7 @@
 //go:build arm64
 #include "textflag.h"
 #define SDOT(D,N,M) WORD $(0x4E809400 | ((M)<<16) | ((N)<<5) | (D))
+#define FMLAS_LANE(D,N,M,L) WORD $(0x5F801000 | ((M)<<16) | ((N)<<5) | (D) | (((L)&1)<<21) | (((L)&2)<<10))
 
 // Q6_K x Q8_K: keep the unpack, signed scales, offset and row sum in
 // registers. The scalar FMAs follow q6kDotQ8KRowBlock exactly.
@@ -28,11 +29,11 @@
 	VEOR DST.B16, DST.B16, DST.B16 \
 	SDOT(D, 16, ACT)
 
-// Keep the offset's float reduction in the same scale-index FMA order.
+// Scalar FMLA reads the sum from a SIMD lane, keeping the offset's original
+// scale-index FMA order. Only nonzero scale lanes need to move to lane zero.
 #define OFFSET(SCALES, SUMS, LANE) \
 	VMOV SCALES.S[LANE], V27.S[0] \
-	VMOV SUMS.S[LANE], V28.S[0] \
-	FMADDS F27, F26, F28, F26
+	FMLAS_LANE(26, 27, SUMS, LANE)
 
 // func q6kRowDecodeAsm(row *byte, q8 *int8, scales, sums, lut *float32, blocks int) float32
 TEXT ·q6kRowDecodeAsm(SB), NOSPLIT|NOFRAME, $0-52
@@ -109,14 +110,14 @@ rowhalf:
 	WORD $0x4e21db18 // scvtf v24.4s,v24.4s
 	WORD $0x4e21db39 // scvtf v25.4s,v25.4s
 	VLD1.P 32(R5), [V0.S4, V1.S4]
-	OFFSET(V24, V0, 0)
-	OFFSET(V24, V0, 1)
-	OFFSET(V24, V0, 2)
-	OFFSET(V24, V0, 3)
-	OFFSET(V25, V1, 0)
-	OFFSET(V25, V1, 1)
-	OFFSET(V25, V1, 2)
-	OFFSET(V25, V1, 3)
+	FMLAS_LANE(26, 24, 0, 0)
+	OFFSET(V24, 0, 1)
+	OFFSET(V24, 0, 2)
+	OFFSET(V24, 0, 3)
+	FMLAS_LANE(26, 25, 1, 0)
+	OFFSET(V25, 1, 1)
+	OFFSET(V25, 1, 2)
+	OFFSET(V25, 1, 3)
 	SUB $1, R4
 	CBNZ R4, rowhalf
 	MOVHU 208(R8), R12

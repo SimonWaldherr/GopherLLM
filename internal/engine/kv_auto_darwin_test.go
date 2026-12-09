@@ -19,8 +19,8 @@ func TestMetalKVAutoEligibility(t *testing.T) {
 		metalDenseDecodeEnabled, metalBatchAttentionEnabled, metalFusedFFNEnabled = oldDecode, oldAttention, oldFFN
 	})
 
-	newRunner := func() *Runner {
-		c := Config{Arch: "ministral", Dim: 3072, HiddenDim: 9216, NHeads: 32, NKVHeads: 8, NLayers: 26,
+	newRunner := func(dim, hidden, layers int) *Runner {
+		c := Config{Arch: "ministral", Dim: dim, HiddenDim: hidden, NHeads: 32, NKVHeads: 8, NLayers: layers,
 			HeadDim: 128, ValueDim: 128, RopeDimensionCount: 128, KVMul: 4, KVDim: 1024, MaxSeqLen: 16384,
 			ResidualScale: 1, VocabSize: 131072}
 		weight := func(rows, cols int) Weight {
@@ -53,15 +53,15 @@ func TestMetalKVAutoEligibility(t *testing.T) {
 		{"unprepared output head", func(r *Runner) { r.standard.Output.Metal = nil }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			r := newRunner()
+			r := newRunner(3072, 9216, 26)
 			tt.change(r)
 			if r.metalKVAutoEligible() {
 				t.Fatal("ineligible model enabled automatic FP16 KV")
 			}
 		})
 	}
-	r := newRunner()
-	other := newRunner()
+	r := newRunner(3072, 9216, 26)
+	other := newRunner(5120, 16384, 40)
 	t.Setenv("GOPHERLLM_KV_F16", "")
 	r.enableAutoMetalKV()
 	if !r.autoMetalKV || other.autoMetalKV {
@@ -75,6 +75,16 @@ func TestMetalKVAutoEligibility(t *testing.T) {
 		t.Fatalf("explicit precise format=%v automatic=%v", got, auto)
 	}
 	t.Setenv("GOPHERLLM_KV_F16", "auto")
+	for _, tt := range []struct {
+		capacity int
+		want     kvFormat
+	}{
+		{4095, kvF32}, {4096, kvF16}, {16384, kvF16}, {16385, kvF32},
+	} {
+		if got, auto := other.generationKVFormat(tt.capacity, false); got != tt.want || auto != (tt.want == kvF16) {
+			t.Errorf("14B with capacity %d selected format=%v automatic=%v, want %v", tt.capacity, got, auto, tt.want)
+		}
+	}
 	t.Setenv("GOPHERLLM_METAL_DENSE_F16_KV", "0")
 	if _, auto := r.generationKVFormat(4096, false); auto {
 		t.Fatal("disabled resident FP16 path was selected")

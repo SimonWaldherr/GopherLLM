@@ -61,7 +61,7 @@ borrow the pinned Go cache directly for prefill, decode and speculative
 verification. Queries, projected activations and softmax accumulation stay
 in FP32. Cache publication after a prefill chunk retains its cancellation
 boundary. On Apple Silicon, `--auto` selects FP16 for the measured
-Ministral 3B geometry when the request reserves 4,096–16,384 KV positions.
+Ministral 3B and 14B geometries with 4,096–16,384 reserved KV positions.
 `GOPHERLLM_KV_F16=auto` makes the same choice without a calibration run.
 
 Two serial runs used the mapped Ministral 3B Instruct Q4_K_M checkpoint
@@ -475,6 +475,41 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_MODEL=/path/to/model.gguf \
     -count=1 -v
 ```
 
+### Compact matrix crossover for 3B and 14B
+
+For generation with Q4_K projections and FP32 KV, the compact tile starts
+at seven tokens on Ministral 3B and five on Ministral 14B. With FP16 KV,
+the 3B trial reached a relative logit L2 difference of `1.15e-4` against
+the vector route, above the test's `1e-4` tolerance. FP16 KV and speculative
+verification keep their existing crossovers.
+
+Medians below are warm prefill-body times after a 128-token prefix on the
+M2 Max, using Q4_K_M weights, F32 KV and eight CPU workers. Each route ran
+four measured samples in alternating order. All tested greedy decisions
+matched. The largest relative FP32 logit L2 difference across both models
+and both prefix lengths was `5.21e-5`.
+
+| Appended tokens | Ministral 3B | Ministral 14B |
+| ---: | ---: | ---: |
+| 5 | Vector path | 203.6 → 157.0 ms |
+| 6 | Vector path | 226.8 → 157.9 ms |
+| 7 | 58.3 → 53.0 ms | 250.6 → 158.5 ms |
+
+Set `GOPHERLLM_PREFILL_SHORT_AB=compact` for the targeted comparison.
+
+Separate generation replays reused 97 prompt tokens and streamed 12 greedy
+tokens per request. With four measured repetitions per route, the streamed
+text matched for each checkpoint.
+
+| Checkpoint | New prompt tokens | Time to first token | Full request |
+| --- | ---: | ---: | ---: |
+| Ministral 3B Instruct | 7 | 64.5 → 57.6 ms | 186.0 → 179.5 ms |
+| Ministral 14B Reasoning | 5 | 211.4 → 164.5 ms | 611.5 → 562.4 ms |
+
+The Metal decoder and prefill each reuse their compiled shader library to
+create the FP16 and FP32 KV pipelines. The warm timings do not include
+shader compilation.
+
 ## Single-tile decode attention
 
 With at most 32 visible positions, the Ministral 3B and 14B geometries
@@ -551,6 +586,46 @@ On the M2 Max with Ministral 3B Instruct Q4_K_M, 8,192 prefix tokens and
 32-token greedy continuation. The maximum relative L2 difference in the
 parity check was `1.05e-6`. The trial was removed after the throughput loss.
 
+## Ministral 14B attention with FP16 KV
+
+With FP16 KV and 32 query heads over eight KV heads, the 40-layer decoder
+uses paired 64-position tiles starting at 2,560 visible positions and
+128-position tiles starting at 4,608. The 256-position schedule remains
+available from 8,192 positions.
+
+A warmed generation comparison on the M2 Max used the Q4_K_M checkpoint
+and reused all 3,196 prompt tokens. With eight CPU threads and four
+measured requests per route, the 31 actual decode forwards per request
+ran at 25.27 → 26.14 steps/s.
+All 32 generated token IDs and the streamed text matched. Both routes used
+504.53 MiB of KV payload, copied zero projection weight bytes and recorded
+zero Mach page-ins and zero major faults during the timed requests.
+
+A separate sweep reused one FP16 history and alternated four pairs of
+eight autoregressive decode steps per length. Each continuation matched.
+The maximum relative logit L2 difference was `2.88e-5` and the timed
+page-in count stayed at zero.
+
+| Visible positions at first step | Before → after, decode steps/s |
+| ---: | ---: |
+| 2,560 | 26.12 → 26.91 |
+| 4,096 | 25.37 → 25.86 |
+| 4,608 | 24.96 → 25.67 |
+| 7,168 | 23.82 → 25.04 |
+
+Set `GOPHERLLM_METAL_DENSE_MID_ATTENTION=0` to compare against the
+previous tile selection while keeping the KV format fixed.
+
+The normal workspace policy was also tested with 6,144 prompt tokens and
+32 decode steps. `GOPHERLLM_KV_F16=0` used FP32, while `auto` selected
+FP16 and the new 128-position schedule. Median throughput rose from
+22.17 to 23.51 steps/s and KV payload fell from 1,930 to 965 MiB.
+All 32 fixed-input greedy choices and the full 32-token autoregressive
+continuation matched. Maximum relative decode-logit L2 was `6.38e-4`.
+An earlier precision-only run at 4,096 tokens, using the previous tiles,
+also reproduced all 32 choices and continuation tokens with relative
+decode-logit L2 `1.11e-3`.
+
 ## ARM64 decode with FP16 KV
 
 The CPU attention path keeps four query heads' weighted-value accumulators in
@@ -580,3 +655,20 @@ query heads fell from 153 to 61 µs with zero allocations.
 go test ./internal/engine -run '^TestGQA4WeightedValuesF16BitExact$' \
   -bench '^BenchmarkGQA4WeightedValuesF16$/^rows=(1024|4096)$' -count=3
 ```
+
+## ARM64 Q6_K offset accumulation
+
+The Q6_K row kernel reads each activation sum directly from its SIMD
+lane in the scalar FMA. This preserves the FP32 accumulation order and
+removes 20 lane moves per 256 weights.
+
+On the M2 Max with eight CPU threads, Q8 activations and FP32 KV, each
+Q4_K_M model prefilled 128 tokens. The two kernels then processed the
+same 32 fixed token IDs at the same positions, alternating their order.
+Rates are the reciprocals of the median step times, including the
+vocabulary projection. All materialized logits matched bitwise.
+
+| Checkpoint | Before → after, decode steps/s | Median paired gain |
+| --- | ---: | ---: |
+| Ministral 3B Instruct | 31.13 → 31.60 | +1.77% |
+| Ministral 14B Reasoning | 10.60 → 10.80 | +1.32% |
