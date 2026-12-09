@@ -129,7 +129,7 @@ func (s *qwen4DraftState) prepareBlock(ctx context.Context, r *Runner, cache *KV
 		return err
 	}
 	r.qwen4.ple.prefetch(block.inputs[:block.count], &cache.qwen4.ple)
-	if err := r.prefillQwen4Chunk(ctx, cache.qwen4, b.qwen4, b, block.inputs[:block.count], pos); err != nil {
+	if err := r.prefillQwen4Chunk(ctx, cache.qwen4, b.qwen4, b, block.inputs[:block.count], pos, 0); err != nil {
 		s.abortBlock(cache, b)
 		return err
 	}
@@ -215,7 +215,7 @@ func (r *Runner) prefillQwen4Draft(ctx context.Context, cache *KVCache, b *Decod
 	for first := 0; first < len(tokens); first += qwen4PLEPrefetchSpan {
 		end := min(first+qwen4PLEPrefetchSpan, len(tokens))
 		r.prefetchQwen4Prompt(cache, tokens, first)
-		if err := r.prefillQwen4Chunk(ctx, state, scratch, b, tokens[first:end], first); err != nil {
+		if err := r.prefillQwen4Chunk(ctx, state, scratch, b, tokens[first:end], first, 0); err != nil {
 			state.device.reset()
 			cache.qwen4 = nil
 			return err

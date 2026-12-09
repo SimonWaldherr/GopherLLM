@@ -54,6 +54,7 @@ func matvecQ4KInto(data []byte, x []float32, rows, cols int, out *[]float32, qua
 }
 
 func dotQ4KRowsWithXSums(data []byte, x, xsums []float32, cols, rowBytes, start, end int, out []float32) {
+	start = dotQ4KRowsPaired(data, x, xsums, cols, rowBytes, start, end, out)
 	for r := start; r < end; r++ {
 		off := r * rowBytes
 		out[r] = dotQ4KF32WithXSums(data[off:off+rowBytes], x, xsums, cols)

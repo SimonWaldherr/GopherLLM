@@ -617,9 +617,13 @@ func (l *qwen4Layer) forwardMoE(input []float32, b *DecodeBuffer) {
 }
 
 func (l *qwen4Layer) forwardDelta(c Config, state *Qwen35Cache, s *qwen4Scratch, b *DecodeBuffer) {
-	var qkv, gate []float32
+	var qkv, gate, betaAlpha []float32
 	if l.qkvGate.Cols != 0 {
-		l.qkvGate.MatvecInto(s.mixed, &s.qkvGate)
+		if matvecPackedFP32Q4KQ6K(l.betaAlpha, l.qkvGate, s.mixed, &b.Q4KXSums, &s.betaAlpha, &s.qkvGate) {
+			betaAlpha = s.betaAlpha
+		} else {
+			l.qkvGate.MatvecInto(s.mixed, &s.qkvGate)
+		}
 		cut := len(s.qkvGate) - c.SSMInner
 		qkv, gate = s.qkvGate[:cut], s.qkvGate[cut:]
 	} else {
@@ -627,7 +631,7 @@ func (l *qwen4Layer) forwardDelta(c Config, state *Qwen35Cache, s *qwen4Scratch,
 		l.delta.Gate.MatvecInto(s.mixed, &b.MambaZ)
 		qkv, gate = b.MambaIn, b.MambaZ
 	}
-	l.stepDeltaProjected(c, state, s.mixed, qkv, gate, nil, s, b)
+	l.stepDeltaProjected(c, state, s.mixed, qkv, gate, betaAlpha, s, b)
 	l.delta.Out.MatvecInto(b.MambaY, &b.Proj)
 }
 

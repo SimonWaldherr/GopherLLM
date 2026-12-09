@@ -664,21 +664,24 @@ func sparseMoEForwardSelected(w *SparseMoEWeights, x []float32, buf *DecodeBuffe
 	}
 	out := w.Gate.Output
 	// Every selected expert's gate/up projection reads the same x (unlike the
-	// down projection below, whose input is that expert's own SiLU(gate,up)
-	// output and therefore differs per expert). That shared input lets all K
-	// selected experts' gate+up rows be coalesced into one worker-pool
-	// dispatch instead of paying the fixed dispatch/synchronization cost once
-	// per expert; see expertMatvecGateUpBatchInto. batchedGateUp is decided
-	// once for the whole call (it depends only on weight layout/type, not on
-	// which experts were selected), and on any layout it declines, every
-	// expert falls back to the original per-expert path unchanged.
-	batchedGateUp := expertMatvecGateUpBatchInto(w.Gate, w.Up, selected, x, &buf.Q4KXSums, &buf.Gate, &buf.Up)
-	batchedDown := batchedGateUp && w.Down.Input == out && expertDownBatchReady(w.Down, selected)
+	// down projection, which takes that expert's own SiLU(gate)*up).
+	// A compatible shared expert gets the last row group of both dispatches.
+	var shared *SparseMoEWeights
+	if w.canBatchSharedExpert() && expertDownBatchReadyWithCount(w.Down, selected, len(selected)+1) {
+		shared = w
+	}
+	batchedGateUp := expertMatvecGateUpWithShared(w.Gate, w.Up, selected, shared, x, &buf.Q4KXSums, &buf.Gate, &buf.Up)
+	batchedDown := batchedGateUp && (shared != nil || w.Down.Input == out && expertDownBatchReady(w.Down, selected))
+	experts := len(selected)
+	if batchedDown && shared != nil {
+		experts++
+	}
 	if batchedDown {
-		buf.moeDown.prepare(w.Down, len(selected))
+		buf.moeDown.prepare(w.Down, experts)
 	}
 	ensureLenNoClear(&buf.Hidden, out)
-	if !batchedDown || !sparseMoEActivateBatch(w, buf.Gate, buf.Up, buf.moeDown.hidden) {
+	routedWidth := len(selected) * out
+	if !batchedDown || !sparseMoEActivateBatch(w, buf.Gate[:routedWidth], buf.Up[:routedWidth], buf.moeDown.hidden[:routedWidth]) {
 		for i, choice := range selected {
 			var gateVals, upVals []float32
 			if batchedGateUp {
@@ -704,13 +707,40 @@ func sparseMoEForwardSelected(w *SparseMoEWeights, x []float32, buf *DecodeBuffe
 		}
 	}
 	if batchedDown {
-		expertDownBatchInto(w.Down, selected, &buf.moeDown)
+		var sharedDown *Weight
+		if shared != nil {
+			sharedDown = shared.SharedDown
+			siluMulF32(buf.Gate[routedWidth:], buf.Up[routedWidth:], buf.moeDown.hidden[routedWidth:])
+		}
+		expertDownBatchWithShared(w.Down, selected, sharedDown, &buf.moeDown)
 		for i, choice := range selected {
 			result := buf.moeDown.down[i*w.Down.Output : (i+1)*w.Down.Output]
 			sparseMoEAccumulate(w, choice.Index, routing[i], buf.Proj, result)
 		}
+		if sharedDown != nil {
+			sparseMoEAddShared(w, x, buf.moeDown.down[len(selected)*w.Down.Output:], buf)
+			return
+		}
 	}
 	sparseMoESharedForward(w, x, buf)
+}
+
+func (w *SparseMoEWeights) canBatchSharedExpert() bool {
+	downType := w.Down.Weight.Type
+	return (w.SharedAlways || w.SharedGateIn != nil) && w.Down.Input == w.Gate.Output &&
+		(downType == GGMLTypeQ4_K || downType == GGMLTypeQ6_K) &&
+		samePackedFP32ExpertPlane(w.Gate, w.SharedGate, GGMLTypeQ4_K) &&
+		samePackedFP32ExpertPlane(w.Up, w.SharedUp, GGMLTypeQ4_K) &&
+		samePackedFP32ExpertPlane(w.Down, w.SharedDown, downType)
+}
+
+func samePackedFP32ExpertPlane(routed ExpertWeight, shared *Weight, typ GGMLType) bool {
+	if shared == nil || !shared.canFusePackedFP32(typ) || !routed.Weight.fp32Input || routed.Weight.F32 != nil ||
+		routed.Weight.Type != typ || shared.Rows != routed.Output || shared.Cols != routed.Input {
+		return false
+	}
+	rowBytes, ok := typ.DataSize(shared.Cols)
+	return ok && rowBytes > 0 && shared.Rows <= len(shared.Raw)/rowBytes
 }
 
 func sparseMoEActivate(w *SparseMoEWeights, expert int, gate, up, hidden []float32) {
@@ -774,21 +804,29 @@ func sparseMoESharedForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer)
 		ensureLenNoClear(&buf.Hidden, len(buf.Gate))
 		siluMulF32(buf.Gate, buf.Up, buf.Hidden)
 		w.SharedDown.MatvecInto(buf.Hidden, &buf.MOE)
-		if !w.SharedAlways {
-			w.SharedGateIn.MatvecInto(x, &buf.RouterLogits)
-			if len(buf.RouterLogits) != 1 {
-				panic("shared MoE gate has an invalid shape")
-			}
-			ScaleF32(buf.MOE, nemotronSigmoid(buf.RouterLogits[0]))
-		}
-		addInPlace(buf.Proj[:w.Down.Output], buf.MOE)
+		sparseMoEAddShared(w, x, buf.MOE, buf)
 	}
+}
+
+func sparseMoEAddShared(w *SparseMoEWeights, x, down []float32, buf *DecodeBuffer) {
+	if !w.SharedAlways {
+		w.SharedGateIn.MatvecInto(x, &buf.RouterLogits)
+		if len(buf.RouterLogits) != 1 {
+			panic("shared MoE gate has an invalid shape")
+		}
+		ScaleF32(down, nemotronSigmoid(buf.RouterLogits[0]))
+	}
+	addInPlace(buf.Proj[:w.Down.Output], down)
 }
 
 // Shared experts often have only a few hundred hidden rows. Fuse their CPU
 // projections to share activation quantization and one worker dispatch. Keep
 // accelerated/prepared weights on their original kernels and rounding path.
 func moeSharedGateUpInto(gate, up Weight, x []float32, buf *DecodeBuffer) bool {
+	if gate.canFusePackedFP32(GGMLTypeQ4_K) && up.canFusePackedFP32(GGMLTypeQ4_K) {
+		return matvecQ4K2IntoWithXSums(gate.Raw, gate.Rows, gate.Cols, up.Raw, up.Rows, up.Cols,
+			x, &buf.Q4KXSums, &buf.Gate, &buf.Up, false)
+	}
 	if gate.fp32Input || up.fp32Input || gate.GPU != nil || up.GPU != nil || gate.Prepared != nil || up.Prepared != nil ||
 		metalWeightUsesDirect(gate.Metal) || metalWeightUsesDirect(up.Metal) {
 		return false

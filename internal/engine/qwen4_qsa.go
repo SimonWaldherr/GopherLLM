@@ -76,6 +76,7 @@ func (r *qwen4QSARope) apply(values []float32, headWidth, heads int) {
 // Projection and scoring scratch is shared across layers in one serial pass.
 type qwen4QSAScratch struct {
 	q, k, v, attention           []float32
+	q4Sums                       []float32
 	indexQuery, indexKey, scores []float32
 	frequency                    []float32
 	ropeTheta                    float32
@@ -173,33 +174,48 @@ func (s *qwen4QSAScratch) prepareRope(c qwen4QSAConfig, pos int, pooled bool) *q
 	return r
 }
 
-// qwen4QSAStep consumes the normalized sublayer input from the residual mixer.
-// It appends one text token and produces the sigmoid-gated GQA projection.
-func qwen4QSAStep(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scratch *qwen4QSAScratch, input, output []float32, pos int) error {
-	if pos != cache.next || len(output) != len(input) {
+func qwen4QSAValidateStep(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, input, output, pos int) error {
+	if pos != cache.next || input != output {
 		return fmt.Errorf("Qwen4 attention needs contiguous tokens at position %d and matching input and output widths", cache.next)
 	}
 	if pos == 0 {
 		if err := c.validate(); err != nil {
 			return err
 		}
-		if err := w.validate(c, len(input)); err != nil {
-			return err
-		}
+		return w.validate(c, input)
 	}
+	return nil
+}
+
+// qwen4QSAStep consumes the normalized sublayer input from the residual mixer.
+// It appends one text token and produces the sigmoid-gated GQA projection.
+func qwen4QSAStep(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scratch *qwen4QSAScratch, input, output []float32, pos int) error {
+	if err := qwen4QSAValidateStep(c, w, cache, len(input), len(output), pos); err != nil {
+		return err
+	}
+	if !w.projectQKV(input, scratch) {
+		w.Q.MatvecInto(input, &scratch.q)
+		w.K.MatvecInto(input, &scratch.k)
+		w.V.MatvecInto(input, &scratch.v)
+	}
+	qwen4QSAAttend(c, w, cache, scratch, input, scratch.q, scratch.k, scratch.v, pos)
+	w.O.MatvecInto(scratch.attention, &output)
+	return nil
+}
+
+func (w *qwen4QSALayer) projectQKV(input []float32, s *qwen4QSAScratch) bool {
+	q, k, v := w.Q, w.K, w.V
+	if !q.canFusePackedFP32(GGMLTypeQ4_K) || !k.canFusePackedFP32(GGMLTypeQ4_K) || !v.canFusePackedFP32(GGMLTypeQ6_K) {
+		return false
+	}
+	return matvecQ4K2Q6KIntoWithXSums(q.Raw, q.Rows, q.Cols, k.Raw, k.Rows, k.Cols, v.Raw, v.Rows, v.Cols,
+		input, &s.q4Sums, &s.q, &s.k, &s.v, false)
+}
+
+// A nil query advances the K/V and pooled-key caches without producing a row.
+func qwen4QSAAttend(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scratch *qwen4QSAScratch, input, q, k, v []float32, pos int) {
 	qWidth, kvWidth := c.Heads*c.HeadDim, c.KVHeads*c.HeadDim
-	w.Q.MatvecInto(input, &scratch.q)
-	w.K.MatvecInto(input, &scratch.k)
-	w.V.MatvecInto(input, &scratch.v)
-	q, k, v := scratch.q, scratch.k, scratch.v
-	ensureLenNoClear(&scratch.attention, qWidth)
 	rope := scratch.prepareRope(c, pos, false)
-	for h := range c.Heads {
-		// Q and the sigmoid gate are interleaved by head in the GGUF rows.
-		qdim := q[h*2*c.HeadDim : h*2*c.HeadDim+c.HeadDim]
-		perHeadRMSNormInPlace(qdim, c.HeadDim, 1, w.QNorm, c.RMSEps)
-		rope.apply(qdim, c.HeadDim, 1)
-	}
 	perHeadRMSNormInPlace(k, c.HeadDim, c.KVHeads, w.KNorm, c.RMSEps)
 	rope.apply(k, c.HeadDim, c.KVHeads)
 	if c.CacheF16 {
@@ -211,6 +227,20 @@ func qwen4QSAStep(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scra
 		copy(row[:kvWidth], k)
 		copy(row[kvWidth:], v)
 	}
+	if q == nil {
+		if c.IndexPool != 0 {
+			qwen4QSAAppendIndex(c, w, cache, scratch, input, pos)
+		}
+		cache.next++
+		return
+	}
+	for h := range c.Heads {
+		// Q and the sigmoid gate are interleaved by head in the GGUF rows.
+		qdim := q[h*2*c.HeadDim : h*2*c.HeadDim+c.HeadDim]
+		perHeadRMSNormInPlace(qdim, c.HeadDim, 1, w.QNorm, c.RMSEps)
+		rope.apply(qdim, c.HeadDim, 1)
+	}
+	ensureLenNoClear(&scratch.attention, qWidth)
 	visible := pos + 1
 	scratch.positions = scratch.positions[:0]
 	if c.IndexPool != 0 {
@@ -237,12 +267,10 @@ func qwen4QSAStep(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scra
 		task.runRows(0, c.Heads)
 	}
 	*task = qwen4QSAHeads{}
-	w.O.MatvecInto(scratch.attention, &output)
 	cache.next++
-	return nil
 }
 
-func qwen4QSAIndex(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scratch *qwen4QSAScratch, input []float32, pos int, rope *qwen4QSARope) {
+func qwen4QSAAppendIndex(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scratch *qwen4QSAScratch, input []float32, pos int) {
 	w.IndexK.MatvecInto(input, &scratch.indexKey)
 	ensureLenNoClear(&cache.tail, c.IndexDim)
 	if pos%c.IndexPool == 0 {
@@ -250,14 +278,18 @@ func qwen4QSAIndex(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scr
 	} else {
 		AxpyF32(cache.tail, 1, scratch.indexKey)
 	}
-	complete := (pos + 1) / c.IndexPool
 	if (pos+1)%c.IndexPool == 0 {
-		key := qwen4QSAWriteRow(&cache.indexPages, complete-1, c.IndexDim)
+		key := qwen4QSAWriteRow(&cache.indexPages, pos/c.IndexPool, c.IndexDim)
 		copy(key, cache.tail)
 		ScaleF32(key, 1/float32(c.IndexPool))
 		perHeadRMSNormInPlace(key, c.IndexDim, 1, w.IndexKNorm, c.RMSEps)
 		scratch.prepareRope(c, pos+1-c.IndexPool, true).apply(key, c.IndexDim, 1)
 	}
+}
+
+func qwen4QSAIndex(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scratch *qwen4QSAScratch, input []float32, pos int, rope *qwen4QSARope) {
+	qwen4QSAAppendIndex(c, w, cache, scratch, input, pos)
+	complete := (pos + 1) / c.IndexPool
 	limit := c.IndexTopK / c.IndexPool
 	if complete <= limit {
 		// The indexer retains every visible key while all complete pools fit.

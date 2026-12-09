@@ -12,8 +12,11 @@ type qwen4PrefillScratch struct {
 
 func qwen4PrefillQKVRows(layers []qwen4Layer) (rows int) {
 	for i := range layers {
-		if layers[i].recurrent {
-			rows = max(rows, layers[i].qkvGate.Rows)
+		l := &layers[i]
+		if l.recurrent {
+			rows = max(rows, l.qkvGate.Rows)
+		} else {
+			rows = max(rows, l.qsa.Q.Rows+l.qsa.K.Rows+l.qsa.V.Rows)
 		}
 	}
 	return rows
@@ -36,7 +39,11 @@ func (r *Runner) prefillQwen4(ctx context.Context, cache *KVCache, b *DecodeBuff
 		for pos := 0; pos < len(tokens); pos += qwen4PLEPrefetchSpan {
 			r.prefetchQwen4Prompt(cache, tokens, pos)
 			end := min(len(tokens), pos+qwen4PLEPrefetchSpan)
-			if err := r.prefillQwen4Chunk(ctx, state, scratch, b, tokens[pos:end], pos); err != nil {
+			firstOutput := end - pos
+			if end == len(tokens) {
+				firstOutput--
+			}
+			if err := r.prefillQwen4Chunk(ctx, state, scratch, b, tokens[pos:end], pos, firstOutput); err != nil {
 				// A partial chunk leaves layers at different positions.
 				state.device.reset()
 				cache.qwen4 = nil
@@ -53,7 +60,8 @@ func (r *Runner) prefillQwen4(ctx context.Context, cache *KVCache, b *DecodeBuff
 
 // Layer order batches independent projections and experts while recurrence
 // and attention still advance token by token within each layer.
-func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scratch *qwen4Scratch, b *DecodeBuffer, tokens []uint32, pos int) error {
+// Only residuals starting at firstOutput are consumed after the final layer.
+func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scratch *qwen4Scratch, b *DecodeBuffer, tokens []uint32, pos, firstOutput int) error {
 	c, w := r.config, &r.qwen4
 	n, wide := len(tokens), c.Dim*w.streams
 	metalPrefill := n >= qwen4PrefillMinBatch && r.qwen4MetalPrefillReady()
@@ -74,11 +82,17 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 	defer func() { scratch.residual = residual }()
 	for i := range w.layers {
 		l := &w.layers[i]
+		first := 0
+		if i == len(w.layers)-1 {
+			first = firstOutput
+		}
 		var attention *qwen4QSACache
 		if !l.recurrent {
 			attention = &state.qsa[l.slot]
 		}
 		batchDelta := n >= qwen4PrefillMinBatch && l.recurrent && l.qkvGate.Rows > 0
+		batchQSA := n >= qwen4PrefillMinBatch && !l.recurrent && l.qsa.Q.Rows > 0
+		batchAttention := batchDelta || batchQSA
 		for j, token := range tokens {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -87,8 +101,8 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 			if w.ple.enabled() && i == w.ple.layer {
 				w.ple.step(scratch.residual, token, &state.ple, &scratch.ple, c.RMSNormEps)
 			}
-			if batchDelta {
-				// Reuse the FFN input rows until the recurrent step consumes them.
+			if batchAttention {
+				// Reuse the FFN input rows until attention consumes them.
 				qwen4HCMix(&l.attn, c, w.streams, w.lowRank, scratch)
 				copy(rows[j], scratch.mixed)
 				copy(s.inject[j*w.streams:(j+1)*w.streams], scratch.inject)
@@ -129,43 +143,99 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 				l.stepDeltaProjected(c, state.delta, rows[j], qkvGate[:cut], qkvGate[cut:], betaAlpha[j], scratch, b)
 				// Recurrence has consumed this row. Reuse it for the output
 				// projection's input and reuse the mixer rows for its output.
-				projected[j] = qkvGate[:c.SSMInner:c.SSMInner]
-				copy(projected[j], b.MambaY)
+				if j >= first {
+					projected[j] = qkvGate[:c.SSMInner:c.SSMInner]
+					copy(projected[j], b.MambaY)
+				}
 			}
-			if metalPrefill && r.qwen4MetalPrefillOutput(i, s.qkvGate, width, s.ffn, n) {
+			if first == 0 && metalPrefill && r.qwen4MetalPrefillOutput(i, s.qkvGate, width, s.ffn, n) {
 				s.metalOutputBatches++
-			} else {
-				matvecBatchNoQ8(l.delta.Out, projected, rows)
+			} else if first < n {
+				matvecBatchNoQ8(l.delta.Out, projected[first:], rows[first:])
+			}
+		} else if batchQSA {
+			if err := s.batchQSA(ctx, w.qsa, &l.qsa, attention, &scratch.qsa, rows, pos, first); err != nil {
+				return err
 			}
 		}
-		for j := range tokens {
+		if first == n {
+			continue
+		}
+		for j := first; j < n; j++ {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			scratch.residual = s.residual[j*wide : (j+1)*wide]
 			inject := s.inject[j*w.streams : (j+1)*w.streams]
-			if batchDelta {
+			if batchAttention {
 				qwen4HCScatter(scratch.residual, rows[j], inject)
 			}
 			qwen4HCMix(&l.ffn, c, w.streams, w.lowRank, scratch)
 			copy(rows[j], scratch.mixed)
 			copy(inject, scratch.inject)
 		}
-		batched, err := inklingMetalExpertsPrefill(ctx, l.metalExperts, l.moe, rows, s.ffn, s.result, b)
+		batched, err := inklingMetalExpertsPrefill(ctx, l.metalExperts, l.moe, rows[first:], s.ffn[first*c.Dim:], s.result[first*c.Dim:], b)
 		if err != nil {
 			return err
 		}
-		for j, x := range rows {
+		for j := first; j < n; j++ {
 			output := s.result[j*c.Dim : (j+1)*c.Dim]
 			if !batched {
-				l.forwardMoE(x, b)
+				l.forwardMoE(rows[j], b)
 				output = b.Proj
 			}
 			qwen4HCScatter(s.residual[j*wide:(j+1)*wide], output, s.inject[j*w.streams:(j+1)*w.streams])
 		}
 	}
-	ensureLenNoClear(&residual, wide)
-	copy(residual, s.residual[(n-1)*wide:])
+	if firstOutput < n {
+		ensureLenNoClear(&residual, wide)
+		copy(residual, s.residual[(n-1)*wide:])
+	}
 	state.next += n
+	return nil
+}
+
+func (s *qwen4PrefillScratch) batchQSA(ctx context.Context, c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, scratch *qwen4QSAScratch, rows [][]float32, pos, firstOutput int) error {
+	if err := qwen4QSAValidateStep(c, w, cache, len(rows[0]), len(rows[0]), pos); err != nil {
+		return err
+	}
+	n, q, k, v := len(rows), w.Q.Rows, w.K.Rows, w.V.Rows
+	width := q + k + v
+	ensureLenNoClear(&s.qkvGate, n*width)
+	projected := s.projected[:n]
+	offset := 0
+	for i, matrix := range [3]Weight{w.Q, w.K, w.V} {
+		for j := range rows {
+			start := j*width + offset
+			end := start + matrix.Rows
+			projected[j] = s.qkvGate[start:end:end]
+		}
+		first := 0
+		if i == 0 {
+			first = firstOutput // Discarded rows need K/V and their pooled index keys.
+		}
+		matvecBatchNoQ8(matrix, rows[first:], projected[first:])
+		offset += matrix.Rows
+	}
+	for j, input := range rows {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data := s.qkvGate[j*width : (j+1)*width]
+		query := data[:q]
+		if j < firstOutput {
+			query = nil
+		}
+		qwen4QSAAttend(c, w, cache, scratch, input, query, data[q:q+k], data[q+k:], pos+j)
+		if j < firstOutput {
+			continue
+		}
+		// Q/K/V are dead for this token. Keep the output projection input
+		// in the same slab until the entire causal chunk is complete.
+		attentionWidth := len(scratch.attention)
+		projected[j] = data[:attentionWidth:attentionWidth]
+		copy(projected[j], scratch.attention)
+	}
+	matvecBatchNoQ8(w.O, projected[firstOutput:], rows[firstOutput:])
 	return nil
 }

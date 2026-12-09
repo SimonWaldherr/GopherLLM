@@ -1,5 +1,20 @@
 package engine
 
+// Raw CPU weights can share a worker dispatch without changing precision or
+// bypassing a prepared backend.
+func (w Weight) canFusePackedFP32(typ GGMLType) bool {
+	return w.Type == typ && w.fp32Input && w.Rows > 0 && w.F32 == nil &&
+		w.Prepared == nil && w.Metal == nil && w.GPU == nil && w.LittleBit == nil && w.hadamard == nil
+}
+
+func matvecPackedFP32Q4KQ6K(q4, q6 Weight, x []float32, sums, q4Out, q6Out *[]float32) bool {
+	if !q4.canFusePackedFP32(GGMLTypeQ4_K) || !q6.canFusePackedFP32(GGMLTypeQ6_K) {
+		return false
+	}
+	return matvecQ4K2Q6KIntoWithXSums(q4.Raw, q4.Rows, q4.Cols, nil, 0, q4.Cols, q6.Raw, q6.Rows, q6.Cols,
+		x, sums, q4Out, nil, q6Out, false)
+}
+
 // tryMatvec3Into / tryMatvec2Into route compatible weight groups
 // (Q/K/V projections; FFN gate+up) through fused kernels. Specialized kernels
 // share activation preprocessing and one worker dispatch. They return false,

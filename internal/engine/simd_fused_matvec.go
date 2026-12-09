@@ -46,6 +46,10 @@ func MatvecQ4K2Into(aData []byte, aRows, aCols int, bData []byte, bRows, bCols i
 }
 
 func MatvecQ4K2IntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bRows, bCols int, x []float32, xSums *[]float32, aOut, bOut *[]float32) bool {
+	return matvecQ4K2IntoWithXSums(aData, aRows, aCols, bData, bRows, bCols, x, xSums, aOut, bOut, true)
+}
+
+func matvecQ4K2IntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bRows, bCols int, x []float32, xSums *[]float32, aOut, bOut *[]float32, quantizeInput bool) bool {
 	if aCols <= 0 || aCols != bCols || aCols != len(x) || aCols%256 != 0 {
 		return false
 	}
@@ -62,7 +66,7 @@ func MatvecQ4K2IntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bRows
 	task.q4xs, task.aOut, task.bOut = xs, *aOut, *bOut
 	task.aRows, task.abRows, task.totalRows = aRows, totalRows, totalRows
 	task.cols, task.q4RowBytes = aCols, rowBytes
-	if useQ8Activations.Load() {
+	if quantizeInput && useQ8Activations.Load() {
 		q8, xsc, lease := acquireQ8(x, aCols)
 		task.q8, task.xscale, task.useQ8 = q8, xsc, true
 		parallelRowsTask(totalRows, task)
@@ -76,7 +80,12 @@ func MatvecQ4K2IntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bRows
 }
 
 func MatvecQ4K2Q6KIntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bRows, bCols int, cData []byte, cRows, cCols int, x []float32, q4Sums *[]float32, aOut, bOut, cOut *[]float32) bool {
-	if aCols <= 0 || aCols != bCols || aCols != cCols || aCols != len(x) || aCols%256 != 0 {
+	return matvecQ4K2Q6KIntoWithXSums(aData, aRows, aCols, bData, bRows, bCols, cData, cRows, cCols, x, q4Sums, aOut, bOut, cOut, true)
+}
+
+// A zero-row second Q4_K input lets a Q4_K/Q6_K pair use the same dispatch.
+func matvecQ4K2Q6KIntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bRows, bCols int, cData []byte, cRows, cCols int, x []float32, q4Sums *[]float32, aOut, bOut, cOut *[]float32, quantizeInput bool) bool {
+	if aCols <= 0 || aCols != bCols || aCols != cCols || aCols != len(x) || aCols%256 != 0 || (bRows != 0 && bOut == nil) {
 		return false
 	}
 	q4RowBytes := (aCols / 256) * 144
@@ -85,7 +94,11 @@ func MatvecQ4K2Q6KIntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bR
 		return false
 	}
 	ensureLenNoClear(aOut, aRows)
-	ensureLenNoClear(bOut, bRows)
+	var second []float32
+	if bOut != nil {
+		ensureLenNoClear(bOut, bRows)
+		second = *bOut
+	}
 	ensureLenNoClear(cOut, cRows)
 	q4xs := fillQ4KXSums(x, aCols, q4Sums)
 	q6Scratch := xsumsScratchPool.Get().(*[]float32)
@@ -96,10 +109,10 @@ func MatvecQ4K2Q6KIntoWithXSums(aData []byte, aRows, aCols int, bData []byte, bR
 	task := q4K2Q6KRowsTaskPool.Get().(*q4K2Q6KRowsTask)
 	task.aData, task.bData, task.cData, task.x = aData, bData, cData, x
 	task.q4xs, task.q6xs = q4xs, q6xs
-	task.aOut, task.bOut, task.cOut = *aOut, *bOut, *cOut
+	task.aOut, task.bOut, task.cOut = *aOut, second, *cOut
 	task.aRows, task.abRows, task.totalRows = aRows, abRows, totalRows
 	task.cols, task.q4RowBytes, task.q6RowBytes = aCols, q4RowBytes, q6RowBytes
-	if useQ8Activations.Load() {
+	if quantizeInput && useQ8Activations.Load() {
 		q8, xsc, lease := acquireQ8(x, aCols)
 		task.q8, task.xscale, task.useQ8 = q8, xsc, true
 		parallelRowsTask(totalRows, task)

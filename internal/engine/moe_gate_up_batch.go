@@ -8,6 +8,8 @@ var disableExpertGateUpBatchForTest = newAtomicBool(false)
 type expertGateUpTask struct {
 	gate, up       ExpertWeight
 	selected       []ExpertScore
+	sharedGate     []byte
+	sharedUp       []byte
 	x, sums        []float32
 	gateOut, upOut []float32
 	q8             []int8
@@ -27,6 +29,14 @@ func (t *expertGateUpTask) runRows(start, end int) {
 			w, dst = t.up, t.upOut[j*rows:(j+1)*rows]
 		}
 		lo, hi := max(0, start-segment*rows), min(rows, end-segment*rows)
+		if j == len(t.selected) {
+			raw := t.sharedGate
+			if segment&1 != 0 {
+				raw = t.sharedUp
+			}
+			dotQ4KRowsWithXSums(raw, t.x, t.sums, cols, t.rowBytes, lo, hi, dst)
+			continue
+		}
 		if w.Weight.F32 != nil {
 			plane, _ := w.f32Plane(t.selected[j].Index)
 			for row := lo; row < hi; row++ {
@@ -83,9 +93,17 @@ var expertGateUpTaskPool = sync.Pool{New: func() any { return new(expertGateUpTa
 // Keep the original row kernels and router order; no expert bank is copied.
 // Validate every plane before changing outputs so callers can safely fall back.
 func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, x []float32, q4Sums *[]float32, gateOut, upOut *[]float32) bool {
+	return expertMatvecGateUpWithShared(gate, up, selected, nil, x, q4Sums, gateOut, upOut)
+}
+
+func expertMatvecGateUpWithShared(gate, up ExpertWeight, selected []ExpertScore, shared *SparseMoEWeights, x []float32, q4Sums *[]float32, gateOut, upOut *[]float32) bool {
 	n, cols, rows := len(selected), gate.Input, gate.Output
+	batchSize := n
+	if shared != nil {
+		batchSize++
+	}
 	if disableExpertGateUpBatchForTest.Load() || n == 0 || cols <= 0 || len(x) != cols ||
-		cols != up.Input || rows != up.Output || rows <= 0 || n > int(^uint(0)>>1)/2/rows {
+		cols != up.Input || rows != up.Output || rows <= 0 || batchSize > int(^uint(0)>>1)/2/rows {
 		return false
 	}
 	f32 := gate.Weight.F32 != nil && up.Weight.F32 != nil
@@ -109,10 +127,13 @@ func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, 
 			}
 		}
 	}
-	ensureLenNoClear(gateOut, n*rows)
-	ensureLenNoClear(upOut, n*rows)
+	ensureLenNoClear(gateOut, batchSize*rows)
+	ensureLenNoClear(upOut, batchSize*rows)
 	task := expertGateUpTaskPool.Get().(*expertGateUpTask)
 	task.gate, task.up, task.selected, task.x = gate, up, selected, x
+	if shared != nil {
+		task.sharedGate, task.sharedUp = shared.SharedGate.Raw, shared.SharedUp.Raw
+	}
 	task.gateOut, task.upOut = *gateOut, *upOut
 	var scratch *[]float32
 	var lease q8ScratchLease
@@ -140,7 +161,7 @@ func expertMatvecGateUpBatchInto(gate, up ExpertWeight, selected []ExpertScore, 
 		task.useQ8 = true
 		task.q8, task.scales, lease = acquireQ8Block32(x)
 	}
-	parallelRowsTask(n*2*rows, task)
+	parallelRowsTask(batchSize*2*rows, task)
 	if task.useQ8 {
 		releaseQ8(task.q8, task.scales, lease)
 	}

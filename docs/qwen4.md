@@ -272,7 +272,17 @@ with a logit RMSE below `2e-6` at both positions. The additional projections
 use the existing activation slabs. On a synthetic 16-token Q8_0 output
 projection with the same shape, the median fell from 4.11 to 2.65 ms.
 
-At that same workload, the final GopherLLM Metal build measured 10.05
+CPU prefill also batches the QSA input and output projections. Pooling, index
+selection and attention still advance in token order. On the first sparse
+layer of the IQ4_XS checkpoint, a four-token block took 3.93 → 1.74 ms and
+an eight-token block took 8.97 → 3.59 ms, with eight warm samples per route
+and eight CPU threads. A sixteen-token block uses 576 KiB of the existing
+768 KiB projection slab. A 32-token whole-model replay produced the same
+greedy choices after prefill and on the next step. The largest relative
+logit L2 was approximately `7.5e-7`. Whole-model timings varied with file
+and system load.
+
+At the 48-token workload, the final GopherLLM Metal build measured 10.05
 prefill and 9.18 decode tok/s, with 7.47 GiB peak RSS. The original
 llama.cpp run measured 281.06 and 46.88 tok/s, with 17.79 GiB peak RSS.
 In the final chat smoke test, both GopherLLM backends wrote `Paris` to
@@ -404,3 +414,113 @@ were 8.35 and 9.19 steps/s, respectively, and the sample ranges overlapped.
 Both routes recorded zero warm page-ins or process-attributed disk reads.
 All eight fixed-input greedy predictions matched. The largest relative
 logit L2 difference between CPU and selective Metal was `2.60e-7`.
+
+### Fixed-workload comparison with llama.cpp
+
+The M2 Max used the same Q4_K_M file, 12 prompt IDs, 16 recorded decode
+inputs, eight threads, FP32 KV and an effective context of 256 in both
+engines. Each process ran once before its timed warm repetitions. The
+OS file cache was left in place. GopherLLM used an 8 MiB decoded Engram
+cache. The main llama.cpp CPU run used repacked weight buffers.
+[llama.cpp 1.1.1, commit 1579b0254](https://github.com/ggml-org/llama.cpp/commit/1579b0254)
+
+| CPU run | Warm samples | Prefill tok/s | Decode tok/s | Peak RSS |
+|---|---:|---:|---:|---:|
+| GopherLLM before final-layer trimming | 4 | 10.05 | 8.81 | 6.11 GiB |
+| GopherLLM with final-layer trimming | 4 | 12.97 | 9.84 | 6.07 GiB |
+| llama.cpp with repacking | 2 | 32.58 | 27.14 | 17.43 GiB |
+| llama.cpp without repacking | 4 | 17.41 | 7.62 | 9.50 GiB |
+
+Rates are medians. CPU setup took 0.05–0.06 s in the updated GopherLLM
+processes and 103.14 s with llama.cpp repacking. Setup excludes page faults
+during inference. The GopherLLM warm samples recorded eight page-ins and
+zero process-attributed disk reads. The repacked llama.cpp process had
+zero warm page-ins and read 64 KiB.
+
+The later llama.cpp control disabled extra weight buffer types. With
+concurrent Xcode and simulator activity it took 20.77 s to set up and
+read 26.73 GiB through the first repetition. Its warm decode samples
+ranged from 2.65 to 14.70 tok/s. That host load limits the comparison
+between the two llama.cpp configurations.
+
+Batched Qwen4 prefill computes the final trunk layer's output only for
+the last prompt token. It advances every token's KV and pooled keys or
+recurrent state, and keeps every output row for NextN. The change follows
+the same dependency as the reference graph's final-layer row selection.
+[llama.cpp Qwen4 graph](https://github.com/ggml-org/llama.cpp/blob/1579b0254/src/models/qwen4exp.cpp#L535-L555)
+
+Both GopherLLM builds agreed on all 17 greedy predictions. They agreed
+with llama.cpp on 13 of 17 with repacking and 14 of 17 with repacking
+disabled. In a separate 24-token prefill test, the untrimmed and trimmed
+medians were 2.08 s and 2.32 s with overlapping ranges. The final prompt
+logits and first decode logits matched exactly.
+
+The selective Metal comparison used `output.weight` on the GPU and kept
+the trunk on the CPU in both engines. Repacking was disabled in llama.cpp.
+With the same inputs and concurrent background activity, four warm
+samples per engine produced these medians.
+
+| Vocabulary projection on Metal | Prefill tok/s | Decode tok/s | Peak RSS |
+|---|---:|---:|---:|
+| GopherLLM with final-layer trimming | 5.40 | 4.14 | 5.68 GiB |
+| llama.cpp | 13.68 | 7.47 | 10.09 GiB |
+
+Warm decode ranged from 3.39 to 5.76 tok/s in GopherLLM and from 1.32
+to 12.36 in llama.cpp. The processes recorded 13 and 7,321 warm page-ins,
+respectively, and read 0.23 and 115.11 MiB. The two engines agreed on
+14 of 17 predictions.
+
+### Grouped CPU projections
+
+The llama.cpp CPU run reported a 19.48 GiB buffer for repacked weights.
+Its ARM kernel groups multiple output rows and reuses Q8_K activations.
+The benchmark measures the layout and integer kernels together.
+[llama.cpp packing and activation preparation](https://github.com/ggml-org/llama.cpp/blob/1579b0254/ggml/src/ggml-cpu/repack.cpp#L4280-L4343)
+
+GopherLLM groups compatible FP32-input projections for the shared
+expert's gate and up, QSA's query, key and value, and DeltaNet's
+QKV/gate and beta/alpha. Each group uses one worker dispatch on the
+original mapped bytes. The existing per-row kernels keep their
+activation precision and reduction order.
+
+In a separate A/B on the same workload, median CPU decode increased
+from 9.68 to 10.00 tok/s over six warm samples per build. Both builds
+peaked at 6.08 GiB RSS and agreed on all 17 greedy predictions. The
+median projection times for DeltaNet, QSA and the shared expert's
+gate/up fell from 533 to 511 µs, 538 to 431 µs and 135 to 81 µs,
+respectively, with exactly matching outputs.
+
+### Shared expert dispatch and ARM64 Q4_K rows
+
+The Q4_K_M checkpoint has eight routed experts per token and one shared
+expert. All 40 trunk layers can schedule the shared expert in the same
+gate/up and down dispatches as the routed experts. The router's
+accumulation order and the final shared-gate scaling and addition are
+preserved. The extra slot uses about 14 KiB of scratch with these tensor
+dimensions. The worker tasks use the original mapped weight bytes.
+
+With the MoE stage measured on representative layers from the GGUF,
+median time fell from 722 to 653 µs with Q4_K down weights and from
+753 to 654 µs with Q6_K down weights. The grouped outputs exactly
+matched the separately dispatched outputs for both layers.
+
+The ARM64 FP32 kernel loads each activation group once for two mapped
+Q4_K rows. Each row accumulates its terms in the same order as the
+single-row kernel. Odd ranges finish with the single-row kernel.
+In an isolated 256-row test, median time went from 77 to 57 µs at
+2,048 input columns and from 317 to 224 µs at 8,192 columns.
+
+The same M2 Max ran the 12+16 workload with baseline, shared dispatch,
+and shared dispatch plus the ARM64 kernel, then in reverse order.
+The table gives medians over six warm samples per build.
+
+| CPU build | Prefill tok/s | Decode tok/s | Decode range | Peak RSS |
+|---|---:|---:|---:|---:|
+| Before both changes | 12.83 | 10.03 | 9.82–10.09 | 6.08 GiB |
+| Shared expert dispatch | 13.35 | 10.33 | 10.16–10.39 | 6.07 GiB |
+| Shared expert dispatch and ARM64 row pairs | 14.59 | 11.77 | 11.55–11.84 | 6.07 GiB |
+
+All builds agreed on all 17 greedy predictions. The baseline recorded
+22 warm process page-ins and 0.28 MiB of process-attributed reads,
+compared with 15 page-ins and 0.02 MiB for the combined build. The OS
+file cache was left in place.

@@ -28,8 +28,11 @@ func (s *moeDownBatchScratch) prepare(w ExpertWeight, n int) {
 }
 
 func expertDownBatchReady(w ExpertWeight, selected []ExpertScore) bool {
-	n := len(selected)
-	if disableExpertDownBatch.Load() || n < 2 || n > moeDownBatchMaxExperts || w.Input <= 0 || w.Output <= 0 {
+	return expertDownBatchReadyWithCount(w, selected, len(selected))
+}
+
+func expertDownBatchReadyWithCount(w ExpertWeight, selected []ExpertScore, n int) bool {
+	if disableExpertDownBatch.Load() || len(selected) < 2 || n > moeDownBatchMaxExperts || w.Input <= 0 || w.Output <= 0 {
 		return false
 	}
 	limit := moeDownBatchScratchBytes / (4 * n)
@@ -66,6 +69,7 @@ func expertDownBatchReady(w ExpertWeight, selected []ExpertScore) bool {
 type expertDownTask struct {
 	w           ExpertWeight
 	selected    []ExpertScore
+	shared      *Weight
 	x, out      []float32
 	sums        []float32
 	rowBytes    int
@@ -78,18 +82,22 @@ type expertDownTask struct {
 
 func (t *expertDownTask) runRows(start, end int) {
 	cols, rows := t.w.Input, t.w.Output
-	for j := start / rows; j < len(t.selected) && j*rows < end; j++ {
+	for j := start / rows; j*rows < end; j++ {
 		lo, hi := max(start-j*rows, 0), min(end-j*rows, rows)
 		x := t.x[j*cols : (j+1)*cols]
 		out := t.out[j*rows : (j+1)*rows]
-		if t.w.Weight.F32 != nil {
+		var plane Weight
+		if j == len(t.selected) {
+			plane = *t.shared
+		} else if t.w.Weight.F32 != nil {
 			plane, _ := t.w.f32Plane(t.selected[j].Index)
 			for row := lo; row < hi; row++ {
 				out[row] = DotF32(plane[row*cols:(row+1)*cols], x)
 			}
 			continue
+		} else {
+			plane, _ = expertPlaneWeight(t.w, t.selected[j].Index)
 		}
-		plane, _ := expertPlaneWeight(t.w, t.selected[j].Index)
 		sums := t.sums[j*t.sumWidth : (j+1)*t.sumWidth]
 		if t.useQ8 {
 			blocks := cols / t.q8BlockSize
@@ -147,10 +155,17 @@ var expertDownTaskPool = sync.Pool{New: func() any { return new(expertDownTask) 
 // order. Each row uses the existing scalar/SIMD dot, including the same Q8
 // quantization and offset sums as expertMatvecInto.
 func expertDownBatchInto(w ExpertWeight, selected []ExpertScore, scratch *moeDownBatchScratch) {
+	expertDownBatchWithShared(w, selected, nil, scratch)
+}
+
+func expertDownBatchWithShared(w ExpertWeight, selected []ExpertScore, shared *Weight, scratch *moeDownBatchScratch) {
 	n, cols := len(selected), w.Input
+	if shared != nil {
+		n++
+	}
 	ensureLenNoClear(&scratch.down, n*w.Output)
 	task := expertDownTaskPool.Get().(*expertDownTask)
-	task.w, task.selected = w, selected
+	task.w, task.selected, task.shared = w, selected, shared
 	task.x, task.out = scratch.hidden[:n*cols], scratch.down
 	var lease q8ScratchLease
 	if w.Weight.F32 == nil {

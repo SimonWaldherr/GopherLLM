@@ -74,7 +74,7 @@ done:
 // QGROUP dot-multiplies one register of 16 quantized byte values (Vq)
 // against 16 sequential floats streamed from R1, accumulating into the
 // float accumulators Va and Vb. Temps: V22-V29.
-#define QGROUP(Vq, Va, Vb) \
+#define QGROUP_CONVERT(Vq) \
 	VUXTL  Vq.B8, V22.H8     \
 	VUXTL2 Vq.B16, V23.H8    \
 	VUXTL  V22.H4, V24.S4    \
@@ -84,7 +84,10 @@ done:
 	WORD   $0x6E21DB18       \ // ucvtf v24.4s, v24.4s
 	WORD   $0x6E21DB39       \ // ucvtf v25.4s, v25.4s
 	WORD   $0x6E21DB5A       \ // ucvtf v26.4s, v26.4s
-	WORD   $0x6E21DB7B       \ // ucvtf v27.4s, v27.4s
+	WORD   $0x6E21DB7B          // ucvtf v27.4s, v27.4s
+
+#define QGROUP(Vq, Va, Vb) \
+	QGROUP_CONVERT(Vq) \
 	VLD1.P 32(R1), [V22.S4, V23.S4] \
 	VLD1.P 32(R1), [V28.S4, V29.S4] \
 	VFMLA  V22.S4, V24.S4, Va.S4    \
@@ -128,6 +131,70 @@ q4k_step:
 	ADD   $8, R2
 	SUB   $1, R3, R3
 	CBNZ  R3, q4k_step
+	RET
+
+#define Q4_PAIR_MUL(Vq, Va, Vb) \
+	QGROUP_CONVERT(Vq) \
+	VFMLA V4.S4, V24.S4, Va.S4 \
+	VFMLA V5.S4, V25.S4, Vb.S4 \
+	VFMLA V6.S4, V26.S4, Va.S4 \
+	VFMLA V7.S4, V27.S4, Vb.S4
+
+// Compute the same eight sub-block dots for two rows. Each 16-float
+// activation group is loaded once and used by both rows' own accumulators.
+TEXT ·q4kQDots8Pair(SB), NOSPLIT|NOFRAME, $0-40
+	MOVD a+0(FP), R0
+	MOVD b+8(FP), R1
+	MOVD x+16(FP), R2
+	MOVD da+24(FP), R3
+	MOVD db+32(FP), R4
+	MOVD $4, R5
+	VMOVI $15, V31.B16
+q4_pair_step:
+	VLD1.P 32(R0), [V12.B16, V13.B16]
+	VLD1.P 32(R1), [V16.B16, V17.B16]
+	VUSHR $4, V12.B16, V14.B16
+	VUSHR $4, V13.B16, V15.B16
+	VUSHR $4, V16.B16, V18.B16
+	VUSHR $4, V17.B16, V19.B16
+	VAND V31.B16, V12.B16, V12.B16
+	VAND V31.B16, V13.B16, V13.B16
+	VAND V31.B16, V16.B16, V16.B16
+	VAND V31.B16, V17.B16, V17.B16
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VLD1.P 64(R2), [V4.S4, V5.S4, V6.S4, V7.S4]
+	Q4_PAIR_MUL(V12,V0,V1)
+	Q4_PAIR_MUL(V16,V8,V9)
+	VLD1.P 64(R2), [V4.S4, V5.S4, V6.S4, V7.S4]
+	Q4_PAIR_MUL(V13,V0,V1)
+	Q4_PAIR_MUL(V17,V8,V9)
+	VLD1.P 64(R2), [V4.S4, V5.S4, V6.S4, V7.S4]
+	Q4_PAIR_MUL(V14,V2,V3)
+	Q4_PAIR_MUL(V18,V10,V11)
+	VLD1.P 64(R2), [V4.S4, V5.S4, V6.S4, V7.S4]
+	Q4_PAIR_MUL(V15,V2,V3)
+	Q4_PAIR_MUL(V19,V10,V11)
+	WORD $0x4E21D400 // fadd v0.4s, v0.4s, v1.4s
+	WORD $0x4E23D442 // fadd v2.4s, v2.4s, v3.4s
+	WORD $0x6E22D400 // faddp v0.4s, v0.4s, v2.4s
+	WORD $0x6E20D400 // faddp v0.4s, v0.4s, v0.4s
+	WORD $0x4E29D508 // fadd v8.4s, v8.4s, v9.4s
+	WORD $0x4E2BD54A // fadd v10.4s, v10.4s, v11.4s
+	WORD $0x6E2AD508 // faddp v8.4s, v8.4s, v10.4s
+	WORD $0x6E28D508 // faddp v8.4s, v8.4s, v8.4s
+	FMOVD F0, (R3)
+	FMOVD F8, (R4)
+	ADD $8, R3
+	ADD $8, R4
+	SUB $1, R5, R5
+	CBNZ R5, q4_pair_step
 	RET
 
 // Eight FP32 dots for a Q5_K block. qh holds the high bit for all eight

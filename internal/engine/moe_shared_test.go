@@ -63,6 +63,56 @@ func TestMoESharedFusionPreservesPreparedPath(t *testing.T) {
 	}
 }
 
+func TestMoESharedExpertMatchesSeparateDispatch(t *testing.T) {
+	setPerformanceThreads(t, 3)
+	enableExpertDownBatchForTest(t)
+	const dim, width, experts = 512, 256, 4
+	selected := []ExpertScore{{Index: 2}, {Index: 0}, {Index: 3}}
+	routing := []float32{0.51, 0.32, 0.17}
+	x := randomExpertInput(dim, 41400)
+	weight := func(typ GGMLType, input, output, count int, seed int64) ExpertWeight {
+		w := quantExpertWeightForTest(typ, input, output, count, seed)
+		w.Weight.fp32Input = true
+		return w
+	}
+	for _, downType := range []GGMLType{GGMLTypeQ4_K, GGMLTypeQ6_K} {
+		for _, gated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/gated=%t", downType, gated), func(t *testing.T) {
+				gate := weight(GGMLTypeQ4_K, dim, width, 1, 41401).Weight
+				up := weight(GGMLTypeQ4_K, dim, width, 1, 41402).Weight
+				down := weight(downType, width, dim, 1, 41403).Weight
+				w := &SparseMoEWeights{
+					Gate:       weight(GGMLTypeQ4_K, dim, width, experts, 41404),
+					Up:         weight(GGMLTypeQ4_K, dim, width, experts, 41405),
+					Down:       weight(downType, width, dim, experts, 41406),
+					SharedGate: &gate, SharedUp: &up, SharedDown: &down,
+					SharedAlways: !gated, Scale: 0.9,
+				}
+				if gated {
+					w.SharedGateIn = &Weight{F32: randomExpertInput(dim, 41407)}
+					w.GateUpScale = []float32{1, 0.9, 0.8, 0.7}
+				}
+				got, want := new(DecodeBuffer), new(DecodeBuffer)
+				withQ8Activations(true, func() {
+					sparseMoEForwardSelected(w, x, got, selected, routing)
+					routed := *w
+					routed.SharedGateIn, routed.SharedGate, routed.SharedUp, routed.SharedDown = nil, nil, nil, nil
+					sparseMoEForwardSelected(&routed, x, want, selected, routing)
+					serialMoESharedForward(w, x, want)
+				})
+				if len(got.moeDown.down) != (len(selected)+1)*dim {
+					t.Fatal("shared expert did not join the routed down dispatch")
+				}
+				for i, v := range want.Proj {
+					if math.Float32bits(got.Proj[i]) != math.Float32bits(v) {
+						t.Fatalf("output %d differs: %g vs %g", i, got.Proj[i], v)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestMoEConfiguredSharedParity(t *testing.T) {
 	r := loadMoEPerformanceModel(t)
 	if r.kind != loadedQwen35 {

@@ -13,8 +13,12 @@ func TestQwen4PrefillBatchesFusedGDN(t *testing.T) {
 		split          bool
 		splitBetaAlpha bool
 		wantBatch      bool
+		lastRecurrent  bool
+		cacheF16       bool
 	}{
 		{name: "multi-chunk with short tail", length: 33, wantBatch: true},
+		{name: "final layer is recurrent", length: 32, wantBatch: true, lastRecurrent: true},
+		{name: "final attention layer with FP16 KV", length: 32, wantBatch: true, cacheF16: true},
 		{name: "short prompt", length: 3},
 		{name: "split projection in chunked prefill", length: 20, split: true},
 		{name: "split beta and alpha with batched QKV", length: 20, splitBetaAlpha: true, wantBatch: true},
@@ -26,7 +30,13 @@ func TestQwen4PrefillBatchesFusedGDN(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = r.Close() })
-			l := &r.qwen4.layers[0]
+			r.qwen4.qsa.CacheF16 = tc.cacheF16
+			recurrentLayer := 0
+			if tc.lastRecurrent {
+				r.qwen4.layers[0], r.qwen4.layers[1] = r.qwen4.layers[1], r.qwen4.layers[0]
+				recurrentLayer = 1
+			}
+			l := &r.qwen4.layers[recurrentLayer]
 			fused := l.qkvGate
 			if tc.split {
 				cut := fused.Rows - r.config.SSMInner
@@ -47,7 +57,7 @@ func TestQwen4PrefillBatchesFusedGDN(t *testing.T) {
 			// state and dilated convolution must span the same prompt chunks.
 			p := &r.qwen4.ple
 			*p = qwen4PLEWeights{
-				layer: 0, modelDim: c.Dim, streams: r.qwen4.streams,
+				layer: recurrentLayer, modelDim: c.Dim, streams: r.qwen4.streams,
 				headsPerNGram: 2, rowDim: 2, rowBytes: 2, kernel: 2,
 				eos: 6, multipliers: []uint64{3, 5},
 				heads: []qwen4PLEHead{{size: 3}, {offset: 3, size: 5}},
@@ -87,13 +97,17 @@ func TestQwen4PrefillBatchesFusedGDN(t *testing.T) {
 				}
 			}
 			compare("prefill")
-			batchFloats := cap(gotBuf.qwen4.prefill.qkvGate)
-			if tc.wantBatch {
-				if wantFloats := qwen4PLEPrefetchSpan * fused.Rows; batchFloats != wantFloats {
-					t.Fatalf("batch scratch holds %d floats, want the bounded %d", batchFloats, wantFloats)
+			var wantFloats int
+			if tc.length >= qwen4PrefillMinBatch {
+				qsa := &r.qwen4.layers[1-recurrentLayer].qsa
+				wantRows := qsa.Q.Rows + qsa.K.Rows + qsa.V.Rows
+				if tc.wantBatch {
+					wantRows = max(wantRows, fused.Rows)
 				}
-			} else if batchFloats != 0 {
-				t.Fatalf("scalar path allocated %d batch floats", batchFloats)
+				wantFloats = min(tc.length, qwen4PLEPrefetchSpan) * wantRows
+			}
+			if batchFloats := cap(gotBuf.qwen4.prefill.qkvGate); batchFloats != wantFloats {
+				t.Fatalf("batch scratch holds %d floats, want the bounded %d", batchFloats, wantFloats)
 			}
 			r.forwardTokenInto(wantCache, wantBuf, 5, len(prompt), &want)
 			r.forwardTokenInto(gotCache, gotBuf, 5, len(prompt), &got)

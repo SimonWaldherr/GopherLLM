@@ -3,6 +3,7 @@ package engine
 import (
 	"math"
 	"math/rand"
+	"slices"
 	"testing"
 )
 
@@ -138,4 +139,47 @@ func requireMatvecOutputsClose(t *testing.T, name string, got, want []float32) {
 			t.Fatalf("%s[%d] = %v, want %v", name, i, got[i], want[i])
 		}
 	}
+}
+
+func TestPackedFP32ProjectionFusion(t *testing.T) {
+	setPerformanceThreads(t, 3)
+	const cols = 512
+	packed := func(kind GGMLType, rows int, seed int64) Weight {
+		w := quantExpertWeightForTest(kind, cols, rows, 1, seed).Weight
+		w.fp32Input = true
+		return w
+	}
+	q := packed(GGMLTypeQ4_K, 193, 81)
+	k := packed(GGMLTypeQ4_K, 65, 82)
+	v := packed(GGMLTypeQ6_K, 65, 83)
+	x := randomExpertInput(cols, 84)
+	withQ8Activations(true, func() {
+		layer := qwen4QSALayer{Q: q, K: k, V: v}
+		var scratch qwen4QSAScratch
+		if !layer.projectQKV(x, &scratch) {
+			t.Fatal("mixed FP32 QKV projections did not fuse")
+		}
+		var buf DecodeBuffer
+		if !moeSharedGateUpInto(q, k, x, &buf) {
+			t.Fatal("shared FP32 expert projections did not fuse")
+		}
+		for i, w := range [3]Weight{q, k, v} {
+			got := [3][]float32{scratch.q, scratch.k, scratch.v}[i]
+			if !slices.Equal(got, w.Matvec(x)) {
+				t.Fatalf("QKV projection %d differs from its single-matrix kernel", i)
+			}
+		}
+		if !slices.Equal(buf.Gate, scratch.q) || !slices.Equal(buf.Up, scratch.k) {
+			t.Fatal("shared expert projections differ from their single-matrix kernels")
+		}
+		var betaAlpha, qkvGate []float32
+		if !matvecPackedFP32Q4KQ6K(k, v, x, &buf.Q4KXSums, &betaAlpha, &qkvGate) ||
+			!slices.Equal(betaAlpha, scratch.k) || !slices.Equal(qkvGate, scratch.v) {
+			t.Fatal("recurrent projections differ from their single-matrix kernels")
+		}
+		layer.V.fp32Input = false
+		if layer.projectQKV(x, &scratch) {
+			t.Fatal("QKV fusion accepted mixed activation precision")
+		}
+	})
 }
