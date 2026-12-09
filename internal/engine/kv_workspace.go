@@ -8,8 +8,9 @@ package engine
 // snapshot and preserving the GPU no-readback win across an identical prompt.
 // Qwen35 additionally needs its DeltaNet state to resume the prefix. A chat
 // boundary borrows the unchanged live state; independent checkpoints remain
-// valid for callers that explicitly captured one. Runner.genLock protects the
-// whole structure and invalidates the boundary before that live state changes.
+// valid for callers that explicitly captured one. Qwen4 can reuse an identical
+// prompt while its CPU state is still at that boundary. Runner.genLock protects
+// the whole structure and invalidates the boundary before live state changes.
 type prefixCacheState struct {
 	cache                     *KVCache
 	tokens                    []uint32
@@ -225,7 +226,7 @@ func (r *Runner) prefixCacheSupportedWithMTP(cache *KVCache, useMTP bool) bool {
 	}
 	// Nemotron-H's recurrent state has no prefix snapshot yet. Reusing only
 	// its attention K/V rows (or none at all for pure Mamba2) would be wrong.
-	return r.kind != loadedNemotronH && r.kind != loadedMamba2 && r.kind != loadedInkling && r.kind != loadedQwen4
+	return r.kind != loadedNemotronH && r.kind != loadedMamba2 && r.kind != loadedInkling
 }
 
 // prefixReuse returns the exact number of resident KV positions that match.
@@ -243,6 +244,13 @@ func (r *Runner) prefixReuseWithMTP(cache *KVCache, tokens []uint32, useMTP bool
 	matched := min(sharedTokenPrefix(tokens, state.tokens), cache.MaxLen)
 	if matched == 0 {
 		return 0
+	}
+	if r.kind == loadedQwen4 {
+		// The CPU state is a complete prompt boundary. Reuse it only for
+		// identical prompts, never for a partial match or after CPU decode.
+		if matched != len(tokens) || matched != len(state.tokens) || cache.qwen4 == nil || cache.qwen4.next != matched {
+			return 0
+		}
 	}
 	if r.kind == loadedQwen35 {
 		// One recurrent boundary represents the complete resident
@@ -299,6 +307,9 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 			r.workspaceBuf = new(DecodeBuffer)
 		}
 		r.workspaceCache.MaxLen = cacheLen
+		if !preservePrefix {
+			r.clearPrefixCache()
+		}
 		return r.workspaceCache, r.workspaceBuf
 	}
 	useMTP := len(enableMTP) > 0 && enableMTP[0] && r.kind == loadedQwen35 && r.qwen35.MTP != nil

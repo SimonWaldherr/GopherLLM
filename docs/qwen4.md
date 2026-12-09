@@ -319,6 +319,21 @@ routed and shared FFN, and vocabulary projection. The Engram table stays
 on the host. Under memory pressure, and for longer contexts or NextN,
 the next request releases any retained Metal state and uses CPU decoding.
 
+An identical text prompt can skip prefill when the previous request left the
+CPU recurrence at its prompt boundary, as resident Metal decoding does. The
+runner reuses the live CPU state and restores Metal from it before decoding.
+It retains no second recurrent checkpoint. NextN requests and partial prompt
+matches run prefill normally.
+
+On the 32 GiB M2 Max with the UD-IQ4_XS checkpoint, a 33-token prompt and
+16-token greedy continuation ran with eight threads, FP32 KV and forced
+resident Metal. The control cleared prompt metadata before each request.
+Across three warm measurements per route in one runner, median time to
+first token fell from 8.46 to 0.84 s and median request time from 8.84 to
+1.19 s. The replay reused all 33 prompt tokens and produced the same token
+IDs and streamed text. All 15 decode forwards per request ran on Metal.
+The two decode-rate ranges overlapped.
+
 ```sh
 bin/gopherllm-metal "$model" --auto --threads 8 \
   --temp 0 --max-tokens 64 --prompt 'Which city is the capital of France?'

@@ -244,11 +244,10 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	// out of prefix-cache reuse entirely rather than risk that — image
 	// prefill already dominates a multimodal turn's cost far more than
 	// prefix-cache reuse would save.
-	cacheEligible := len(imageEmbeds) == 0 && r.prefixCacheSupportedWithMTP(cache, mtpDraftTokens > 0)
-	// A grown Qwen workspace can still be retained for the current request
-	// while exceeding the stricter K/V-plus-recurrence prefix budget. Invalidate
-	// its old prefix metadata immediately when that boundary cannot be reused.
-	if !cacheEligible && r.kind == loadedQwen35 && r.prefixCache.cache == cache {
+	cacheEligible := len(imageEmbeds) == 0 && qwen4DraftTokens == 0 && r.prefixCacheSupportedWithMTP(cache, mtpDraftTokens > 0)
+	// An ineligible Qwen request can still modify the retained recurrent
+	// state. Retire its old prefix metadata before it writes into that state.
+	if !cacheEligible && (r.kind == loadedQwen35 || r.kind == loadedQwen4) && r.prefixCache.cache == cache {
 		r.clearPrefixCache()
 	}
 	// A multimodal request overwrites the reusable workspace with image-derived
@@ -330,13 +329,22 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 			promptHasGreedyToken = true
 		} else {
 			prefillOffset = max(0, len(tokens)-1)
-			if r.kind == loadedQwen35 {
-				// A cached greedy token cannot supply stochastic logits. Unlike
+			if r.kind == loadedQwen35 || r.kind == loadedQwen4 {
+				// A cached greedy token cannot support changed sampling. Unlike
 				// attention-only K/V, DeltaNet cannot rewind by one position.
 				prefillOffset = 0
 			}
 			cacheInfo.Hit = prefillOffset > 0
 			cacheInfo.ReusedTokens = prefillOffset
+		}
+	}
+	if r.kind == loadedQwen4 && prefillOffset == len(tokens) {
+		// Decode can leave newer positions on the GPU. Rewind it so the
+		// next submission starts from the retained CPU prompt state.
+		if cache.qwen4DeviceDisabled {
+			cache.qwen4.device.reset()
+		} else {
+			cache.qwen4.device.rewind()
 		}
 	}
 	if r.kind == loadedQwen35 && prefillOffset == 0 {
@@ -371,6 +379,13 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		if len(residentTokens) == 0 {
 			r.clearPrefixCache()
 			return
+		}
+		if r.kind == loadedQwen4 {
+			if !prefillComplete || cache.qwen4 == nil || cache.qwen4.next != len(tokens) {
+				return
+			}
+			// With resident decode, only Metal advanced past the prompt.
+			residentTokens = residentTokens[:len(tokens)]
 		}
 		var qwen35Boundary *Qwen35Cache
 		var qwen35MTP []float32
@@ -493,7 +508,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	if r.kind == loadedQwen4 && options.MaxTokens > 1 && ctx.Err() == nil && (!haveInitialNextToken || !stopToken(initialNextToken)) {
 		r.prepareQwen4GPUDecode(cache)
 	}
-	if cacheEligible {
+	if cacheEligible && (r.kind != loadedQwen4 || !promptHasGreedyToken) {
 		ensureLenNoClear(&promptLogits, len(logits))
 		copy(promptLogits, logits)
 	}

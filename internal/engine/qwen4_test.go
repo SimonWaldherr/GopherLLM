@@ -77,6 +77,52 @@ func TestQwen4NativeGenerationAndNextN(t *testing.T) {
 	}
 }
 
+func TestQwen4ReusesExactPromptBoundary(t *testing.T) {
+	r, err := RunnerFromGGUFBytes(tinyQwen4GGUF(t, 6))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	opts := DefaultGenerationOptions()
+	opts.MaxTokens, opts.Sampler.Temperature, opts.Sampler.RepeatPenalty = 1, 0, 1
+	complete := func(prompt string, reuse bool) GenerationResult {
+		t.Helper()
+		res, err := r.Complete(prompt, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if reuse {
+			want = res.Stats.PromptTokens
+		}
+		if res.PromptCache == nil || res.PromptCache.Hit != reuse || res.PromptCache.ReusedTokens != want {
+			t.Fatalf("prompt %q cache = %+v, want %d reused tokens", prompt, res.PromptCache, want)
+		}
+		return res
+	}
+	const prompt = "hello"
+	cold := complete(prompt, false)
+	if warm := complete(prompt, true); warm.Text != cold.Text || warm.FinishReason != cold.FinishReason {
+		t.Fatal("an identical prompt changed its continuation")
+	}
+	complete(prompt+" world", false)
+	complete(prompt, false)
+	opts.Sampler.RepeatPenalty = 1.1
+	complete(prompt, false) // The old greedy prediction used another penalty.
+	complete(prompt, true)  // The new boundary can serve this sampler.
+
+	cache, buf := r.workspaceCache, r.workspaceBuf
+	r.forwardQwen4Body(cache, buf, 3, cache.qwen4.next)
+	complete(prompt, false)
+	opts.MTPDraftTokens = 1
+	complete(prompt, false)
+	opts.MTPDraftTokens = 0
+	complete(prompt, false)
+	complete(prompt, true)
+	r.ClearConversationCache()
+	complete(prompt, false)
+}
+
 func TestQwen4ContextBudgetFitsPublishedLayout(t *testing.T) {
 	cfg := Config{MaxSeqLen: 1 << 20, SSMHeads: 32, SSMState: 128, SSMGroups: 16, SSMInner: 4096, SSMConv: 4, KVDim: 512}
 	w := qwen4Weights{
