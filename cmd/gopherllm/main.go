@@ -60,6 +60,7 @@ func printUsage(name string) {
 	fmt.Fprintln(os.Stderr, "  --hf-offline             Use complete Hugging Face cache entries only; never make a network request")
 	fmt.Fprintln(os.Stderr, "  --privacy                Print the local-first privacy and network-use report, then exit")
 	fmt.Fprintln(os.Stderr, "  --prompt <text>           Input prompt (interactive if omitted)")
+	fmt.Fprintln(os.Stderr, "  --raw-prompt              Continue plain text without a chat template")
 	fmt.Fprintln(os.Stderr, "  --repl                    Start an interactive REPL session")
 	fmt.Fprintln(os.Stderr, "  --serve [addr]            Start the HTTP API server (default: 127.0.0.1:8080, this machine only)")
 	fmt.Fprintln(os.Stderr, "                            A non-loopback address is allowed and prints what it exposes")
@@ -151,6 +152,7 @@ type cliConfig struct {
 	modelDir                                                                       string
 	preset                                                                         string
 	prompt                                                                         string
+	rawPrompt                                                                      bool
 	options                                                                        gopherllm.GenerationOptions
 	threads                                                                        int
 	threadsSet                                                                     bool
@@ -303,6 +305,10 @@ func run() error {
 	}
 	if err := cfg.options.Validate(); err != nil {
 		return err
+	}
+	if cfg.rawPrompt && (cfg.serveAddr != "" || cfg.repl || cfg.embed || cfg.kernelBench ||
+		cfg.imagePath != "" || cfg.skillsDir != "" || cfg.prompt == "" && !cfg.bench) {
+		return fmt.Errorf("--raw-prompt requires a plain text --prompt or --bench")
 	}
 	if cfg.deploymentMode == server.DeploymentManaged {
 		adminToken, err := resolveAdminToken(cfg)
@@ -566,6 +572,20 @@ func run() error {
 	}
 	if cfg.kernelBench {
 		return gopherllm.RunKernelBench(runner, modelPath, cfg.kernelBenchRuns, cfg.kernelBenchLayer, cfg.kernelBenchJSON)
+	}
+	if cfg.rawPrompt {
+		if cfg.timeout > 0 {
+			var cancel context.CancelFunc
+			commandCtx, cancel = context.WithTimeout(commandCtx, cfg.timeout)
+			defer cancel()
+		}
+		result, err := runner.CompleteStream(cfg.prompt, cfg.options.WithContext(commandCtx), func(text string) { fmt.Print(text) })
+		if err != nil {
+			return err
+		}
+		fmt.Println()
+		printStats(result.Stats)
+		return nil
 	}
 	skills, err := gopherllm.LoadSkills(cfg.skillsDir)
 	if err != nil {
@@ -964,6 +984,8 @@ func parseCLI(args []string) (cliConfig, error) {
 				return cfg, err
 			}
 			cfg.prompt = v
+		case "--raw-prompt":
+			cfg.rawPrompt = true
 		case "--repl":
 			cfg.repl = true
 		case "--serve":
@@ -1555,10 +1577,14 @@ func runBench(r *gopherllm.Runner, cfg cliConfig) error {
 	if prompt == "" {
 		prompt = "Write a concise explanation of local LLM inference."
 	}
+	generate := r.Generate
+	if cfg.rawPrompt {
+		generate = r.Complete
+	}
 	results := []gopherllm.GenerationResult{}
 	for range cfg.benchRuns {
 		result, err := runWithTimeout(cfg.timeout, func() (gopherllm.GenerationResult, error) {
-			return r.Generate(prompt, cfg.options)
+			return generate(prompt, cfg.options)
 		})
 		if err != nil {
 			return err

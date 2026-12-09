@@ -228,6 +228,15 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 			rawWordPieceVocab = !hasPhantomSpace
 		}
 	}
+	noSpacePrefix := !readBool(true, "tokenizer.ggml.add_space_prefix")
+	if mode == TokenizerSentencePiece {
+		// Metaspace models such as Prelude encode leading whitespace only
+		// when it occurs in the input. Their GGUF can omit add_space_prefix.
+		prepend, _ := metadata["tokenizer.ggml.metaspace.prepend_scheme"].AsString()
+		if prepend == "never" {
+			noSpacePrefix = true
+		}
+	}
 	t := &Tokenizer{
 		Vocab: vocab, Scores: scores, TokenToID: tokenToID, MergeRanks: mergeRanks,
 		ByteEncoder: enc, ByteDecoder: dec, Mode: mode, Pre: preLower,
@@ -237,7 +246,7 @@ func TokenizerFromMetadata(metadata map[string]gguf.MetaValue) (*Tokenizer, erro
 		RawWordPieceVocab: rawWordPieceVocab,
 		NormalizeNFC:      readBool(false, "tokenizer.ggml.normalizer.nfc"),
 		EOGIDs:            eogIDs,
-		noSpacePrefix:     !readBool(true, "tokenizer.ggml.add_space_prefix"),
+		noSpacePrefix:     noSpacePrefix,
 	}
 	if preLower == "teuken" {
 		types, _ := metadata["tokenizer.ggml.token_type"].AsU32Array()

@@ -2,9 +2,39 @@ package engine
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestCompleteStreamsLiteralContinuation(t *testing.T) {
+	r, err := RunnerFromGGUFBytes(buildTinyLlamaGGUF())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	clear(r.standard.Output.F32)
+	r.tok.Vocab[0] = " <think>literal</think> "
+	prompt := "a b"
+	options := DefaultGenerationOptions()
+	options.MaxTokens = 2
+	options.Sampler.Temperature = 0
+	options.Sampler.RepeatPenalty = 1
+	options.SystemPrompt = "Never insert the default system prompt into a continuation."
+	var streamed strings.Builder
+	result, err := r.CompleteStream(prompt, options, func(text string) { streamed.WriteString(text) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIDs := r.tok.Encode(prompt)
+	if result.Stats.PromptTokens != len(wantIDs) || len(r.prefixCache.tokens) < len(wantIDs) || !slices.Equal(r.prefixCache.tokens[:len(wantIDs)], wantIDs) {
+		t.Fatalf("completion prefix tokens differ from tokenizer: got %v, want %v", r.prefixCache.tokens, wantIDs)
+	}
+	wantText := strings.Repeat(r.tok.Vocab[0], options.MaxTokens)
+	if result.Text != wantText || streamed.String() != wantText || result.ReasoningText != "" {
+		t.Fatalf("completion must preserve literal output: final=%q stream=%q reasoning=%q", result.Text, streamed.String(), result.ReasoningText)
+	}
+}
 
 func TestMeanPoolScalesBySampleCount(t *testing.T) {
 	v := []float32{6, -3, 9}

@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/formats/gguf"
 )
 
 func TestEncodeSentencePieceMergesByScore(t *testing.T) {
@@ -27,6 +29,35 @@ func TestEncodeSentencePieceMergesByScore(t *testing.T) {
 	// DecodeToken maps the ▁ marker back to a leading space.
 	if s := tok.DecodeToken(toID["▁hi"]); s != " hi" {
 		t.Fatalf("DecodeToken = %q, want %q", s, " hi")
+	}
+}
+
+func TestSentencePieceMetaspaceWithoutPrefix(t *testing.T) {
+	metadata := map[string]gguf.MetaValue{
+		"general.architecture":                    {Value: "qwen3"},
+		"tokenizer.ggml.model":                    {Value: "llama"},
+		"tokenizer.ggml.tokens":                   {Value: []string{"<unk>", "<bos>", "<eos>", "▁", "h", "i", "hi", "▁hi"}},
+		"tokenizer.ggml.scores":                   {Value: []float32{0, 0, 0, 0, 0, 0, 2, 1}},
+		"tokenizer.ggml.add_bos_token":            {Value: false},
+		"tokenizer.ggml.metaspace.prepend_scheme": {Value: "never"},
+	}
+	tok, err := TokenizerFromMetadata(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tok.Encode("hi"); !reflect.DeepEqual(got, []uint32{6}) {
+		t.Fatalf("encode without leading space = %v, want [6]", got)
+	}
+	if got := tok.Encode(" hi"); !reflect.DeepEqual(got, []uint32{7}) || tok.DecodeToken(got[0]) != " hi" {
+		t.Fatalf("explicit leading space was lost: %v", got)
+	}
+	delete(metadata, "tokenizer.ggml.metaspace.prepend_scheme")
+	tok, err = TokenizerFromMetadata(metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tok.Encode("hi"); !reflect.DeepEqual(got, []uint32{7}) {
+		t.Fatalf("legacy SentencePiece prefix changed: %v", got)
 	}
 }
 

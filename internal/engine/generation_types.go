@@ -90,8 +90,9 @@ type GenerationOptions struct {
 	// rendered as the FIM prefix and FIMSuffix as the suffix. An empty value
 	// defaults to ordinary chat. Call GenerateFIM for explicit FIM with an
 	// empty suffix.
-	FIMSuffix string
-	fim       bool
+	FIMSuffix  string
+	fim        bool
+	completion bool
 	// ContextWindowMode controls whether an oversized chat history fails as it
 	// historically did (full, the zero-value behavior), is reduced to the
 	// newest complete turns before rendering (recent), or lexically condensed

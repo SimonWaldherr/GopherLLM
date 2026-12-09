@@ -136,7 +136,8 @@ and optionally runs Ministral for task suggestions and row explanations.
   safetensors checkpoints. [CLI and Go usage](docs/timestral.md).
 - Mistral Small 4 CPU text inference, local Shieldstral policy classification
   and Codestral fill-in-the-middle completion. [Mistral model commands](docs/mistral.md).
-- Native text inference and chat for Apertus, EuroLLM, and Teuken.
+- Native text completion for OpenEuroLLM Prelude 9B and chat for Apertus,
+  EuroLLM, and Teuken.
   [European model commands and validation](docs/european-models.md).
 - [Gopher Voice demo](examples/voice-assistant/README.md) for local spoken
   conversations with Ministral and Phonon, Voxtral or Whisper.
@@ -156,6 +157,7 @@ synthetic-reference tests. See also the [architecture list](#supported-architect
 
 | Model | Tested weights | Upstream | Recorded validation |
 | --- | --- | --- | --- |
+| OpenEuroLLM Prelude 9B | Prelude Long Q4_K_M | [OpenEuroLLM](https://huggingface.co/openeurollm/prelude-base) | [Tokenizer and native CPU/Metal text completion](docs/european-models.md#openeurollm-prelude-9b) |
 | Ministral 3 3B Instruct 2512 | Q4_K_M | Mistral AI · [@mistralai](https://github.com/mistralai) | [Complete Metal chat requests and token/state parity](benchmarks/metal/ministral-decode.md); [64-token generation, RSS and paging](benchmarks/metal/real-mac-32gb.md) |
 | Ministral 3 14B Reasoning 2512 | Q4_K_M | Mistral AI · [@mistralai](https://github.com/mistralai) | [64-token generation, RSS and paging](benchmarks/metal/real-mac-32gb.md), plus [fixed-input decoder parity through 415 positions](benchmarks/metal/decode-paging.md#attention-through-512-positions-2026-10-25) |
 | Qwen 4B | Q8_0 | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Complete serial/prompt-lookup generation comparisons](#speculative-decoding); the historical record does not identify the checkpoint revision |
@@ -1599,7 +1601,7 @@ The main coverage is:
 |---|---|
 | Llama-style | Llama 2/3 text models, compatible `llama` exports, SmolLM3 3B (including its every-fourth-layer no-RoPE schedule) |
 | Mistral | Mistral, Mistral Small/Devstral exports, Mistral 3, Mistral Small 4 (CPU text), Ministral, and Mixtral |
-| European text models | Apertus, EuroLLM, and Teuken |
+| European text models | OpenEuroLLM Prelude 9B, Apertus, EuroLLM, and Teuken |
 | Qwen | Qwen2/2.5, QwQ, dense/sparse Qwen3 and Qwen3 Coder, plus experimental text-only Qwen3.5/3.6/3.8 hybrid exports |
 | DeepSeek / Kimi | Modern DeepSeek-V2/V3 and Kimi K2 MLA layouts |
 | Gemma | Gemma 1–3 and native dense/MoE/E2B Gemma 4 text graphs |

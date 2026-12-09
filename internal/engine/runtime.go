@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -26,6 +27,21 @@ func (r *Runner) GenerateChat(messages []ChatMessage, options GenerationOptions)
 }
 
 func (r *Runner) GenerateStream(prompt string, options GenerationOptions, onToken func(string)) (GenerationResult, error) {
+	return r.GenerateChatStream([]ChatMessage{UserMessage(prompt)}, options, onToken)
+}
+
+// Complete continues plain text with the model's tokenizer and decoder. It
+// uses the declared BOS policy and ignores the chat template and system prompt.
+func (r *Runner) Complete(prompt string, options GenerationOptions) (GenerationResult, error) {
+	return r.CompleteStream(prompt, options, nil)
+}
+
+// CompleteStream is Complete with incremental delivery of the continuation.
+func (r *Runner) CompleteStream(prompt string, options GenerationOptions, onToken func(string)) (GenerationResult, error) {
+	if options.fimSuffix() != nil || len(options.ActiveTools()) > 0 || normalizedContextWindowMode(options.ContextWindowMode) != ContextWindowFull {
+		return GenerationResult{}, fmt.Errorf("text completion does not support FIM, tools or chat history reduction")
+	}
+	options.completion = true
 	return r.GenerateChatStream([]ChatMessage{UserMessage(prompt)}, options, onToken)
 }
 
@@ -158,7 +174,9 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		contextWindow = &info
 	}
 	var imageEmbeds map[int][]float32
-	if tokens == nil {
+	if options.completion {
+		tokens = r.tok.Encode(messages[0].Content)
+	} else if tokens == nil {
 		tokens, imageEmbeds, err = r.renderMessagesForGeneration(messages, options.SystemPrompt, options.ActiveTools(), options.fimSuffix())
 		if err != nil {
 			return GenerationResult{}, err
@@ -247,7 +265,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	// against the already-rendered token stream; images always opt out because
 	// token IDs alone cannot identify their substituted embeddings.
 	var mistralStaticPrefix []uint32
-	if cacheEligible && mistralKVPrefixEnabled {
+	if cacheEligible && mistralKVPrefixEnabled && !options.completion {
 		mistralStaticPrefix = r.mistralStaticPromptPrefix(messages, options.SystemPrompt, options.ActiveTools(), tokens)
 	}
 	cachedResidentTokens := r.prefixCache.tokens
@@ -468,7 +486,11 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 			}
 		}
 	}
-	if r.kind == loadedQwen4 && options.MaxTokens > 1 && ctx.Err() == nil && (!haveInitialNextToken || !r.isStopToken(initialNextToken)) {
+	stopToken := r.isStopToken
+	if options.completion {
+		stopToken = func(token uint32) bool { return token == r.tok.EOSID || slices.Contains(r.tok.EOGIDs, token) }
+	}
+	if r.kind == loadedQwen4 && options.MaxTokens > 1 && ctx.Err() == nil && (!haveInitialNextToken || !stopToken(initialNextToken)) {
 		r.prepareQwen4GPUDecode(cache)
 	}
 	if cacheEligible {
@@ -548,8 +570,8 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		var content, reasoning string
 		var calls []ToolCall
 		switch {
-		case options.fimSuffix() != nil:
-			// Indentation and literal chat markers can be part of source code.
+		case options.completion || options.fimSuffix() != nil:
+			// Preserve literal markers and whitespace in text continuations.
 			content = strings.ToValidUTF8(output.String(), "")
 		case options.JSONObject:
 			content = output.String()
@@ -585,7 +607,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	// keeping this logic in one closure preserves stop-string, UTF-8 streaming,
 	// cancellation, repetition-window, and accounting semantics exactly.
 	emitToken := func(token uint32) (keepDecoding, canceled bool) {
-		if r.isStopToken(token) {
+		if stopToken(token) {
 			finishReason = "stop"
 			return false, false
 		}
@@ -669,7 +691,7 @@ decode:
 			return buildResult(), err
 		}
 		if constraint != nil {
-			if err := constraint.mask(ctx, logits, r.isStopToken); err != nil {
+			if err := constraint.mask(ctx, logits, stopToken); err != nil {
 				return buildResult(), err
 			}
 		}

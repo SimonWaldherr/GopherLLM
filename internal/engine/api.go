@@ -298,6 +298,11 @@ func (m *Model) Generate(ctx context.Context, prompt string, opts ...GenOption) 
 	return m.Chat(ctx, []ChatMessage{UserMessage(prompt)}, opts...)
 }
 
+// Complete continues a text prefix without applying the model's chat template.
+func (m *Model) Complete(ctx context.Context, prompt string, opts ...GenOption) (GenerationResult, error) {
+	return m.r.Complete(prompt, buildGenOptions(ctx, opts))
+}
+
 // Chat runs a multi-turn conversation through the model's chat template.
 func (m *Model) Chat(ctx context.Context, messages []ChatMessage, opts ...GenOption) (GenerationResult, error) {
 	return m.r.GenerateChatStreamUntil(messages, buildGenOptions(ctx, opts), func(string) bool { return true })

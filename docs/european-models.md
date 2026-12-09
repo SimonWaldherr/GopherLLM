@@ -1,13 +1,64 @@
 # European text models
 
-GopherLLM runs these GGUF checkpoints locally. The examples use the normal
-chat entry point and can also be used with the server and Go API.
+GopherLLM runs these GGUF checkpoints locally. Prelude uses plain text
+completion. The other checkpoints below use the chat entry point.
 
 | Checkpoint | Native support | Checkpoint used for validation |
 | --- | --- | --- |
+| OpenEuroLLM Prelude 9B | Dense Qwen3 decoder, SentencePiece BPE, plain text completion | Q4_K_M |
 | Teuken 7B Instruct Commercial | SentencePiece Unigram, NFKC, and native multi-turn chat | Q4_K_S |
 | EuroLLM 1.7B Instruct | Mandatory system turn and significant whitespace in the released ChatML format | Q4_K_M |
 | Apertus v1.1 0.5B Instruct | Dense decoder with per-head Q/K RMSNorm and xIELU, plus native text chat | Q4_K_M |
+
+## OpenEuroLLM Prelude 9B
+
+Prelude is a dense base model released under Apache 2.0. Its long-context
+checkpoint uses the Qwen3 tensor layout and OpenEuroLLM's own tokenizer.
+GopherLLM honors the GGUF's `never` metaspace prepend scheme. Use `--raw-prompt`
+or `Model.Complete` in Go to continue a prefix without inserting chat markers
+or a system prompt. [Official model card](https://huggingface.co/openeurollm/prelude-base) ·
+[Community GGUF](https://huggingface.co/mradermacher/prelude-long-GGUF)
+
+```sh
+gopherllm hf:mradermacher/prelude-long-GGUF:prelude-long.Q4_K_M.gguf \
+  --raw-prompt --prompt 'Wien ist die Hauptstadt von' \
+  --temp 0 --repeat-penalty 1 --max-tokens 12
+```
+
+With the Q4_K_M weights, CPU and Apple Metal produced the same 12-token
+German continuation on an M2 Max. The tokenizer regression compares
+multilingual prompts, whitespace and Unicode against the released tokenizer.
+Using the official input token IDs and F32 KV, GopherLLM's CPU path with Q8
+activations disabled agreed with llama.cpp Metal on 17 of 17 next-token
+decisions and the full 16-token continuation. The maximum logit RMSE was
+0.043. The llama.cpp CPU path without repacking agreed on 16 of 17 decisions.
+
+### Prelude on Apple Metal
+
+With FP32 KV, Prelude's 4,096-wide Q4_K decoder uses the compact Metal matrix
+tile starting at five prompt tokens. Four-token prompts keep the faster
+vector path. Metal compiles the matrix shader once per process and
+specializes the quantization formats and tile shapes as needed.
+
+The table gives median times on a 32 GiB M2 Max with Q4_K_M weights, eight
+threads, and greedy sampling. The warm comparisons used eight samples per
+variant and cleared the conversation cache before each request. Text matched
+in every measured comparison.
+
+| Workload | Previous | Updated |
+| --- | ---: | ---: |
+| 5 prompt tokens, warmed prefill | 110.7 ms | 106.0 ms |
+| 6 prompt tokens, warmed prefill | 122.0 ms | 105.9 ms |
+| 7 prompt tokens, warmed prefill | 132.3 ms | 105.8 ms |
+| 99 prompt tokens, first token in a fresh process with primed system caches | 1.315 s | 1.231 s |
+
+The startup comparison used four fresh processes per variant after priming
+the system caches. Earlier startup samples varied while those caches warmed.
+Decode stayed near 43 tokens/s for the tested requests.
+
+A separate check compared the greedy token and logits for 4–7 prompt tokens
+with both an empty context and a 128-token prefix. All token choices matched.
+The maximum relative L2 distance of the logits was 1.16e-5.
 
 ## Teuken
 
@@ -58,7 +109,7 @@ gopherllm ./apertus-v1.1-0.5b-instruct-q4_k_m.gguf \
 
 ## Tests
 
-In a CPU check on the three GGUFs above, the first eight greedy positions
+In a CPU check on Teuken, EuroLLM and Apertus, the first eight greedy positions
 per model agreed with llama.cpp 1.1.0 (build 12774) on identical prompt and
 continuation prefixes. The Teuken case includes the expected
 end-of-generation position.
@@ -75,8 +126,9 @@ prompt tokens, respectively.
 ```sh
 GOPHERLLM_TEUKEN_TOKENIZER_GGUF=/path/to/Teuken.gguf \
 GOPHERLLM_EUROLLM_TOKENIZER_GGUF=/path/to/EuroLLM.gguf \
+GOPHERLLM_PRELUDE_GGUF=/path/to/Prelude.gguf \
   go test ./internal/engine ./internal/tokenizer -count=1 \
-    -run 'Test(Apertus|.*Teuken|EuroLLMReleasedTokenizerGGUF|RenderEuroLLM)'
+    -run 'Test(Apertus|.*Teuken|EuroLLMReleasedTokenizerGGUF|PreludeReleasedTokenizerGGUF|RenderEuroLLM)'
 ```
 
 For Mistral-family acceleration, see the
