@@ -109,6 +109,16 @@ func TestQwen4PrefillBatchesFusedGDN(t *testing.T) {
 			if batchFloats := cap(gotBuf.qwen4.prefill.qkvGate); batchFloats != wantFloats {
 				t.Fatalf("batch scratch holds %d floats, want the bounded %d", batchFloats, wantFloats)
 			}
+			mixer := &gotBuf.qwen4.prefill.mixer
+			mixerFloats := cap(mixer.normed) + cap(mixer.low) + cap(mixer.gate)
+			wantMixer := hasFastDotF32x4 && tc.length >= qwen4PrefillMinBatch
+			if (mixerFloats > 0) != wantMixer {
+				t.Fatalf("allocated a batched mixer=%t, want %t", mixerFloats > 0, wantMixer)
+			}
+			mixerBound := min(tc.length, qwen4PLEPrefetchSpan) * (2*c.Dim*r.qwen4.streams + r.qwen4.lowRank + r.qwen4.streams)
+			if mixerFloats > mixerBound {
+				t.Fatalf("mixer holds %d floats, exceeds its %d-float bound", mixerFloats, mixerBound)
+			}
 			r.forwardTokenInto(wantCache, wantBuf, 5, len(prompt), &want)
 			r.forwardTokenInto(gotCache, gotBuf, 5, len(prompt), &got)
 			compare("first decode")

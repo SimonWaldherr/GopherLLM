@@ -282,6 +282,17 @@ greedy choices after prefill and on the next step. The largest relative
 logit L2 was approximately `7.5e-7`. Whole-model timings varied with file
 and system load.
 
+On ARM64, the fused down/injection and up projections in the
+hyper-connection mixers reuse each weight row across an ordinary prompt
+chunk. The mixer keeps FP32 activations and uses about 1.02 MiB of
+scratch on Qwen4-35B-A3B. NextN verification uses its existing path.
+
+On the 32 GiB M2 Max with Q4_K_M and eight threads, CPU prefill for 48
+fixed input IDs rose from 14.73 to 16.63 tok/s over four warm samples
+per build. All nine greedy predictions matched, including eight decode
+steps after prefill. Median peak process RSS was 7.35 GiB, and both
+builds recorded eight warm process page-ins.
+
 At the 48-token workload, the final GopherLLM Metal build measured 10.05
 prefill and 9.18 decode tok/s, with 7.47 GiB peak RSS. The original
 llama.cpp run measured 281.06 and 46.88 tok/s, with 17.79 GiB peak RSS.

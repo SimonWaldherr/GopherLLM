@@ -8,6 +8,36 @@ type qwen4PrefillScratch struct {
 	residual, ffn, inject, result, qkvGate []float32
 	rows, projected, betaAlpha             [qwen4PLEPrefetchSpan][]float32
 	metalInputBatches, metalOutputBatches  int
+	mixer                                  qwen4PrefillMixer
+}
+
+type qwen4PrefillMixer struct {
+	normed, low, gate             []float32
+	normedRows, lowRows, gateRows [][]float32
+}
+
+func (s *qwen4PrefillMixer) mix(m *qwen4HC, c Config, w *qwen4Weights, residual []float32, out [][]float32, inject []float32) {
+	n, wide, rank := len(out), c.Dim*w.streams, w.lowRank
+	normed := reuseBatchViews(&s.normed, &s.normedRows, n, wide)
+	low := reuseBatchViews(&s.low, &s.lowRows, n, m.cat.Rows)
+	gate := reuseBatchViews(&s.gate, &s.gateRows, n, wide)
+	for i := range n {
+		m.normalize(c, w.streams, residual[i*wide:(i+1)*wide], normed[i])
+	}
+	matvecBatchNoQ8(m.cat, normed, low)
+	invStreams := 1 / float32(w.streams)
+	for i, row := range low {
+		ScaleF32(row, invStreams)
+		copy(inject[i*w.streams:(i+1)*w.streams], row[rank:])
+		for j := range row[:rank] {
+			row[j] = siluExact(row[j])
+		}
+		low[i] = row[:rank:rank]
+	}
+	matvecBatchNoQ8(m.up, low, gate)
+	for i, dst := range out {
+		qwen4HCWeightedMix(dst, normed[i], gate[i], w.streams, invStreams)
+	}
 }
 
 func qwen4PrefillQKVRows(layers []qwen4Layer) (rows int) {
@@ -65,6 +95,9 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 	c, w := r.config, &r.qwen4
 	n, wide := len(tokens), c.Dim*w.streams
 	metalPrefill := n >= qwen4PrefillMinBatch && r.qwen4MetalPrefillReady()
+	// NextN and block verification consume every residual. Keep the existing
+	// mixer for these paths and their per-token acceptance decisions.
+	batchMixer := hasFastDotF32x4 && firstOutput > 0 && n >= qwen4PrefillMinBatch
 	s := &scratch.prefill
 	ensureLenNoClear(&s.residual, n*wide)
 	ensureLenNoClear(&s.ffn, n*c.Dim)
@@ -93,6 +126,7 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 		batchDelta := n >= qwen4PrefillMinBatch && l.recurrent && l.qkvGate.Rows > 0
 		batchQSA := n >= qwen4PrefillMinBatch && !l.recurrent && l.qsa.Q.Rows > 0
 		batchAttention := batchDelta || batchQSA
+		batchAttnMix := batchMixer && batchAttention && l.attn.cat.Cols != 0
 		for j, token := range tokens {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -100,6 +134,9 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 			scratch.residual = s.residual[j*wide : (j+1)*wide]
 			if w.ple.enabled() && i == w.ple.layer {
 				w.ple.step(scratch.residual, token, &state.ple, &scratch.ple, c.RMSNormEps)
+			}
+			if batchAttnMix {
+				continue
 			}
 			if batchAttention {
 				// Reuse the FFN input rows until attention consumes them.
@@ -109,6 +146,9 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 			} else {
 				l.forwardAttention(c, w, state.delta, attention, scratch, b, pos+j)
 			}
+		}
+		if batchAttnMix {
+			s.mixer.mix(&l.attn, c, w, s.residual, rows, s.inject)
 		}
 		if batchDelta {
 			width := l.qkvGate.Rows
@@ -161,6 +201,7 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 		if first == n {
 			continue
 		}
+		batchFFNMix := batchMixer && n-first >= qwen4PrefillMinBatch && l.ffn.cat.Cols != 0
 		for j := first; j < n; j++ {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -170,9 +211,15 @@ func (r *Runner) prefillQwen4Chunk(ctx context.Context, state *qwen4State, scrat
 			if batchAttention {
 				qwen4HCScatter(scratch.residual, rows[j], inject)
 			}
+			if batchFFNMix {
+				continue
+			}
 			qwen4HCMix(&l.ffn, c, w.streams, w.lowRank, scratch)
 			copy(rows[j], scratch.mixed)
 			copy(inject, scratch.inject)
+		}
+		if batchFFNMix {
+			s.mixer.mix(&l.ffn, c, w, s.residual[first*wide:], rows[first:], s.inject[first*w.streams:])
 		}
 		batched, err := inklingMetalExpertsPrefill(ctx, l.metalExperts, l.moe, rows[first:], s.ffn[first*c.Dim:], s.result[first*c.Dim:], b)
 		if err != nil {

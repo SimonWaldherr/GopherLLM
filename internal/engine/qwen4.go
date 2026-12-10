@@ -451,13 +451,17 @@ func (w *qwen4Weights) release() {
 	}
 }
 
-func qwen4HCMix(m *qwen4HC, c Config, streams, lowRank int, s *qwen4Scratch) {
-	ensureLenNoClear(&s.normed, len(s.residual))
+func (m *qwen4HC) normalize(c Config, streams int, residual, normed []float32) {
 	for i := range streams {
 		lo, hi := i*c.Dim, (i+1)*c.Dim
-		normalized := s.normed[lo:hi:hi]
-		rmsNormInto(s.residual[lo:hi], m.norm[lo:hi], c.RMSNormEps, &normalized)
+		normalized := normed[lo:hi:hi]
+		rmsNormInto(residual[lo:hi], m.norm[lo:hi], c.RMSNormEps, &normalized)
 	}
+}
+
+func qwen4HCMix(m *qwen4HC, c Config, streams, lowRank int, s *qwen4Scratch) {
+	ensureLenNoClear(&s.normed, len(s.residual))
+	m.normalize(c, streams, s.residual, s.normed)
 	invStreams := 1 / float32(streams)
 	var low []float32
 	if m.cat.Cols != 0 {
@@ -481,14 +485,19 @@ func qwen4HCMix(m *qwen4HC, c Config, streams, lowRank int, s *qwen4Scratch) {
 	}
 	m.up.MatvecInto(low, &s.gate)
 	ensureLenNoClear(&s.mixed, c.Dim)
-	clear(s.mixed)
+	qwen4HCWeightedMix(s.mixed, s.normed, s.gate, streams, invStreams)
+}
+
+func qwen4HCWeightedMix(out, normed, gates []float32, streams int, invStreams float32) {
+	dim := len(out)
+	clear(out)
 	for stream := range streams {
-		start := stream * c.Dim
-		for i, v := range s.normed[start : start+c.Dim] {
-			s.mixed[i] += v * sigmoid(s.gate[start+i])
+		start := stream * dim
+		for i, v := range normed[start : start+dim] {
+			out[i] += v * sigmoid(gates[start+i])
 		}
 	}
-	ScaleF32(s.mixed, invStreams)
+	ScaleF32(out, invStreams)
 }
 
 func qwen4HCScatter(residual, value, inject []float32) {
@@ -680,6 +689,11 @@ func qwen4MaxContext(c Config, w qwen4Weights, budget int64) int {
 	// state and a decoded-row cache if requested.
 	prefillQKV := int64(qwen4PrefillQKVRows(w.layers)) * qwen4PLEPrefetchSpan * 4
 	budget -= delta + int64(w.pleCacheBytes) + (2 << 20) + prefillQKV
+	if hasFastDotF32x4 {
+		wide := int64(c.Dim) * int64(w.streams)
+		// The batched mixer retains normalized rows, gates, and down/inject rows.
+		budget -= (2*wide + int64(w.lowRank+w.streams)) * qwen4PLEPrefetchSpan * 4
+	}
 	if w.expertCache != nil {
 		budget -= w.expertCache.reservedBytes
 	}
