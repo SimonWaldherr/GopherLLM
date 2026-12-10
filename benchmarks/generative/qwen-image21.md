@@ -259,6 +259,26 @@ CGO_ENABLED=1 GOPHERLLM_QWEN_IMAGE_VAE="$PWD/.cache/image-models/qwen-image21-tu
   GOMAXPROCS=8 go test ./internal/engine -run '^$' \
   -bench '^BenchmarkQwenImage21VAEDecode/(128x128|256x256)$' -benchtime=2x
 ```
+## VAE activation and workspace reuse
+
+The decoder normalizes directly into reusable feature maps and reuses the
+first residual convolution's output buffer. On Apple Silicon, Accelerate
+evaluates the SiLU exponentials in FP64 for large spatial tiles. The
+surrounding FP32 arithmetic follows the scalar path.
+
+The trained Turbo VAE decoded the same fixed latents on an M2 Max with
+eight workers. Two samples per build alternated in baseline, candidate,
+candidate, baseline order. Each sample timed two decodes after a warm-up.
+
+| Output | Median decode before | After | Allocated per decode before → after |
+| --- | ---: | ---: | ---: |
+| 128×128 | 417 ms | 364 ms | 184.44 → 166.44 MiB |
+| 256×256 | 1.486 s | 1.306 s | 692.94 → 620.94 MiB |
+
+The 128×128, 256×256 and tiled 288×128 PNGs were byte-identical.
+Allocated bytes measure allocation traffic per decode. The timing covers
+the VAE stage with its weights already loaded.
+
 ## Shared decoder and projection changes, 2026-10-27
 
 Qwen now shares pooled projection row views and fused nearest-neighbor

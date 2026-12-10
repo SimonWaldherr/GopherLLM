@@ -91,7 +91,7 @@ func (e *flux3TextEncoder) encode(ctx context.Context, prompt string) ([]float32
 			w   Weight
 			out []float32
 		}{{l.WQ, q}, {l.WK, k}, {l.WV, v}} {
-			if err := qi21Project(ctx, p.w, norm, p.out); err != nil {
+			if err := flux3Project(ctx, p.w, norm, p.out); err != nil {
 				return nil, err
 			}
 		}
@@ -105,7 +105,7 @@ func (e *flux3TextEncoder) encode(ctx context.Context, prompt string) ([]float32
 			applyPreparedRope(kr, c.HeadDim, c.NKVHeads, half, half, sn, cs, false)
 		}
 		imageGroupedAttention(ctx, q, k, v, attn, n, real, c.NHeads, c.NKVHeads, c.HeadDim, 0, real, &scores)
-		if err := qi21Project(ctx, l.WO, attn, residual); err != nil {
+		if err := flux3Project(ctx, l.WO, attn, residual); err != nil {
 			return nil, err
 		}
 		addInPlace(x, residual)
@@ -117,14 +117,14 @@ func (e *flux3TextEncoder) encode(ctx context.Context, prompt string) ([]float32
 			count := qi21BatchRows(n-start, d)
 			input := norm[start*d : (start+count)*d]
 			g, u := gate[:count*c.HiddenDim], up[:count*c.HiddenDim]
-			if err := qi21Project(ctx, l.W1, input, g); err != nil {
+			if err := flux3Project(ctx, l.W1, input, g); err != nil {
 				return nil, err
 			}
-			if err := qi21Project(ctx, l.W3, input, u); err != nil {
+			if err := flux3Project(ctx, l.W3, input, u); err != nil {
 				return nil, err
 			}
 			siluMulF32(g, u, g)
-			if err := qi21Project(ctx, l.W2, g, residual[start*d:(start+count)*d]); err != nil {
+			if err := flux3Project(ctx, l.W2, g, residual[start*d:(start+count)*d]); err != nil {
 				return nil, err
 			}
 			start += count

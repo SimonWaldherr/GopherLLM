@@ -320,6 +320,26 @@ System load rose sharply during the final baseline, whose first step took
 estimate an overall speedup. All four PNGs have SHA-256
 `4ecf6a44743d1e31e09133335869c43261b2dda329b1d69986369c2500d070b5`.
 
+## Strided output for packed projections
+
+On Apple Silicon, FLUX passes contiguous, disjoint FP32 activations
+directly to Accelerate. Each Q8_0 weight tile expands once into the
+existing four-MiB scratch budget. GEMM writes its output channels into
+the corresponding columns of each token row, so the 336-token FFN down
+projection at 256×256 avoids repeated weight expansion and packing
+copies. The previous projection remains the fallback for other shapes
+and platforms.
+
+A fixed-seed 256×256 teapot test ran the pretrained distilled Q8_0 model
+with four denoising steps and eight workers on the 32 GiB M2 Max. The
+warm baseline took 16.40 s. Two warm samples with the new projection
+took 15.26 and 14.96 s (median 15.11 s). These are whole-process timings
+including model load and PNG output. Process peak RSS was about 8.7 GiB
+in all three warm runs. The first baseline took 24.62 s and recorded
+about 538,000 page faults versus about 12,000 in each warm sample, so it
+is excluded from the warm timing comparison. The samples all produced
+byte-identical PNGs.
+
 ## Reproduction
 
 Place `dit.py`, `autoencoder.py`, `text_encoder.py` and `sampling.py` from the

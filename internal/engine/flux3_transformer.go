@@ -138,8 +138,15 @@ type flux3State struct {
 	velocity                            []float32
 }
 
-// A wider FFN slab lets the packed up projection expand its weights once.
-// The down projection can still split the slab within its input budget.
+func flux3Project(ctx context.Context, w Weight, input, output []float32) error {
+	if ok, err := flux3PackedProject(ctx, w, input, output); ok {
+		return err
+	}
+	return qi21Project(ctx, w, input, output)
+}
+
+// A wider FFN slab lets the packed projections expand each weight tile once.
+// Keep the fallback to at most two batches within its input budget.
 func (m *flux3Transformer) wideFFN(rows int) bool {
 	return hasApplePrefillBLAS && rows > qi21TokenTile && rows <= imageQ8ProjectionTile &&
 		rows <= prefillBLASInputElements/m.dim && (rows+1)/2 <= prefillBLASInputElements/m.hidden
@@ -230,14 +237,14 @@ func flux3Time(ctx context.Context, t float32, in, out Weight) ([]float32, error
 		embed[j], embed[j+128] = float32(math.Cos(a)), float32(math.Sin(a))
 	}
 	x := make([]float32, in.Rows)
-	if err := qi21Project(ctx, in, embed, x); err != nil {
+	if err := flux3Project(ctx, in, embed, x); err != nil {
 		return nil, err
 	}
 	for i := range x {
 		x[i] = siluExact(x[i])
 	}
 	result := make([]float32, out.Rows)
-	if err := qi21Project(ctx, out, x, result); err != nil {
+	if err := flux3Project(ctx, out, x, result); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -249,7 +256,7 @@ func flux3Modulate(ctx context.Context, w Weight, vec []float32) ([]float32, err
 		x[i] = siluExact(v)
 	}
 	out := make([]float32, w.Rows)
-	if err := qi21Project(ctx, w, x, out); err != nil {
+	if err := flux3Project(ctx, w, x, out); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -286,7 +293,7 @@ func (s *flux3State) block(ctx context.Context, b *flux3Block, begin, end int, m
 		w   Weight
 		out []float32
 	}{{b.q, q}, {b.k, k}, {b.v, v}} {
-		if err := qi21Project(ctx, p.w, norm, p.out); err != nil {
+		if err := flux3Project(ctx, p.w, norm, p.out); err != nil {
 			return err
 		}
 	}
@@ -299,7 +306,7 @@ func (s *flux3State) block(ctx context.Context, b *flux3Block, begin, end int, m
 	imageAttention(ctx, q, k, v, attn, n, n, m.heads, m.headDim, 0, 0, &s.scores)
 	// Attention has finished reading Q, so its slab can hold the projection.
 	projected := q
-	if err := qi21Project(ctx, b.out, attn, projected); err != nil {
+	if err := flux3Project(ctx, b.out, attn, projected); err != nil {
 		return err
 	}
 	wideFFN := b.packedFFN() && m.wideFFN(n)
@@ -309,11 +316,11 @@ func (s *flux3State) block(ctx context.Context, b *flux3Block, begin, end int, m
 			count = n
 		}
 		combined := s.mlp[:count*2*m.hidden]
-		if err := qi21Project(ctx, b.mlpIn, norm[first*d:(first+count)*d], combined); err != nil {
+		if err := flux3Project(ctx, b.mlpIn, norm[first*d:(first+count)*d], combined); err != nil {
 			return err
 		}
 		hidden := flux3CompactSwiGLU(combined, m.hidden)
-		if err := qi21Project(ctx, b.mlpOut, hidden, attn[first*d:(first+count)*d]); err != nil {
+		if err := flux3Project(ctx, b.mlpOut, hidden, attn[first*d:(first+count)*d]); err != nil {
 			return err
 		}
 		first += count
@@ -348,12 +355,12 @@ func (s *flux3State) predict(ctx context.Context, latents []float32, t, next flo
 	}
 	ensureLenNoClear(&s.mlp, s.ffnRows*2*m.hidden)
 	ensureLenNoClear(&s.velocity, len(latents))
-	if err := qi21Project(ctx, m.image, latents, s.x[:s.imageTokens*d]); err != nil {
+	if err := flux3Project(ctx, m.image, latents, s.x[:s.imageTokens*d]); err != nil {
 		return nil, err
 	}
 	if s.textProjection == nil {
 		projected := make([]float32, s.textTokens*d)
-		if err := qi21Project(ctx, m.text, s.text, projected); err != nil {
+		if err := flux3Project(ctx, m.text, s.text, projected); err != nil {
 			return nil, err
 		}
 		s.textProjection, s.text = projected, nil
@@ -416,7 +423,7 @@ func (s *flux3State) predict(ctx context.Context, latents []float32, t, next flo
 			row[j] = row[j]*(1+final[d+j]) + final[j]
 		}
 	}
-	if err := qi21Project(ctx, m.output, out, s.velocity); err != nil {
+	if err := flux3Project(ctx, m.output, out, s.velocity); err != nil {
 		return nil, err
 	}
 	for _, v := range s.velocity {

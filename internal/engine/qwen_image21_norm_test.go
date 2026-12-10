@@ -44,13 +44,18 @@ func TestQwenImage21VAENormMatchesReference(t *testing.T) {
 				qi21VAENormReference(want, gamma, activate)
 				setPerformanceThreads(t, 3)
 				var work qi21VAEWorkspace
+				disjoint := make([]float32, len(x.data))
+				work.normalizeInto(x, disjoint, gamma, activate)
 				work.normalize(x, gamma, activate)
-				if work.norm.x.data != nil || work.norm.gamma != nil {
+				if work.norm.x.data != nil || work.norm.dst != nil || work.norm.gamma != nil {
 					t.Fatal("normalization retained tensor views")
 				}
 				for i, value := range x.data {
 					if math.Float32bits(value) != math.Float32bits(want.data[i]) {
 						t.Fatalf("element %d: %.9g, want %.9g", i, value, want.data[i])
+					}
+					if math.Float32bits(disjoint[i]) != math.Float32bits(want.data[i]) {
+						t.Fatalf("disjoint element %d: %.9g, want %.9g", i, disjoint[i], want.data[i])
 					}
 				}
 			})

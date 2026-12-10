@@ -137,9 +137,11 @@ type qi21VAEWorkspace struct {
 	ctx            context.Context
 	patch, product []float32
 	upsampleRow    []float32
-	matmul         denseGemmScratch
-	norm           qi21VAENormTask
-	err            error
+	// Attention and residual blocks consume these before returning an output.
+	residualInput, residualInner []float32
+	matmul                       denseGemmScratch
+	norm                         qi21VAENormTask
+	err                          error
 }
 
 func (s *qi21VAEWorkspace) gemm(m, n, k int, a, b, out []float32) {
@@ -152,8 +154,7 @@ func (c qi21VAEConv) forward(s *qi21VAEWorkspace, x diffusionTensor) diffusionTe
 	return c.forwardSpatial(s, x, false, nil)
 }
 
-// The caller owns dst and keeps it disjoint from x. Residual blocks can reuse
-// their consumed normalization buffer instead of allocating another map.
+// The caller owns dst and keeps it disjoint from x.
 func (c qi21VAEConv) forwardInto(s *qi21VAEWorkspace, x diffusionTensor, dst []float32) diffusionTensor {
 	return c.forwardSpatial(s, x, false, dst)
 }
@@ -251,12 +252,17 @@ const qi21VAENormTile = 256
 
 type qi21VAENormTask struct {
 	x        diffusionTensor
+	dst      []float32
 	gamma    []float32
 	activate bool
 }
 
 func (s *qi21VAEWorkspace) normalize(x diffusionTensor, gamma []float32, activate bool) {
-	s.norm = qi21VAENormTask{x, gamma, activate}
+	s.normalizeInto(x, x.data, gamma, activate)
+}
+
+func (s *qi21VAEWorkspace) normalizeInto(x diffusionTensor, dst, gamma []float32, activate bool) {
+	s.norm = qi21VAENormTask{x, dst, gamma, activate}
 	tiles := (x.h*x.w + qi21VAENormTile - 1) / qi21VAENormTile
 	if len(x.data) >= 1<<18 {
 		parallelChunksTask(tiles, &s.norm)
@@ -287,14 +293,18 @@ func (t *qi21VAENormTask) runRows(first, end int) {
 		for i, sum := range denom {
 			denom[i] = max(float32(math.Sqrt(float64(sum))), float32(1e-12))
 		}
+		if t.activate && qi21VAEActivateBlock(x.data[start:], t.dst[start:], t.gamma[:x.c], denom, n, scale) {
+			continue
+		}
 		for ch := range x.c {
 			values := x.data[ch*n+start : ch*n+start+width]
+			out := t.dst[ch*n+start : ch*n+start+width]
 			for i, input := range values {
 				value := input / denom[i] * scale * t.gamma[ch]
 				if t.activate {
 					value = siluExact(value)
 				}
-				values[i] = value
+				out[i] = value
 			}
 		}
 	}
@@ -311,14 +321,16 @@ func (r qi21VAEResidual) forward(s *qi21VAEWorkspace, x diffusionTensor) diffusi
 	if s.err != nil {
 		return x
 	}
-	normalized := diffusionTensor{slices.Clone(x.data), x.c, x.h, x.w}
-	s.normalize(normalized, r.norm1, true)
-	y := r.conv1.forward(s, normalized)
+	ensureLenNoClear(&s.residualInput, len(x.data))
+	normalized := diffusionTensor{s.residualInput, x.c, x.h, x.w}
+	s.normalizeInto(x, normalized.data, r.norm1, true)
+	y := r.conv1.forwardInto(s, normalized, s.residualInner)
 	if s.err != nil {
 		return x
 	}
+	s.residualInner = y.data
 	s.normalize(y, r.norm2, true)
-	y = r.conv2.forwardInto(s, y, normalized.data)
+	y = r.conv2.forward(s, y)
 	if s.err != nil {
 		return x
 	}
@@ -355,8 +367,9 @@ func (v *qwenImage21VAE) attention(s *qi21VAEWorkspace, x diffusionTensor) diffu
 	}
 
 	n := x.h * x.w
-	normalized := diffusionTensor{slices.Clone(x.data), x.c, x.h, x.w}
-	s.normalize(normalized, v.attentionNorm, false)
+	ensureLenNoClear(&s.residualInput, len(x.data))
+	normalized := diffusionTensor{s.residualInput, x.c, x.h, x.w}
+	s.normalizeInto(x, normalized.data, v.attentionNorm, false)
 	qkv := v.qkv.forward(s, normalized)
 	if s.err != nil {
 		return x

@@ -5,11 +5,32 @@ package voxtralblas
 /*
 #cgo CFLAGS: -DACCELERATE_NEW_LAPACK
 #cgo LDFLAGS: -framework Accelerate
+#cgo noescape normalize_silu
+#cgo nocallback normalize_silu
 #include <Accelerate/Accelerate.h>
 #include <math.h>
 #include <dispatch/dispatch.h>
-static void voxtral_sgemm(int n, int rows, int cols, const float *w, const float *x, float *out) {
- cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, rows, cols, 1, x, cols, w, cols, 0, out, rows);
+static void voxtral_sgemm(int n, int rows, int cols, int stride, const float *w, const float *x, float *out) {
+ cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, rows, cols, 1, x, cols, w, cols, 0, out, stride);
+}
+
+static void normalize_silu(const float *src, float *dst, const float *gamma,
+        const float *denom, size_t stride, size_t channels, int width, float scale) {
+    float normalized[width];
+    double exponent[width], exponential[width];
+    for (size_t c = 0; c < channels; ++c) {
+        const float *in = src + c * stride;
+        float *out = dst + c * stride;
+        for (int i = 0; i < width; ++i) {
+            float value = in[i] / denom[i] * scale * gamma[c];
+            normalized[i] = value;
+            exponent[i] = -(double)value;
+        }
+        vvexp(exponential, exponent, &width);
+        for (int i = 0; i < width; ++i) {
+            out[i] = normalized[i] / (1.0f + (float)exponential[i]);
+        }
+    }
 }
 typedef struct {
  int n,total,heads,dim,past,window,stride,workers;
@@ -101,7 +122,22 @@ import "C"
 import "unsafe"
 
 func Mul(n, rows, cols int, w, x, out []float32) {
-	C.voxtral_sgemm(C.int(n), C.int(rows), C.int(cols), (*C.float)(unsafe.Pointer(&w[0])), (*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&out[0])))
+	MulWithOutputStride(n, rows, cols, rows, w, x, out)
+}
+
+// MulWithOutputStride writes consecutive output channels into each token
+// row of a larger, caller-owned matrix. Stride is measured in floats.
+func MulWithOutputStride(n, rows, cols, stride int, w, x, out []float32) {
+	C.voxtral_sgemm(C.int(n), C.int(rows), C.int(cols), C.int(stride), (*C.float)(unsafe.Pointer(&w[0])), (*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&out[0])))
+}
+
+// NormalizeSiLU applies channel normalization and SiLU to a spatial window.
+// The caller bounds the window size and provides one denominator per position.
+// The exponent uses FP64. Normalization and the final division use FP32.
+func NormalizeSiLU(src, dst, gamma, denom []float32, stride int, scale float32) {
+	C.normalize_silu((*C.float)(unsafe.SliceData(src)), (*C.float)(unsafe.SliceData(dst)),
+		(*C.float)(unsafe.SliceData(gamma)), (*C.float)(unsafe.SliceData(denom)),
+		C.size_t(stride), C.size_t(len(gamma)), C.int(len(denom)), C.float(scale))
 }
 
 // GemmNN computes c[m×n] = a[m×k] · b[k×n], all row-major. It is the plain
