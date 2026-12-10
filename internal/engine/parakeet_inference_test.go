@@ -149,14 +149,20 @@ func TestParakeetConvModuleMatchesPerFrameReference(t *testing.T) {
 }
 
 func TestParakeetRelativePositionScoresUseEachHead(t *testing.T) {
-	const heads, headDim, dim, count, posLen = 2, 2, 4, 3, 7
+	const heads, headDim, dim, count = 2, 2, 4, 35
+	const posLen = 2*count + 1
+	setPerformanceThreads(t, 2)
 	identity := make([]float32, dim*dim)
 	for i := 0; i < dim; i++ {
 		identity[i*dim+i] = 1
 	}
 	linear := Weight{F32: identity}
 	attn := ParakeetEncoderAttention{LinearQ: linear, LinearK: linear, LinearV: linear, LinearPos: linear, LinearOut: linear, PosBiasU: []float32{.1, .2, .3, .4}, PosBiasV: []float32{-.2, .4, -.6, .8}}
-	xs := [][]float32{{.2, -.7, 1.1, -.3}, {-.4, .3, -.8, .9}, {1.2, -.1, .6, -.7}}
+	inputs := [][]float32{{.2, -.7, 1.1, -.3}, {-.4, .3, -.8, .9}, {1.2, -.1, .6, -.7}}
+	xs := make([][]float32, count)
+	for i := range xs {
+		xs[i] = inputs[i%len(inputs)]
+	}
 	pos := make([]float32, posLen*dim)
 	for i := range pos {
 		pos[i] = float32((i*7)%31-15) / 10

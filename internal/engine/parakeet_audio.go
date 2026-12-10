@@ -148,36 +148,45 @@ func parakeetConv2D(x []float32, inChannels, h, w int, conv ParakeetSubsamplingC
 		}
 		return out, outH, outW
 	}
-	for oc := 0; oc < conv.OutChannels; oc++ {
-		g := oc / outPerGroup
-		bias := float32(0)
-		if len(conv.Bias) > oc {
-			bias = conv.Bias[oc]
-		}
-		for oh := 0; oh < outH; oh++ {
-			for ow := 0; ow < outW; ow++ {
-				var sum float32
-				for ic := 0; ic < conv.InPerGroup; ic++ {
-					inCh := g*conv.InPerGroup + ic
-					for kh := 0; kh < conv.KH; kh++ {
-						ih := oh*conv.StrideH - conv.PadH + kh
-						if ih < 0 || ih >= h {
-							continue
-						}
-						for kw := 0; kw < conv.KW; kw++ {
-							iw := ow*conv.StrideW - conv.PadW + kw
-							if iw < 0 || iw >= w {
+	// Distinct output channels own disjoint planes and keep their original
+	// kernel accumulation order.
+	convolve := func(start, end int) {
+		for oc := start; oc < end; oc++ {
+			g := oc / outPerGroup
+			bias := float32(0)
+			if len(conv.Bias) > oc {
+				bias = conv.Bias[oc]
+			}
+			for oh := 0; oh < outH; oh++ {
+				for ow := 0; ow < outW; ow++ {
+					var sum float32
+					for ic := 0; ic < conv.InPerGroup; ic++ {
+						inCh := g*conv.InPerGroup + ic
+						for kh := 0; kh < conv.KH; kh++ {
+							ih := oh*conv.StrideH - conv.PadH + kh
+							if ih < 0 || ih >= h {
 								continue
 							}
-							xv := x[inCh*h*w+ih*w+iw]
-							wv := conv.Weight[oc*conv.InPerGroup*conv.KH*conv.KW+ic*conv.KH*conv.KW+kh*conv.KW+kw]
-							sum += xv * wv
+							for kw := 0; kw < conv.KW; kw++ {
+								iw := ow*conv.StrideW - conv.PadW + kw
+								if iw < 0 || iw >= w {
+									continue
+								}
+								xv := x[inCh*h*w+ih*w+iw]
+								wv := conv.Weight[oc*conv.InPerGroup*conv.KH*conv.KW+ic*conv.KH*conv.KW+kh*conv.KW+kw]
+								sum += xv * wv
+							}
 						}
 					}
+					out[oc*outH*outW+oh*outW+ow] = sum + bias
 				}
-				out[oc*outH*outW+oh*outW+ow] = sum + bias
 			}
 		}
+	}
+	if outH*outW >= 128 {
+		parallelRowsBatched(conv.OutChannels, convolve)
+	} else {
+		convolve(0, conv.OutChannels)
 	}
 	return out, outH, outW
 }
@@ -221,20 +230,33 @@ func parakeetSubsample(cfg ParakeetConfig, w ParakeetEncoderWeights, mel []float
 	flatDim := channels * wDim
 	proj := Weight{F32: w.SubsamplingOut.F32}
 	out = make([]float32, outT*cfg.Encoder.DModel)
-	frame := make([]float32, flatDim)
-	var projected []float32
-	for t := 0; t < outT; t++ {
-		// x is [channels][h][w]; one output timestep gathers every
-		// channel's row t, concatenated over the mel axis -- matching
-		// PyTorch's transpose(1,2).reshape(B,T,channels*mel) before the
-		// Linear projection.
-		for c := 0; c < channels; c++ {
-			copy(frame[c*wDim:(c+1)*wDim], x[c*h*wDim+t*wDim:c*h*wDim+(t+1)*wDim])
+	// Batch the final projection so Accelerate reads the weight matrix
+	// once per block. Limit the gathered activations to one MiB.
+	block := 1
+	if hasApplePrefillBLAS && flatDim > 0 && outT > 1 {
+		block = min(outT, 64, max(1, (1<<18)/flatDim))
+	}
+	frames := audioMatrixRows(block, flatDim)
+	projected := make([][]float32, block)
+	dim := cfg.Encoder.DModel
+	for first := 0; first < outT; first += block {
+		count := min(block, outT-first)
+		for i, frame := range frames[:count] {
+			t := first + i
+			// Gather one timestep as [channel][mel] before the projection.
+			for c := 0; c < channels; c++ {
+				row := (c*h + t) * wDim
+				copy(frame[c*wDim:(c+1)*wDim], x[row:row+wDim])
+			}
+			projected[i] = out[t*dim : (t+1)*dim]
 		}
-		proj.MatvecInto(frame, &projected)
-		copy(out[t*cfg.Encoder.DModel:(t+1)*cfg.Encoder.DModel], projected)
-		for i := range cfg.Encoder.DModel {
-			out[t*cfg.Encoder.DModel+i] += w.SubsamplingOutBias[i]
+		if count == 1 {
+			proj.MatvecInto(frames[0], &projected[0])
+		} else {
+			blasMatvecBatch(proj, frames[:count], projected[:count])
+		}
+		for _, row := range projected[:count] {
+			addInPlace(row, w.SubsamplingOutBias)
 		}
 	}
 	return out, outT, nil

@@ -17,8 +17,8 @@ import (
 // complete clip, so there is no session lifecycle to manage here. Safe for
 // concurrent use; TranscribeOffline calls do not overlap each other, since
 // ParakeetGreedyDecodeTDT's LSTM state is call-local, but callers wanting
-// real concurrent transcription throughput should use separate ParakeetModel
-// instances (each maps its own weights) rather than share one.
+// concurrent transcription throughput should use separate ParakeetModel
+// instances.
 type ParakeetModel struct {
 	mu      sync.Mutex
 	mmap    *MmapFile
@@ -38,16 +38,25 @@ func OpenParakeet(path string, logw io.Writer) (*ParakeetModel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening Parakeet model: %w", err)
 	}
-	cfg, weights, err := loadParakeetFile(path, mmap.Bytes(), logw)
+	phonon := strings.EqualFold(filepath.Ext(path), ".fermion")
+	cfg, weights, err := loadParakeetFile(path, mmap.Bytes(), logw, phonon)
 	if err != nil {
 		_ = mmap.Close()
 		return nil, err
 	}
+	// GGUF loading creates owned F32 weights. Only packed Phonon weights
+	// retain slices of the mapping during inference.
+	if !phonon {
+		if err := mmap.Close(); err != nil {
+			return nil, fmt.Errorf("unmapping Parakeet GGUF: %w", err)
+		}
+		mmap = nil
+	}
 	return &ParakeetModel{mmap: mmap, cfg: cfg, weights: weights}, nil
 }
 
-func loadParakeetFile(path string, data []byte, logw io.Writer) (ParakeetConfig, ParakeetWeights, error) {
-	if strings.EqualFold(filepath.Ext(path), ".fermion") {
+func loadParakeetFile(path string, data []byte, logw io.Writer, phonon bool) (ParakeetConfig, ParakeetWeights, error) {
+	if phonon {
 		config, err := readPhononConfig(path)
 		if err != nil {
 			return ParakeetConfig{}, ParakeetWeights{}, err

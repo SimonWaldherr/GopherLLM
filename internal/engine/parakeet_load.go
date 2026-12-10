@@ -3,23 +3,13 @@ package engine
 import (
 	"fmt"
 	"io"
+	"runtime"
 )
 
-// LoadParakeetModel loads a Parakeet-TDT GGUF's config and weights -- see
-// parakeet.go's doc comment for the architecture and tensor-family
-// overview. Every 2D linear weight loads as F32 the same way voxtral's
-// loaders already do (loadF32Vec/loadWeight's F32 branch is dtype-agnostic
-// up to the quantized-kernel dispatch this doesn't need, since
-// Weight.MatvecInto infers rows/cols from the caller's input length for
-// F32 weights regardless of quantization). No axis permutation is needed
-// for any tensor here: every multi-dimensional tensor inspected (the
-// subsampling Conv2d weights, the per-head pos_bias_u/v vectors, the
-// per-channel depthwise_conv kernel) has GGUF-native dims already ordered
-// so that a plain sequential byte copy reproduces PyTorch's own row-major
-// layout -- verified per-tensor against the shapes reported by
-// --list-tensors, the same way voxtral_official.go's safetensors path
-// needed none either, unlike GGUF's "voxtral.*" convention's transposed
-// mel filterbank.
+// LoadParakeetModel loads a Parakeet-TDT GGUF's config and owned F32 weights.
+// The stored value order matches the runtime layout for the linear layers,
+// subsampling kernels, position biases and depthwise kernels, so these
+// tensors can be expanded sequentially.
 func LoadParakeetModel(data []byte, gguf *GGUFFile, logw io.Writer) (ParakeetConfig, ParakeetWeights, error) {
 	config, err := loadParakeetConfig(gguf)
 	if err != nil {
@@ -32,9 +22,16 @@ func LoadParakeetModel(data []byte, gguf *GGUFFile, logw io.Writer) (ParakeetCon
 		return loadF32Vec(data, gguf.DataOffset, name, tensors, inferred)
 	}
 	f32Weight := func(name string, _, _ int) (Weight, error) {
-		w, err := loadWeight(data, gguf.DataOffset, name, tensors, inferred, true, false, false, false)
+		info := tensors[name]
+		numel := info.Numel()
+		// Limit worker dispatch to large matrices on the native NEON decoder.
+		parallel := runtime.GOARCH == "arm64" && info.DType == GGMLTypeQ8_0 && numel >= 1<<19 && numThreads() > 1
+		w, err := loadWeight(data, gguf.DataOffset, name, tensors, inferred, !parallel, parallel, false, false)
 		if err != nil {
 			return Weight{}, err
+		}
+		if parallel {
+			return Weight{F32: expandParakeetQ8(w.Raw, numel)}, nil
 		}
 		if w.F32 == nil {
 			return Weight{}, fmt.Errorf("expected f32-decodable tensor for %s", name)
@@ -54,6 +51,19 @@ func LoadParakeetModel(data []byte, gguf *GGUFFile, logw io.Writer) (ParakeetCon
 		return pieces, nil
 	}
 	return loadParakeetWeights(config, f32, f32Weight, vocab, logw)
+}
+
+// Expand directly into the final F32 buffer. Each worker writes whole
+// quantization blocks through the same decoder as the serial load path.
+func expandParakeetQ8(raw []byte, numel int) []float32 {
+	blockSize := GGMLTypeQ8_0.BlockSize()
+	blockBytes, _ := GGMLTypeQ8_0.BlockBytes()
+	blocks := min(numel/blockSize, len(raw)/blockBytes)
+	out := make([]float32, numel)
+	parallelChunks(blocks, func(start, end int) {
+		DequantRowQ8_0Into(raw[start*blockBytes:end*blockBytes], (end-start)*blockSize, out[start*blockSize:end*blockSize])
+	})
+	return out
 }
 
 // The loaders share the same FastConformer and TDT tensor layout. The

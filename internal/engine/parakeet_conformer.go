@@ -260,54 +260,64 @@ func parakeetRelPosSelfAttention(xs [][]float32, attn ParakeetEncoderAttention, 
 
 	scale := float32(1 / math.Sqrt(float64(headDim)))
 	out := audioMatrixRows(t, dModel)
-	scores := make([]float32, t)
-	qu := make([]float32, headDim)
-	qv := make([]float32, headDim)
-	for h := 0; h < nHeads; h++ {
-		off := h * headDim
-		uBias := attn.PosBiasU[off : off+headDim]
-		vBias := attn.PosBiasV[off : off+headDim]
-		for qi := 0; qi < t; qi++ {
-			qh := q[qi][off : off+headDim]
-			for d := 0; d < headDim; d++ {
-				qu[d] = qh[d] + uBias[d]
-				qv[d] = qh[d] + vBias[d]
-			}
-			maxScore := negMaxF32
-			for ki := 0; ki < t; ki++ {
-				kh := k[ki][off : off+headDim]
-				ac := DotF32(qu, kh)
-				// See this file's doc comment: rawPosScore index for
-				// (qi,ki) is (t-1)-qi+ki within the posProj rows this
-				// function already extracted (index 0 == relative
-				// position +(T-1)).
-				ph := posProj[(t-1)-qi+ki][off : off+headDim]
-				bd := DotF32(qv, ph)
-				s := (ac + bd) * scale
-				scores[ki] = s
-				if s > maxScore {
-					maxScore = s
+	// Heads read the same projections and write disjoint output columns.
+	attend := func(first, end int) {
+		scratch := attnScoresPool.Get().(*[]float32)
+		ensureLenNoClear(scratch, t+2*headDim)
+		defer attnScoresPool.Put(scratch)
+		scores := (*scratch)[:t]
+		qu, qv := (*scratch)[t:t+headDim], (*scratch)[t+headDim:]
+		for h := first; h < end; h++ {
+			off := h * headDim
+			uBias := attn.PosBiasU[off : off+headDim]
+			vBias := attn.PosBiasV[off : off+headDim]
+			for qi := 0; qi < t; qi++ {
+				qh := q[qi][off : off+headDim]
+				for d := 0; d < headDim; d++ {
+					qu[d] = qh[d] + uBias[d]
+					qv[d] = qh[d] + vBias[d]
 				}
-			}
-			var sum float32
-			for ki := 0; ki < t; ki++ {
-				e := fastExpF32(scores[ki] - maxScore)
-				scores[ki] = e
-				sum += e
-			}
-			inv := float32(1)
-			if sum > 0 {
-				inv = 1 / sum
-			}
-			ctx := out[qi][off : off+headDim]
-			for ki := 0; ki < t; ki++ {
-				wgt := scores[ki] * inv
-				if wgt == 0 {
-					continue
+				maxScore := negMaxF32
+				for ki := 0; ki < t; ki++ {
+					kh := k[ki][off : off+headDim]
+					ac := DotF32(qu, kh)
+					// See this file's doc comment: rawPosScore index for
+					// (qi,ki) is (t-1)-qi+ki within the posProj rows this
+					// function already extracted (index 0 == relative
+					// position +(T-1)).
+					ph := posProj[(t-1)-qi+ki][off : off+headDim]
+					bd := DotF32(qv, ph)
+					s := (ac + bd) * scale
+					scores[ki] = s
+					if s > maxScore {
+						maxScore = s
+					}
 				}
-				AxpyF32(ctx, wgt, v[ki][off:off+headDim])
+				var sum float32
+				for ki := 0; ki < t; ki++ {
+					e := fastExpF32(scores[ki] - maxScore)
+					scores[ki] = e
+					sum += e
+				}
+				inv := float32(1)
+				if sum > 0 {
+					inv = 1 / sum
+				}
+				ctx := out[qi][off : off+headDim]
+				for ki := 0; ki < t; ki++ {
+					wgt := scores[ki] * inv
+					if wgt == 0 {
+						continue
+					}
+					AxpyF32(ctx, wgt, v[ki][off:off+headDim])
+				}
 			}
 		}
+	}
+	if t >= 32 && nHeads > 1 {
+		parallelChunks(nHeads, attend)
+	} else {
+		attend(0, nHeads)
 	}
 
 	proj := audioMatrixRows(t, dModel)

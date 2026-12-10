@@ -2,9 +2,34 @@ package engine
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"testing"
 )
+
+func TestParakeetQ8ExpansionMatchesSerial(t *testing.T) {
+	setPerformanceThreads(t, 3)
+	const blocks = 16386
+	raw := make([]byte, blocks*34)
+	for block := range blocks {
+		q := raw[block*34:]
+		binary.LittleEndian.PutUint16(q, 0x3000+uint16(block%1024))
+		for i := range 32 {
+			q[2+i] = byte(block*13 + i*7)
+		}
+	}
+	// Partial input and output blocks must leave the same zero-filled tail
+	// as the serial path for truncated tensors.
+	const numel = blocks*32 + 3
+	raw = raw[:len(raw)-1]
+	want := DequantRowQ8_0(raw, numel)
+	got := expandParakeetQ8(raw, numel)
+	for i := range want {
+		if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+			t.Fatalf("value %d: expanded %g, serial %g", i, got[i], want[i])
+		}
+	}
+}
 
 func TestParakeetDecodeTokens(t *testing.T) {
 	vocab := []string{"<unk>", "Hello", "▁world", "▁", "!"}

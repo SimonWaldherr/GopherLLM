@@ -81,6 +81,52 @@ word-error-rate improvement. It does verify identical text, token sequences
 and every encoder-output bit across all twelve requests. No complete Voxtral
 transcription timing is claimed from the component results.
 
+## Parallel Parakeet encoder and batched stem projection
+
+The FastConformer runs independent convolution output channels and attention
+heads on separate workers while keeping each channel's accumulation order.
+The stem gathers up to 64 frames at a time for its final Accelerate
+projection, with at most 1 MiB of gathered frames on the tested checkpoint.
+
+On the M2 Max with eight workers, the same local Parakeet-TDT-0.6B-v3
+Q8_0 checkpoint transcribed two 16 kHz synthesized speech recordings.
+Two processes per build ran in baseline, candidate, candidate, baseline
+order. Each timed three requests per recording after warm-up with
+weights already loaded.
+
+| Audio length | Median before | After |
+|---|---:|---:|
+| 3.61 s | 327.0 ms | 219.1 ms |
+| 21.57 s | 2.047 s | 1.047 s |
+
+Both clips yielded identical token IDs and text. The largest absolute
+encoder-output difference was `1.70e-6` after switching the stem to batched
+FP32. Go allocation traffic increased by about 0.7–1.0 MiB per request.
+Median peak process RSS for the combined run was 5.45 GiB in both builds.
+
+## Parakeet GGUF startup
+
+On arm64, Parakeet expands large Q8_0 matrices directly into their final
+FP32 buffers by quantization block. The GGUF mapping is released after load,
+once all tensors are owned. Phonon keeps its mapping for the packed weights
+used by inference.
+
+The local Q8_0 GGUF and 3.61-second recording above ran on the M2 Max with
+eight workers. Four fresh processes per build ran in ABBA ABBA order with a
+primed filesystem cache. Each process opened the model and transcribed once.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Model load | 258.60 ms | 208.85 ms |
+| First transcription after load | 240.21 ms | 240.55 ms |
+| Open through first transcript | 499.80 ms | 449.40 ms |
+| Peak process RSS | 3.191 GiB | 3.056 GiB |
+| Page faults reported by macOS `time` | 64 | 64 |
+
+Separate end-to-end comparisons of the 3.61- and 21.57-second recordings
+produced identical encoder bits, token IDs and text. This run measures
+startup with warm file pages.
+
 ## Memory and validation
 
 At seven seconds, Voxtral frontend allocations fell from about 1.47 MB to
