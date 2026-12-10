@@ -319,3 +319,70 @@ GOPHERLLM_VOXTRAL_MODEL=/path/to/model.gguf \
 GOMAXPROCS=8 go test -tags metal ./internal/engine -run '^$' \
   -bench '^BenchmarkVoxtralStreamConv$' -benchtime=550ms -benchmem
 ```
+
+## Tiled causal attention for offline Voxtral
+
+The Accelerate encoder groups queries into tiles of up to 128 frames.
+Each tile scores only the keys it can see within the causal sliding window
+and reuses one score allocation across all tiles. With the 750-frame
+checkpoint window, score scratch fits in 4 MiB across all workers. Small
+live pushes use one matrix product per head for each attention stage.
+
+On the M2 Max with eight workers, Voxtral Mini 4B Realtime Q6_K encoded the
+same 21.57 seconds of synthesized speech. Two processes per build ran in
+baseline, candidate, candidate, baseline order with two timed encodes per
+process. Weight loading was outside the timer.
+
+| Offline audio encoder | Before | After |
+| --- | ---: | ---: |
+| Median time | 2.805 s | 2.042 s |
+| Median Go allocation traffic | 181.39 MiB | 180.48 MiB |
+
+A separate end-to-end pair with Metal decoding took 7.815 s and 6.382 s
+after model loading. Both runs produced the same 335-byte transcript.
+The benchmark covers the offline recording path. The causal attention
+tests cover window boundaries and the transition between query tiles.
+
+## Offline transcription with batched Metal prefill
+
+The offline Metal decoder batches the known teacher-forced prefix. It
+publishes the new rows to its private K/V cache and releases the temporary
+prefill buffers before generation. The audio encoder parallelizes SiLU over
+frame rows and reuses the untransposed key and normalization slabs after
+their last consumers.
+
+Voxtral Mini 4B Realtime processed the same 21.57-second synthesized clip
+with eight CPU workers and Metal decoding on the 32 GiB M2 Max. Each
+sample timed one complete offline transcription after opening the model.
+The table gives medians of two samples per build and quantization.
+Three samples with more than 170,000 process page faults were left out
+of these medians. Additional runs supplied the comparison samples.
+
+| GGUF | Transcription before → after | Go allocation traffic before → after | Peak process RSS before → after |
+| --- | ---: | ---: | ---: |
+| Q4_K_M | 6.367 → 6.115 s | 181 → 176 MiB | 4.57 → 4.56 GiB |
+| Q6_K | 7.039 → 6.241 s | 181 → 171 MiB | 4.72 → 4.74 GiB |
+
+Within each quantization, every run produced a byte-identical transcript.
+The Metal regression test compares generated tokens and normalized hidden
+states after batched and serial prefill, checks cancellation before
+publication and verifies temporary prefill buffer release.
+
+### Parallel encoder weight preparation
+
+When opening a recording model with Accelerate, workers expand quantized
+rows directly into disjoint regions of each encoder matrix. Each matrix is
+published after all rows finish and cancellation is checked.
+
+On the M2 Max with eight workers, a warm filesystem cache and Metal enabled,
+one model open per process ran in baseline, candidate, candidate, baseline
+order. Closing the model was outside the timer.
+
+| GGUF | Median model open before → after | Peak process RSS before → after |
+| --- | ---: | ---: |
+| Q4_K_M | 1.174 → 0.453 s | 4.28 → 4.28 GiB |
+| Q6_K | 1.369 → 0.388 s | 4.45 → 4.45 GiB |
+
+Both quantizations reproduced their existing 21.57-second offline
+transcripts byte for byte. The expansion test also compares every
+element of the parallel Q4_K and Q6_K output with serial row extraction.

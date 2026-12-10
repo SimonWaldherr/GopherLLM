@@ -3,6 +3,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"math"
 	"math/rand"
 	"testing"
@@ -89,6 +91,56 @@ func TestVoxtralMetalStreamingParityAndCompaction(t *testing.T) {
 	}
 	if gpu.physical >= gpu.capacity {
 		t.Fatal("cache was not compacted")
+	}
+}
+
+func TestVoxtralMetalOfflinePrefillMatchesSerial(t *testing.T) {
+	cfg, w, state, rng := voxtralMetalDecoderFixture(t)
+	makeDecoder := func() *voxtralMetalDecoder {
+		fast := newVoxtralFastDecoder(cfg, w, state)
+		if fast == nil {
+			t.Fatal("Metal decoder was not created")
+		}
+		t.Cleanup(fast.Close)
+		return fast.(*voxtralMetalDecoder)
+	}
+	serial, batch := makeDecoder(), makeDecoder()
+	const prefix, suffix = 17, 7
+	dim := cfg.Decoder.HiddenSize
+	input := make([]float32, (prefix+suffix)*dim)
+	for i := range input {
+		input[i] = float32(rng.NormFloat64()) * .2
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ok, err := batch.prefillPrefix(ctx, input[:prefix*dim], prefix); ok || !errors.Is(err, context.Canceled) || batch.physical != 0 {
+		t.Fatalf("canceled prefill updated the cache: %t, %v", ok, err)
+	}
+	if ok, err := batch.prefillPrefix(t.Context(), input[:prefix*dim], prefix); !ok || err != nil {
+		t.Fatalf("offline prefill: %t, %v (%s)", ok, err, MetalError())
+	}
+	if batch.physical != prefix || batch.decoder.PrefillScratchBytes() != 0 {
+		t.Fatal("offline prefill did not publish its prefix and release scratch")
+	}
+	before, after := make([]float32, dim), make([]float32, dim)
+	for pos := range prefix + suffix {
+		row := input[pos*dim : (pos+1)*dim]
+		want, err := serial.step(row, pos, pos >= prefix, nil, before)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pos < prefix {
+			continue
+		}
+		got, err := batch.step(row, pos, true, nil, after)
+		if err != nil || got != want {
+			t.Fatalf("position %d: token %d, want %d (%v)", pos, got, want, err)
+		}
+		for i, v := range after {
+			if delta := math.Abs(float64(v - before[i])); delta > 2e-4 || math.IsNaN(delta) {
+				t.Fatalf("position %d dimension %d: batched %g, serial %g", pos, i, v, before[i])
+			}
+		}
 	}
 }
 

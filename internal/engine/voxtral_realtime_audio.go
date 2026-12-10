@@ -280,9 +280,8 @@ type voxtralEncoderState struct {
 // live outside this workspace: adapter downsampling can retain some of them
 // until a later push.
 type voxtralEncoderScratch struct {
-	q, k, v, attnOut                    voxtralAudioMatrix
-	outProj, normed                     voxtralAudioMatrix
-	ffnGate, ffnUp, ffnDown             voxtralAudioMatrix
+	q, k, v, normed                     voxtralAudioMatrix
+	ffnGate, ffnUp                      voxtralAudioMatrix
 	ropeSin, ropeCos, sin, cos, invFreq []float32
 	scores, offlineKHead, offlineVHead  []float32
 	ropeHeadDim                         int
@@ -293,7 +292,7 @@ const voxtralEncoderScratchRetentionBytes = 64 << 20
 
 func (s *voxtralEncoderScratch) retainedBytes() uint64 {
 	var size uint64
-	for _, m := range []*voxtralAudioMatrix{&s.q, &s.k, &s.v, &s.attnOut, &s.outProj, &s.normed, &s.ffnGate, &s.ffnUp, &s.ffnDown} {
+	for _, m := range []*voxtralAudioMatrix{&s.q, &s.k, &s.v, &s.normed, &s.ffnGate, &s.ffnUp} {
 		// A row header occupies at most 24 bytes on supported platforms.
 		size += uint64(cap(m.data))*4 + uint64(cap(m.rows))*24
 	}
@@ -316,6 +315,21 @@ type voxtralAudioMatrix struct {
 
 func (b *voxtralAudioMatrix) resize(rows, cols int) [][]float32 {
 	return resizeMatrixRows(&b.data, &b.rows, rows, cols, false)
+}
+
+type voxtralEncoderActivationTask struct {
+	ctx      context.Context
+	gate, up [][]float32
+}
+
+func (t *voxtralEncoderActivationTask) runRows(start, end int) {
+	for i := start; i < end; i++ {
+		if t.ctx.Err() != nil {
+			return
+		}
+		// The down projection only consumes the activated gate.
+		siluMulF32(t.gate[i], t.up[i], t.gate[i])
+	}
 }
 
 // reserveKV preserves a contiguous view for attention. Small pushes can reuse
@@ -433,12 +447,10 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 	q := scratch.q.resize(n, qkvDim)
 	k := scratch.k.resize(n, qkvDim)
 	v := scratch.v.resize(n, qkvDim)
-	attnOut := scratch.attnOut.resize(n, qkvDim)
-	outProj := scratch.outProj.resize(n, dim)
 	normed := scratch.normed.resize(n, dim)
 	ffnGateOut := scratch.ffnGate.resize(n, cfg.Encoder.FFNDim)
 	ffnUpOut := scratch.ffnUp.resize(n, cfg.Encoder.FFNDim)
-	ffnDownOut := scratch.ffnDown.resize(n, dim)
+	activate := voxtralEncoderActivationTask{ctx: ctx, gate: ffnGateOut, up: ffnUpOut}
 
 	ensureLenNoClear(&scratch.ropeSin, n*(headDim/2))
 	ensureLenNoClear(&scratch.ropeCos, n*(headDim/2))
@@ -528,6 +540,9 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 			}
 		}
 
+		// Attention reads the transposed K/V, so its output can reuse the
+		// token-major key rows. Only the head-major copies enter the cache.
+		attnOut := k
 		if !blasAttentionBatch(q, kHead, vHead, attnOut, heads, headDim, past, window, stride, scale) {
 			ensureLenNoClear(&scratch.scores, total)
 			scores := scratch.scores
@@ -567,15 +582,17 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 				}
 			}
 		}
-		blasMatvecBatch(layer.Out, attnOut, outProj)
+		// The input to Q/K/V is dead. Reuse its slab for the two residual
+		// updates, both of which have the model's hidden width.
+		blasMatvecBatch(layer.Out, attnOut, normed)
 		for t := range n {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			if len(layer.OutB) >= dim {
-				addInPlace(outProj[t], layer.OutB[:dim])
+				addInPlace(normed[t], layer.OutB[:dim])
 			}
-			addInPlace(x[t], outProj[t])
+			addInPlace(x[t], normed[t])
 		}
 
 		for t := range n {
@@ -586,23 +603,19 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 		}
 		blasMatvecBatch(layer.FFNGate, normed, ffnGateOut)
 		blasMatvecBatch(layer.FFNUp, normed, ffnUpOut)
-		for t := range n {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			// Each activation consumes its gate element before replacing it.
-			// No later encoder stage needs the unactivated gate projection.
-			siluMulF32(ffnGateOut[t], ffnUpOut[t], ffnGateOut[t])
+		parallelRowsBatchedTask(n, &activate)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		blasMatvecBatch(layer.FFNDown, ffnGateOut, ffnDownOut)
+		blasMatvecBatch(layer.FFNDown, ffnGateOut, normed)
 		for t := range n {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			if len(layer.FFNDownB) >= dim {
-				addInPlace(ffnDownOut[t], layer.FFNDownB[:dim])
+				addInPlace(normed[t], layer.FFNDownB[:dim])
 			}
-			addInPlace(x[t], ffnDownOut[t])
+			addInPlace(x[t], normed[t])
 		}
 	}
 

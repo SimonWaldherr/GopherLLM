@@ -8,10 +8,10 @@ import (
 )
 
 func TestVoxtralBatchedAttentionMatchesCausalReference(t *testing.T) {
-	const n, heads, dim = 5, 2, 8
-	for _, shape := range [][2]int{{7, 4}, {159, 127}, {159, 128}, {159, 131}} {
-		past, window := shape[0], shape[1]
-		t.Run(fmt.Sprint(window), func(t *testing.T) {
+	const heads, dim = 2, 8
+	for _, shape := range [][3]int{{5, 7, 4}, {5, 159, 127}, {5, 159, 128}, {5, 159, 131}, {139, 17, 37}, {139, 17, 0}} {
+		n, past, window := shape[0], shape[1], shape[2]
+		t.Run(fmt.Sprintf("%d-%d-%d", n, past, window), func(t *testing.T) {
 			total := n + past
 			q, out := make([][]float32, n), make([][]float32, n)
 			for i := range q {
@@ -34,7 +34,11 @@ func TestVoxtralBatchedAttentionMatchesCausalReference(t *testing.T) {
 				for h := range heads {
 					want := make([]float64, dim)
 					denom := 0.0
-					for j := past + row - window + 1; j <= past+row; j++ {
+					start := 0
+					if window > 0 {
+						start = max(0, past+row-window+1)
+					}
+					for j := start; j <= past+row; j++ {
 						score := 0.0
 						for d := range dim {
 							score += float64(q[row][h*dim+d]) * float64(k[(h*total+j)*dim+d])

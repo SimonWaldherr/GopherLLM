@@ -30,6 +30,26 @@ func TestVoxtralFFNGateReuse(t *testing.T) {
 	}
 }
 
+func TestVoxtralParallelFFNActivation(t *testing.T) {
+	const n, width = 65, 257
+	setPerformanceThreads(t, 4)
+	gate := voxtralEncoderTestRows(0, n, width)
+	up := voxtralEncoderTestRows(n, n, width)
+	want := audioMatrixRows(n, width)
+	for i := range n {
+		siluMulF32(gate[i], up[i], want[i])
+	}
+	task := voxtralEncoderActivationTask{ctx: context.Background(), gate: gate, up: up}
+	parallelRowsBatchedTask(n, &task)
+	for i, row := range gate {
+		for j, v := range row {
+			if math.Float32bits(v) != math.Float32bits(want[i][j]) {
+				t.Fatalf("row %d element %d: activation changed with parallel batches", i, j)
+			}
+		}
+	}
+}
+
 func voxtralEncoderTestRows(start, n, dim int) [][]float32 {
 	rows := audioMatrixRows(n, dim)
 	for i := range rows {

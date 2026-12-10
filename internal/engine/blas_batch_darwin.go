@@ -36,15 +36,33 @@ func prepareVoxtralStreamWeights(ctx context.Context, w *VoxtralRealtimeWeights)
 				continue
 			}
 			data := make([]float32, m.Rows*m.Cols)
-			var row []float32
-			for r := range m.Rows {
-				m.RowInto(r, m.Cols, &row)
-				copy(data[r*m.Cols:], row)
+			task := voxtralWeightExpansion{ctx: ctx, weight: *m, output: data}
+			parallelRowsBatchedTask(m.Rows, &task)
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			m.F32 = data
 		}
 	}
 	return nil
+}
+
+type voxtralWeightExpansion struct {
+	ctx    context.Context
+	weight Weight
+	output []float32
+}
+
+func (t *voxtralWeightExpansion) runRows(start, end int) {
+	cols := t.weight.Cols
+	for r := start; r < end; r++ {
+		if t.ctx.Err() != nil {
+			return
+		}
+		// Workers write disjoint rows directly into the final matrix.
+		row := t.output[r*cols : (r+1)*cols : (r+1)*cols]
+		t.weight.RowInto(r, cols, &row)
+	}
 }
 
 func blasMatvecBatch(w Weight, xs, outs [][]float32) {
@@ -95,8 +113,6 @@ func blasAttentionBatch(q [][]float32, k, v []float32, out [][]float32, heads, d
 	}
 	b := blasScratchBuf.Get().(*blasScratchPool)
 	defer blasScratchBuf.Put(b)
-	workers := voxtralblas.AttentionWorkers(n, total, heads, numThreads())
-	ensureLenNoClear(&b.scores, workers*n*total)
 	queries, directQueries := contiguousBatchRows(q, width)
 	output, directOutput := contiguousBatchRows(out, width)
 	directOutput = directOutput && len(out) == n && !batchSlicesOverlap(output, k) && !batchSlicesOverlap(output, v)
@@ -111,7 +127,32 @@ func blasAttentionBatch(q [][]float32, k, v []float32, out [][]float32, heads, d
 		ensureLenNoClear(&b.output, n*width)
 		output = b.output
 	}
-	voxtralblas.AttentionWithWorkers(n, total, heads, dim, past, window, stride, scale, queries, k, v, b.scores, output, workers)
+	// Offline batches need only the causal keys for each query tile. Keep
+	// short live pushes in one GEMM and retain the original per-head stride.
+	rows := min(n, 128)
+	maxKeys := total
+	if window > 0 && n > rows {
+		maxKeys = min(total, window+rows-1)
+	}
+	workers := voxtralblas.AttentionWorkers(rows, maxKeys, heads, numThreads())
+	const scoreElements = 1 << 20 // Four MiB shared by all attention workers.
+	rows = max(1, min(rows, scoreElements/maxKeys/workers))
+	tiledWindow := window > 0 && rows < n
+	if tiledWindow {
+		maxKeys = min(total, window+rows-1)
+	}
+	ensureLenNoClear(&b.scores, workers*rows*maxKeys)
+	for first := 0; first < n; first += rows {
+		count := min(rows, n-first)
+		queryPos := past + first
+		keyStart := 0
+		if tiledWindow {
+			keyStart = max(0, queryPos-window+1)
+		}
+		keys := queryPos + count - keyStart
+		voxtralblas.AttentionWithWorkers(count, keys, heads, dim, queryPos-keyStart, window, stride, scale,
+			queries[first*width:], k[keyStart*dim:], v[keyStart*dim:], b.scores[:workers*count*keys], output[first*width:], workers)
+	}
 	if !directOutput {
 		for t := range out {
 			copy(out[t], output[t*width:(t+1)*width])

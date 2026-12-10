@@ -3898,6 +3898,30 @@ func (d *Decoder) PrefillGenerationF16(ctx context.Context, input, sn, cs, tempe
 	return decoderPrefillGeneration(d, ctx, input, sn, cs, temperature, start, batch, interleaved, tiled, keys, values, residual, output, last)
 }
 
+// PrefillPrivatePrefix populates a fresh decoder's private KV buffers without
+// publishing hidden states. The one-shot graph releases its scratch afterward.
+func (d *Decoder) PrefillPrivatePrefix(ctx context.Context, input, sn, cs, temperature []float32, batch int, interleaved bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if d == nil || d.ptr == nil || d.halfKV || d.littleBit || batch < 2 || batch > min(256, d.maxlen) ||
+		len(input) != batch*d.dim || len(sn) != batch*64 || len(cs) != batch*64 || len(temperature) != batch {
+		return false, nil
+	}
+	for layer := range d.sharedK {
+		if d.sharedK[layer] != nil || d.sharedV[layer] != nil {
+			return false, nil
+		}
+	}
+	ok := bool(C.gllm_prefill_batch(d.ptr, floatPtr(input), floatPtr(sn), floatPtr(cs), floatPtr(temperature),
+		0, C.int(batch), C.bool(interleaved), true, nil, nil, 1, C.GLLM_PREFILL_KV_ONLY))
+	err := ctx.Err()
+	publish := ok && err == nil
+	C.gllm_prefill_finish_private_prefix(d.ptr, C.int(batch), C.bool(publish))
+	runtime.KeepAlive(d)
+	return publish, err
+}
+
 func decoderPrefillGeneration[T float32 | uint16](d *Decoder, ctx context.Context, input, sn, cs, temperature []float32, start, batch int, interleaved, tiled bool, keys, values [][]T, residual, output []float32, last bool) (bool, error) {
 	mode := C.GLLMPrefillOutput(C.GLLM_PREFILL_KV_ONLY)
 	if last {

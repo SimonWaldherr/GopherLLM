@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"math"
 
@@ -104,6 +105,27 @@ func newVoxtralFastDecoder(cfg VoxtralRealtimeConfig, w VoxtralRealtimeWeights, 
 
 func (s *voxtralMetalDecoder) Step(input []float32, pos int, generate bool) (int, error) {
 	return s.step(input, pos, generate, nil, nil)
+}
+
+func (s *voxtralMetalDecoder) prefillPrefix(ctx context.Context, input []float32, batch int) (bool, error) {
+	if s.physical != 0 || batch < 2 || batch > s.capacity {
+		return false, nil
+	}
+	const pairs = 64
+	sin := make([]float32, batch*pairs)
+	cos := make([]float32, batch*pairs)
+	temperature := make([]float32, batch)
+	for pos := range batch {
+		prepareRopeScratch(pos, 128, 128, s.inv, 1, &s.sin, &s.cos)
+		copy(sin[pos*pairs:], s.sin)
+		copy(cos[pos*pairs:], s.cos)
+		temperature[pos] = 1
+	}
+	ok, err := s.decoder.PrefillPrivatePrefix(ctx, input, sin, cos, temperature, batch, s.interleaved)
+	if ok {
+		s.physical = batch
+	}
+	return ok, err
 }
 
 func (s *voxtralMetalDecoder) step(input []float32, pos int, generate bool, residual, normed []float32) (int, error) {

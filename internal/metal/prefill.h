@@ -393,12 +393,20 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
 static void gllm_prefill_publish_cache(void* ptr,int layer,int start_pos,int batch,void* k,void* v) {
  GLLMDecoder* d=ptr;GLLMPrefill* p=d->prefill;GLLMDecodeLayer* l=&d->layer[layer];
  NSUInteger stride=(NSUInteger)d->kvheads*128*(d->halfKV?sizeof(uint16_t):sizeof(float)),bytes=(NSUInteger)batch*stride,offset=(NSUInteger)layer*bytes,dst=(NSUInteger)start_pos*stride;
- memcpy((char*)k+dst,(char*)[p->b[PF_PENDING_K] contents]+offset,bytes);
- memcpy((char*)v+dst,(char*)[p->b[PF_PENDING_V] contents]+offset,bytes);
+ if(k!=NULL && v!=NULL){
+  memcpy((char*)k+dst,(char*)[p->b[PF_PENDING_K] contents]+offset,bytes);
+  memcpy((char*)v+dst,(char*)[p->b[PF_PENDING_V] contents]+offset,bytes);
+ }
  if(!l->sharedKV){
   memcpy((char*)[l->k contents]+dst,(char*)[p->b[PF_PENDING_K] contents]+offset,bytes);
   memcpy((char*)[l->v contents]+dst,(char*)[p->b[PF_PENDING_V] contents]+offset,bytes);
  }
+}
+static void gllm_prefill_finish_private_prefix(void* ptr,int batch,bool publish) {
+ GLLMDecoder* d=ptr;
+ if(publish)for(int layer=0;layer<d->layers;layer++)gllm_prefill_publish_cache(d,layer,0,batch,NULL,NULL);
+ gllm_prefill_release(d->prefill);
+ d->prefill=NULL;
 }
 static void gllm_prefill_publish_output(void* ptr,int batch,float* residual,float* output,GLLMPrefillOutput mode) {
  GLLMDecoder* d=ptr;GLLMPrefill* p=d->prefill;NSUInteger bytes=(NSUInteger)batch*d->dim*sizeof(float);

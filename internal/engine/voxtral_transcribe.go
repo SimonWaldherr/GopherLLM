@@ -191,10 +191,36 @@ func decodeVoxtralRealtimeOffline(ctx context.Context, cfg VoxtralRealtimeConfig
 
 	decodeStart := time.Now()
 	var prevToken int
+	first := 0
+	// The initial tokens are known. Batch their KV updates on eligible Metal
+	// decoders and leave the final prompt position to select the first token.
+	if prefix, ok := fast.(interface {
+		prefillPrefix(context.Context, []float32, int) (bool, error)
+	}); ok && L >= 3 && L <= 64 {
+		dim := cfg.Decoder.HiddenSize
+		input := make([]float32, (L-1)*dim)
+		for pos, token := range promptIDs[:L-1] {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			row := input[pos*dim : (pos+1)*dim : (pos+1)*dim]
+			if err := embedVoxtralRealtimeTokenInto(cfg, w, token, &row); err != nil {
+				return "", fmt.Errorf("prefill pos %d: embedding token %d: %w", pos, token, err)
+			}
+			addInPlace(row, audioEmbeds[pos])
+		}
+		batched, err := prefix.prefillPrefix(ctx, input, L-1)
+		if err != nil {
+			return "", err
+		}
+		if batched {
+			first = L - 1
+		}
+	}
 	// RowInto replaces the entire token row on each call. Fuse audio into this
 	// owned request scratch; CPU and Metal steps consume the input before return.
 	var fused []float32
-	for pos := range L {
+	for pos := first; pos < L; pos++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
