@@ -656,6 +656,55 @@ go test ./internal/engine -run '^TestGQA4WeightedValuesF16BitExact$' \
   -bench '^BenchmarkGQA4WeightedValuesF16$/^rows=(1024|4096)$' -count=3
 ```
 
+### Paired key scoring with FP16 KV
+
+On the M2 Max, the CPU scores two cached keys per group of four
+128-channel queries from 512 visible positions. Both keys reuse the
+loaded query vectors and retain the original FP32 accumulation order.
+`GOPHERLLM_ARM64_BULK_ATTENTION_SCORES=0` selects the per-row scorer.
+
+With eight CPU threads and Q4_K_M weights, 24 decode positions used
+fixed input IDs and alternated ABBA and BAAB order after prefill.
+All logits, residuals, normalized hidden states, and new FP16 KV rows
+matched bitwise. Each pair reused one model mapping and KV allocation.
+
+| Checkpoint | Prefix | Per-row → paired, decode steps/s | Median paired gain | FP16 KV |
+| --- | ---: | ---: | ---: | ---: |
+| Ministral 3B Instruct | 768 | 32.31 → 33.19 | +2.86% | 80.44 MiB |
+| Ministral 14B Reasoning | 512 | 10.94 → 11.07 | +1.60% | 83.75 MiB |
+
+Peak process RSS across each comparison was 2.18 and 7.49 GiB,
+respectively. The timed windows recorded zero and 27 major faults
+across both modes. The isolated 512-row score pass fell from 13.22 to
+6.89 µs with no allocations.
+
+```sh
+go test ./internal/engine -run '^TestAttentionScores4x128F16BitExact$' \
+  -bench '^BenchmarkAttentionScores4x128F16$' -count=3
+```
+
+### Vector exponent during attention
+
+The ARM64 attention path evaluates four shifted scores at once using
+the SiLU kernel's existing exponential polynomial. Summing the resulting
+weights in score order preserves the scalar denominator and uses the
+same workspace. On M2 Max the bulk-score policy enables this path from
+128 visible positions.
+
+With the same FP16 KV and fixed inputs, Ministral 3B at a 768-token
+prefix improved from 33.10 to 33.48 CPU decode steps/s. The candidate
+was faster at 23 of 24 positions, with a median paired gain of 1.16%.
+Ministral 14B at a 512-token prefix recorded 9.32 and 9.48 steps/s,
+with 12 of 24 positions faster and a median paired change of −0.18%.
+Both comparisons produced bitwise identical logits, hidden states and
+KV rows. The isolated 512-score pass fell from 1.89 to 0.49 µs
+without allocations.
+
+```sh
+go test ./internal/engine -run '^TestAttentionExpWeightsNEONBitExact$' \
+  -bench '^BenchmarkAttentionExpWeightsNEON$'
+```
+
 ## ARM64 Q6_K offset accumulation
 
 The Q6_K row kernel reads each activation sum directly from its SIMD

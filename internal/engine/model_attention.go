@@ -233,20 +233,24 @@ func onlineAttentionGroup4F16(queries []float32, keys, values []uint16, keyStrid
 	scores := (*scratch)[:scoreLen]
 	denoms := (*scratch)[scoreLen : scoreLen+queryHeads]
 
-	n := 0
-	for t := startT; t <= endT; t++ {
-		kOff := t * keyStride
-		if kOff+keyHeadDim > len(keys) {
-			break
+	n := span
+	if keyHeadDim != 128 || !useBulkAttentionScores(512, span) ||
+		!attentionScores4x128F16(queries, keys, scores, keyStride, startT, span, scale) {
+		n = 0
+		for t := startT; t <= endT; t++ {
+			kOff := t * keyStride
+			if kOff+keyHeadDim > len(keys) {
+				break
+			}
+			s0, s1, s2, s3 := dotF32F16x4(
+				&queries[0], &queries[keyHeadDim], &queries[2*keyHeadDim], &queries[3*keyHeadDim],
+				&keys[kOff], keyHeadDim)
+			scores[n] = s0 * scale
+			scores[span+n] = s1 * scale
+			scores[2*span+n] = s2 * scale
+			scores[3*span+n] = s3 * scale
+			n++
 		}
-		s0, s1, s2, s3 := dotF32F16x4(
-			&queries[0], &queries[keyHeadDim], &queries[2*keyHeadDim], &queries[3*keyHeadDim],
-			&keys[kOff], keyHeadDim)
-		scores[n] = s0 * scale
-		scores[span+n] = s1 * scale
-		scores[2*span+n] = s2 * scale
-		scores[3*span+n] = s3 * scale
-		n++
 	}
 	if n == 0 {
 		attnScoresPool.Put(scratch)
@@ -467,6 +471,9 @@ func attentionWeightsInPlace(scores []float32, softcap float32) float32 {
 		if s > maxScore {
 			maxScore = s
 		}
+	}
+	if denom, ok := attentionExpWeights(scores, maxScore); ok {
+		return denom
 	}
 	var denom float32
 	for i, s := range scores {

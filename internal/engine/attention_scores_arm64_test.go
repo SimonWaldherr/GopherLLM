@@ -1,10 +1,77 @@
 package engine
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"testing"
 )
+
+func TestAttentionScores4x128F16BitExact(t *testing.T) {
+	const dim, scale, start = 128, float32(0.08838835), 3
+	rng := rand.New(rand.NewSource(193))
+	q := randomVec(rng, 4*dim)
+	for _, stride := range []int{dim, 161, 8 * dim} {
+		for _, rows := range []int{2, 3, 32, 513} {
+			// Use a shifted head with a clipped final stride.
+			keys := make([]uint16, 5+(start+rows-1)*stride+dim)[5:]
+			for i := range keys {
+				keys[i] = F32ToF16(rng.Float32()*2 - 1)
+			}
+			got, want := make([]float32, 4*rows), make([]float32, 4*rows)
+			f16AttentionScoresByRow(q, keys, want, stride, start, rows, scale)
+			if !attentionScores4x128F16(q, keys, got, stride, start, rows, scale) {
+				t.Fatalf("stride=%d rows=%d: bulk kernel unavailable", stride, rows)
+			}
+			for i := range got {
+				if math.Float32bits(got[i]) != math.Float32bits(want[i]) {
+					t.Fatalf("stride=%d rows=%d score=%d: bulk %.9g, per row %.9g", stride, rows, i, got[i], want[i])
+				}
+			}
+			if attentionScores4x128F16(q, keys[:len(keys)-1], got, stride, start, rows, scale) ||
+				attentionScores4x128F16(q, keys, got[:len(got)-1], stride, start, rows, scale) ||
+				attentionScores4x128F16(q[:len(q)-1], keys, got, stride, start, rows, scale) {
+				t.Fatalf("stride=%d rows=%d: short tensor accepted", stride, rows)
+			}
+		}
+	}
+}
+
+func f16AttentionScoresByRow(q []float32, keys []uint16, out []float32, stride, start, rows int, scale float32) {
+	const dim = 128
+	for i := range rows {
+		a, b, c, d := dotF32F16x4(&q[0], &q[dim], &q[2*dim], &q[3*dim], &keys[(start+i)*stride], dim)
+		out[i], out[rows+i], out[2*rows+i], out[3*rows+i] = a*scale, b*scale, c*scale, d*scale
+	}
+}
+
+func BenchmarkAttentionScores4x128F16(b *testing.B) {
+	const dim, stride, scale = 128, 1024, float32(0.08838835)
+	for _, rows := range []int{64, 512, 2048, 8192} {
+		rng := rand.New(rand.NewSource(194))
+		q := randomVec(rng, 4*dim)
+		keys := make([]uint16, rows*stride)
+		for i := range keys {
+			keys[i] = F32ToF16(rng.Float32()*2 - 1)
+		}
+		out := make([]float32, 4*rows)
+		b.Run(fmt.Sprintf("rows=%d/per_row", rows), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				f16AttentionScoresByRow(q, keys, out, stride, 0, rows, scale)
+			}
+		})
+		b.Run(fmt.Sprintf("rows=%d/paired", rows), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if !attentionScores4x128F16(q, keys, out, stride, 0, rows, scale) {
+					b.Fatal("bulk kernel unavailable")
+				}
+			}
+		})
+	}
+}
 
 func TestAttentionScores4x128BitExact(t *testing.T) {
 	const dim = 128
@@ -60,6 +127,83 @@ func TestGQA4BulkAttentionBitExact(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+func attentionExpWeightsScalarTest(scores []float32, max float32) float32 {
+	var denom float32
+	for i, v := range scores {
+		w := fastExpF32(v - max)
+		scores[i] = w
+		denom += w
+	}
+	return denom
+}
+
+func TestAttentionExpWeightsNEONBitExact(t *testing.T) {
+	old := bulkAttentionScoreMode
+	bulkAttentionScoreMode = "1"
+	t.Cleanup(func() { bulkAttentionScoreMode = old })
+	rng := rand.New(rand.NewSource(62047))
+	scores := []float32{-100, -87.33654, 0, math.Float32frombits(0x80000000), float32(math.Inf(-1))}
+	for k := -126; k < 0; k++ {
+		b := float32((float64(k) + .5) * math.Ln2)
+		scores = append(scores, b, math.Nextafter32(b, float32(math.Inf(-1))), math.Nextafter32(b, float32(math.Inf(1))))
+	}
+	for range 6000 {
+		scores = append(scores, -rng.Float32()*120)
+	}
+	for _, max := range []float32{0, 3.319} {
+		for offset := range 5 {
+			original := scores[offset : len(scores)-offset]
+			want, got := slices.Clone(original), slices.Clone(original)
+			sum := attentionExpWeightsScalarTest(want, max)
+			candidate, ok := attentionExpWeights(got, max)
+			if !ok {
+				t.Fatal("vector weights declined finite maximum")
+			}
+			for i, x := range got {
+				if math.Float32bits(x) != math.Float32bits(want[i]) {
+					t.Fatalf("offset=%d maximum=%g i=%d argument=%g: got=%g want=%g", offset, max, i, original[i]-max, x, want[i])
+				}
+			}
+			if math.Float32bits(candidate) != math.Float32bits(sum) {
+				t.Fatalf("offset=%d maximum=%g: sum=%g want=%g", offset, max, candidate, sum)
+			}
+		}
+	}
+	withNaN := []float32{-2, float32(math.NaN()), -3, -1, 0}
+	denom, ok := attentionExpWeights(withNaN, 0)
+	if !ok || !math.IsNaN(float64(withNaN[1])) || !math.IsNaN(float64(denom)) {
+		t.Fatal("vector weights did not propagate a NaN score")
+	}
+}
+
+func BenchmarkAttentionExpWeightsNEON(b *testing.B) {
+	old := bulkAttentionScoreMode
+	bulkAttentionScoreMode = "1"
+	defer func() { bulkAttentionScoreMode = old }()
+	for _, n := range []int{128, 512, 2048} {
+		rng := rand.New(rand.NewSource(55))
+		src, w := make([]float32, n), make([]float32, n)
+		for i := range src {
+			src[i] = -rng.Float32() * 14
+		}
+		for _, vector := range []bool{false, true} {
+			b.Run(fmt.Sprintf("rows=%d/vector=%t", n, vector), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					copy(w, src)
+					if vector {
+						if _, ok := attentionExpWeights(w, 0); !ok {
+							b.Fatal("vector unavailable")
+						}
+					} else {
+						attentionExpWeightsScalarTest(w, 0)
+					}
+				}
+			})
 		}
 	}
 }

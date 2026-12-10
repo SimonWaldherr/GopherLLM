@@ -1,11 +1,12 @@
 //go:build arm64
 
 #include "textflag.h"
+#include "arm64_fp_compat.h"
 
 // FMLA Vd.4s, Vn.4s, Vm.s[index] is unavailable in Go's assembler.
 #define ATTNSCORE_FMLA(D, N, M, I) WORD $(0x4f801000 | ((M)<<16) | (((I)&1)<<21) | (((I)&2)<<10) | ((N)<<5) | (D))
 #define ATTNSCORE_ADD(D, N, M) WORD $(0x4e20d400 | ((M)<<16) | ((N)<<5) | (D))
-#define ATTNSCORE_MUL(D, N, M) WORD $(0x6e20dc00 | ((M)<<16) | ((N)<<5) | (D))
+#define ATTNSCORE_ADDP(D, N, M) WORD $(0x6e20d400 | ((M)<<16) | ((N)<<5) | (D))
 
 // One 4-channel group of the packed queries is shared by two key rows.
 // Each vector lane represents one query. Advance to the same group of the
@@ -109,7 +110,7 @@ attnscore_next_group:
 	ATTNSCORE_ADD(0,0,1)
 	ATTNSCORE_ADD(2,2,3)
 	ATTNSCORE_ADD(0,0,2)
-	ATTNSCORE_MUL(0,0,28)
+	FMUL4S(0,0,28)
 	VST1.P V0.S[0], 4(R2)
 	VST1.P V0.S[1], 4(R8)
 	VST1.P V0.S[2], 4(R9)
@@ -119,7 +120,7 @@ attnscore_next_group:
 	ATTNSCORE_ADD(4,4,5)
 	ATTNSCORE_ADD(6,6,7)
 	ATTNSCORE_ADD(4,4,6)
-	ATTNSCORE_MUL(4,4,28)
+	FMUL4S(4,4,28)
 	VST1.P V4.S[0], 4(R2)
 	VST1.P V4.S[1], 4(R8)
 	VST1.P V4.S[2], 4(R9)
@@ -128,4 +129,95 @@ attnscore_next_group:
 	SUB $2, R4
 	CBNZ R4, attnscore_keys
 attnscore_done:
+	RET
+
+// Reuse each FP32 query load for two key positions while converting each
+// FP16 key only once for all four heads. Low and high accumulators follow
+// dotF32F16x4NEON's original chronological FMA and reduction order.
+#define F16SCORE_DOT(Q, A, B, C, D) \
+	VLD1.P 32(Q), [V22.S4, V23.S4] \
+	VFMLA V22.S4, V17.S4, A.S4 \
+	VFMLA V23.S4, V18.S4, B.S4 \
+	VFMLA V22.S4, V20.S4, C.S4 \
+	VFMLA V23.S4, V21.S4, D.S4
+
+#define F16SCORE_REDUCE(A, B, C, D, E, F, G, H) \
+	VFMLA B.S4, V31.S4, A.S4 \
+	VFMLA D.S4, V31.S4, C.S4 \
+	VFMLA F.S4, V31.S4, E.S4 \
+	VFMLA H.S4, V31.S4, G.S4
+
+#define F16SCORE_STORE(A, B, C, D) \
+	ATTNSCORE_ADDP(16, A, B) \
+	ATTNSCORE_ADDP(17, C, D) \
+	ATTNSCORE_ADDP(18, 16, 17) \
+	FMUL4S(18, 18, 28) \
+	VST1.P V18.S[0], 4(R2) \
+	VST1.P V18.S[1], 4(R3) \
+	VST1.P V18.S[2], 4(R4) \
+	VST1.P V18.S[3], 4(R5)
+
+// func attentionScores4x128F16NEON(queries *float32, keys *uint16, scores *float32, stride, rows int, scale float32)
+TEXT ·attentionScores4x128F16NEON(SB), NOSPLIT|NOFRAME, $0-44
+	MOVD queries+0(FP), R0
+	MOVD keys+8(FP), R1
+	MOVD scores+16(FP), R2
+	MOVD stride+24(FP), R6
+	MOVD rows+32(FP), R7
+	FMOVS scale+40(FP), F28
+	VDUP V28.S[0], V28.S4
+	FMOVS $(1.0), F31
+	VDUP V31.S[0], V31.S4
+	ADD R7<<2, R2, R3
+	ADD R7<<2, R3, R4
+	ADD R7<<2, R4, R5
+	LSL $1, R6
+	LSR $1, R7
+
+f16score_pair:
+	MOVD R0, R8
+	ADD $512, R8, R9
+	ADD $512, R9, R10
+	ADD $512, R10, R11
+	MOVD R1, R12
+	ADD R6, R1, R13
+	MOVD $16, R14
+	VEOR V0.B16, V0.B16, V0.B16
+	VEOR V1.B16, V1.B16, V1.B16
+	VEOR V2.B16, V2.B16, V2.B16
+	VEOR V3.B16, V3.B16, V3.B16
+	VEOR V4.B16, V4.B16, V4.B16
+	VEOR V5.B16, V5.B16, V5.B16
+	VEOR V6.B16, V6.B16, V6.B16
+	VEOR V7.B16, V7.B16, V7.B16
+	VEOR V8.B16, V8.B16, V8.B16
+	VEOR V9.B16, V9.B16, V9.B16
+	VEOR V10.B16, V10.B16, V10.B16
+	VEOR V11.B16, V11.B16, V11.B16
+	VEOR V12.B16, V12.B16, V12.B16
+	VEOR V13.B16, V13.B16, V13.B16
+	VEOR V14.B16, V14.B16, V14.B16
+	VEOR V15.B16, V15.B16, V15.B16
+
+f16score_channels:
+	VLD1.P 16(R12), [V16.H8]
+	VLD1.P 16(R13), [V19.H8]
+	WORD $0x0e217a11 // FCVTL V17.4S, V16.4H
+	WORD $0x4e217a12 // FCVTL2 V18.4S, V16.8H
+	WORD $0x0e217a74 // FCVTL V20.4S, V19.4H
+	WORD $0x4e217a75 // FCVTL2 V21.4S, V19.8H
+	F16SCORE_DOT(R8, V0, V1, V8, V9)
+	F16SCORE_DOT(R9, V2, V3, V10, V11)
+	F16SCORE_DOT(R10, V4, V5, V12, V13)
+	F16SCORE_DOT(R11, V6, V7, V14, V15)
+	SUB $1, R14
+	CBNZ R14, f16score_channels
+
+	F16SCORE_REDUCE(V0, V1, V2, V3, V4, V5, V6, V7)
+	F16SCORE_REDUCE(V8, V9, V10, V11, V12, V13, V14, V15)
+	F16SCORE_STORE(0, 2, 4, 6)
+	F16SCORE_STORE(8, 10, 12, 14)
+	ADD R6<<1, R1
+	SUB $1, R7
+	CBNZ R7, f16score_pair
 	RET
