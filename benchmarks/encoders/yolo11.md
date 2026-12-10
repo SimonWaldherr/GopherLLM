@@ -81,6 +81,40 @@ The raw FP32 head outputs and detection JSON are byte-identical with and
 without workspace reuse. This holds for trained YOLO11n and YOLOv8n on both
 photos at 320×320 and 640×640.
 
+## Confidence filtering before box decoding
+
+`Detect` ranks the sigmoid scores directly from each class head and
+decodes boxes only for anchors that pass the confidence threshold.
+`Forward` continues to provide the complete FP32 head tensor. Both paths
+share the box arithmetic, and detection preserves the original
+anchor order and class tie-breaking.
+
+On the M2 Max with eight workers and `GOGC=200`, the existing workspace
+path was compared with the new head decoding on the same trained YOLO11n
+checkpoint at 640×640. Medians use three serial samples of 16 warm
+detections per photo and build.
+
+| Photo | Latency before → after | Allocated MiB per detection |
+| --- | ---: | ---: |
+| Bus | 37.56 → 33.13 ms | 34.55 → 27.95 |
+| Football | 33.11 → 31.36 ms | 27.74 → 24.08 |
+
+Detection JSON matched byte for byte for both photographs and both
+resolutions, 320×320 and 640×640, with trained YOLO11n and YOLOv8n.
+
+## Parallel letterboxing and low-confidence logits
+
+The resize distributes large images across independent output rows and
+keeps the existing bilinear taps and rounding. At confidence thresholds
+of 0.25 or higher, class logits at or below −2 cannot contribute a
+detection. The classifier skips their sigmoid calculations while retaining
+the first class's existing NaN behavior and ordering among eligible scores.
+
+On the M2 Max with eight workers, the same loaded YOLO11n checkpoint ran
+32 detections per sample at 640×640. The median of three alternating
+samples per build was 29.82 → 28.79 ms for the bus image and 28.66 →
+28.80 ms for the football image.
+
 ## Reproduction
 
 Use the local checkpoint and the two photographs above. The opt-in benchmark

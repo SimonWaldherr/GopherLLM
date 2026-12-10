@@ -68,18 +68,25 @@ func PrepareYOLOImage(img image.Image, cfg YOLOConfig) (YOLOImage, error) {
 	// Per-axis source taps and weights, shared by every row/column.
 	xs0, xs1, xw := yoloBilinearTaps(sw, rw)
 	ys0, ys1, yw := yoloBilinearTaps(sh, rh)
-	for y := range rh {
-		r0, r1, fy := src.Pix[ys0[y]*src.Stride:], src.Pix[ys1[y]*src.Stride:], yw[y]
-		dst := (padY+y)*cfg.InputWidth + padX
-		for x := range rw {
-			i0, i1, fx := 4*xs0[x], 4*xs1[x], xw[x]
-			for c := range 3 {
-				top := float32(r0[i0+c]) + (float32(r0[i1+c])-float32(r0[i0+c]))*fx
-				bottom := float32(r1[i0+c]) + (float32(r1[i1+c])-float32(r1[i0+c]))*fx
-				v := top + (bottom-top)*fy
-				out.Pixels[c*plane+dst+x] = float32(math.Round(float64(v))) / 255
+	resizeRows := func(start, end int) {
+		for y := start; y < end; y++ {
+			r0, r1, fy := src.Pix[ys0[y]*src.Stride:], src.Pix[ys1[y]*src.Stride:], yw[y]
+			dst := (padY+y)*cfg.InputWidth + padX
+			for x := range rw {
+				i0, i1, fx := 4*xs0[x], 4*xs1[x], xw[x]
+				for c := range 3 {
+					top := float32(r0[i0+c]) + (float32(r0[i1+c])-float32(r0[i0+c]))*fx
+					bottom := float32(r1[i0+c]) + (float32(r1[i1+c])-float32(r1[i0+c]))*fx
+					v := top + (bottom-top)*fy
+					out.Pixels[c*plane+dst+x] = float32(math.Round(float64(v))) / 255
+				}
 			}
 		}
+	}
+	if rw*rh >= 128*128 {
+		parallelChunks(rh, resizeRows)
+	} else {
+		resizeRows(0, rh)
 	}
 	return out, nil
 }
@@ -146,10 +153,7 @@ func DecodeYOLOv8(output []float32, rows, cols int, input YOLOImage, cfg YOLOCon
 	return decodeYOLOv8(output, rows, cols, transposed, input, cfg)
 }
 
-// decodeYOLOv8 is DecodeYOLOv8 with the output layout stated rather than
-// guessed; YOLOv8.Forward always produces [features, anchors], which the
-// shape heuristic would misread for a small input with many classes.
-func decodeYOLOv8(output []float32, rows, cols int, transposed bool, input YOLOImage, cfg YOLOConfig) ([]Detection, error) {
+func yoloDetectionDefaults(cfg YOLOConfig) YOLOConfig {
 	if cfg.ScoreThreshold <= 0 {
 		cfg.ScoreThreshold = 0.25
 	}
@@ -159,6 +163,14 @@ func decodeYOLOv8(output []float32, rows, cols int, transposed bool, input YOLOI
 	if cfg.MaxDetections <= 0 {
 		cfg.MaxDetections = 300
 	}
+	return cfg
+}
+
+// decodeYOLOv8 is DecodeYOLOv8 with the output layout stated rather than
+// guessed; YOLOModel.Forward always produces [features, anchors], which the
+// shape heuristic would misread for a small input with many classes.
+func decodeYOLOv8(output []float32, rows, cols int, transposed bool, input YOLOImage, cfg YOLOConfig) ([]Detection, error) {
+	cfg = yoloDetectionDefaults(cfg)
 	features, anchors := rows, cols
 	if transposed {
 		features, anchors = cols, rows
@@ -172,7 +184,7 @@ func decodeYOLOv8(output []float32, rows, cols int, transposed bool, input YOLOI
 		}
 		return output[f*anchors+a]
 	}
-	candidates := make([]Detection, 0)
+	var candidates []Detection
 	for a := 0; a < anchors; a++ {
 		class, score := 0, value(a, 4)
 		for c := 1; c < features-4; c++ {
@@ -180,26 +192,30 @@ func decodeYOLOv8(output []float32, rows, cols int, transposed bool, input YOLOI
 				class, score = c, v
 			}
 		}
-		if score < cfg.ScoreThreshold {
+		if score < cfg.ScoreThreshold || math.IsNaN(float64(score)) {
 			continue
 		}
 		cx, cy, w, h := value(a, 0), value(a, 1), value(a, 2), value(a, 3)
-		if w <= 0 || h <= 0 || math.IsNaN(float64(score)) {
-			continue
-		}
-		box := BoundingBox{(cx - w/2 - input.PadX) / input.Scale, (cy - h/2 - input.PadY) / input.Scale, (cx + w/2 - input.PadX) / input.Scale, (cy + h/2 - input.PadY) / input.Scale}
-		box.XMin, box.YMin = max(float32(0), box.XMin), max(float32(0), box.YMin)
-		box.XMax, box.YMax = min(float32(input.SourceWidth), box.XMax), min(float32(input.SourceHeight), box.YMax)
-		if box.XMax <= box.XMin || box.YMax <= box.YMin {
-			continue
-		}
-		label := ""
-		if class < len(cfg.ClassNames) {
-			label = cfg.ClassNames[class]
-		}
-		candidates = append(candidates, Detection{ClassID: class, Label: label, Confidence: score, Box: box})
+		candidates = appendYOLODetection(candidates, class, score, cx, cy, w, h, input, cfg.ClassNames)
 	}
 	return suppressYOLO(candidates, cfg.IoUThreshold, cfg.MaxDetections), nil
+}
+
+func appendYOLODetection(candidates []Detection, class int, score, cx, cy, w, h float32, input YOLOImage, names []string) []Detection {
+	if w <= 0 || h <= 0 {
+		return candidates
+	}
+	box := BoundingBox{(cx - w/2 - input.PadX) / input.Scale, (cy - h/2 - input.PadY) / input.Scale, (cx + w/2 - input.PadX) / input.Scale, (cy + h/2 - input.PadY) / input.Scale}
+	box.XMin, box.YMin = max(float32(0), box.XMin), max(float32(0), box.YMin)
+	box.XMax, box.YMax = min(float32(input.SourceWidth), box.XMax), min(float32(input.SourceHeight), box.YMax)
+	if box.XMax <= box.XMin || box.YMax <= box.YMin {
+		return candidates
+	}
+	label := ""
+	if class < len(names) {
+		label = names[class]
+	}
+	return append(candidates, Detection{ClassID: class, Label: label, Confidence: score, Box: box})
 }
 
 func suppressYOLO(candidates []Detection, threshold float32, maximum int) []Detection {

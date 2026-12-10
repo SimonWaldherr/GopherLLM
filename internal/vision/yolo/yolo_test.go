@@ -3,7 +3,10 @@ package yolo
 import (
 	"image"
 	"image/color"
+	"slices"
 	"testing"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/threads"
 )
 
 func TestPrepareYOLOImageLetterboxesCHW(t *testing.T) {
@@ -24,6 +27,28 @@ func TestPrepareYOLOImageLetterboxesCHW(t *testing.T) {
 	}
 	if got := pre.Pixels[64+2*8]; got < .49 || got > .51 {
 		t.Fatalf("green CHW pixel = %v", got)
+	}
+}
+
+func TestPrepareYOLOImageParallelMatchesSerial(t *testing.T) {
+	img := image.NewNRGBA(image.Rect(3, 5, 314, 204))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i * 19)
+	}
+	cfg := YOLOConfig{InputWidth: 320, InputHeight: 256}
+	t.Cleanup(func() { threads.Set(0) })
+	threads.Set(1)
+	want, err := PrepareYOLOImage(img, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	threads.Set(3)
+	got, err := PrepareYOLOImage(img, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Pixels, want.Pixels) {
+		t.Fatal("parallel resize changed letterboxed CHW pixels")
 	}
 }
 

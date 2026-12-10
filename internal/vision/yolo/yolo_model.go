@@ -576,11 +576,26 @@ func (l *yoloLoader) classBranch(name string) yoloChain {
 // scores. That is exactly the layout DecodeYOLOv8 consumes. The prepared
 // image's dimensions must be multiples of 32.
 func (m *YOLOModel) Forward(input YOLOImage) (output []float32, rows, cols int, err error) {
+	err = m.forwardHead(input, func(box, cls yoloTensor, stride, offset, anchors int) {
+		if output == nil {
+			rows, cols = 4+m.NumClasses, anchors
+			output = make([]float32, rows*cols)
+		}
+		m.decodeLevel(box, cls, stride, output, offset, anchors)
+	})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return output, rows, cols, nil
+}
+
+// Each visit borrows the head outputs until the workspace recycles them.
+func (m *YOLOModel) forwardHead(input YOLOImage, visit func(box, cls yoloTensor, stride, offset, anchors int)) error {
 	if input.Width <= 0 || input.Height <= 0 || input.Width%32 != 0 || input.Height%32 != 0 {
-		return nil, 0, 0, fmt.Errorf("%s forward: input %dx%d is not a positive multiple of 32", m.Version, input.Width, input.Height)
+		return fmt.Errorf("%s forward: input %dx%d is not a positive multiple of 32", m.Version, input.Width, input.Height)
 	}
 	if len(input.Pixels) != 3*input.Width*input.Height {
-		return nil, 0, 0, fmt.Errorf("%s forward: %d pixels for a %dx%d RGB input", m.Version, len(input.Pixels), input.Width, input.Height)
+		return fmt.Errorf("%s forward: %d pixels for a %dx%d RGB input", m.Version, len(input.Pixels), input.Width, input.Height)
 	}
 	var work *yoloWorkspace
 	select {
@@ -599,30 +614,28 @@ func (m *YOLOModel) Forward(input YOLOImage) (output []float32, rows, cols int, 
 	}()
 	levels, err := m.features(yoloTensor{c: 3, h: input.Height, w: input.Width, data: input.Pixels}, work)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("%s forward: %w", m.Version, err)
+		return fmt.Errorf("%s forward: %w", m.Version, err)
 	}
 	anchors := 0
 	for _, l := range levels {
 		anchors += l.plane()
 	}
-	rows, cols = 4+m.NumClasses, anchors
-	output = make([]float32, rows*cols)
 	offset := 0
 	for i, x := range levels {
 		box, err := m.boxes[i].forward(x, work)
 		if err != nil {
-			return nil, 0, 0, fmt.Errorf("%s forward: box head %d: %w", m.Version, i, err)
+			return fmt.Errorf("%s forward: box head %d: %w", m.Version, i, err)
 		}
 		cls, err := m.classes[i].forward(x, work)
 		if err != nil {
-			return nil, 0, 0, fmt.Errorf("%s forward: class head %d: %w", m.Version, i, err)
+			return fmt.Errorf("%s forward: class head %d: %w", m.Version, i, err)
 		}
-		m.decodeLevel(box, cls, yoloStrides[i], output, offset, cols)
+		visit(box, cls, yoloStrides[i], offset, anchors)
 		work.finishLayer(nil)
 		work.recycle(x.data)
 		offset += x.plane()
 	}
-	return output, rows, cols, nil
+	return nil
 }
 
 // features runs every layer before Detect and returns the three feature
@@ -698,34 +711,86 @@ func (m *YOLOModel) decodeLevel(box, cls yoloTensor, stride int, out []float32, 
 		for gy := start; gy < end; gy++ {
 			for gx := range box.w {
 				p := gy*box.w + gx
-				var dist [4]float32
-				for side := range 4 {
-					largest := float32(math.Inf(-1))
-					for j := range m.regMax {
-						bins[j] = box.data[(side*m.regMax+j)*plane+p]
-						largest = max(largest, bins[j])
-					}
-					var sum, expect float32
-					for j, v := range bins {
-						e := numeric.ExpF32(v - largest)
-						sum += e
-						expect += e * float32(j)
-					}
-					dist[side] = expect / sum
-				}
-				ax, ay, s := float32(gx)+0.5, float32(gy)+0.5, float32(stride)
-				x1, y1, x2, y2 := ax-dist[0], ay-dist[1], ax+dist[2], ay+dist[3]
+				cx, cy, w, h := decodeYOLOBox(box, p, gx, gy, stride, bins)
 				a := offset + p
-				out[a] = (x1 + x2) / 2 * s
-				out[anchors+a] = (y1 + y2) / 2 * s
-				out[2*anchors+a] = (x2 - x1) * s
-				out[3*anchors+a] = (y2 - y1) * s
+				out[a] = cx
+				out[anchors+a] = cy
+				out[2*anchors+a] = w
+				out[3*anchors+a] = h
 				for c := range m.NumClasses {
 					out[(4+c)*anchors+a] = numeric.SigmoidF32(cls.data[c*plane+p])
 				}
 			}
 		}
 	})
+}
+
+func decodeYOLOBox(box yoloTensor, p, gx, gy, stride int, bins []float32) (cx, cy, w, h float32) {
+	plane, regMax := box.plane(), len(bins)
+	var dist [4]float32
+	for side := range 4 {
+		largest := float32(math.Inf(-1))
+		for j := range bins {
+			bins[j] = box.data[(side*regMax+j)*plane+p]
+			largest = max(largest, bins[j])
+		}
+		var sum, expect float32
+		for j, v := range bins {
+			e := numeric.ExpF32(v - largest)
+			sum += e
+			expect += e * float32(j)
+		}
+		dist[side] = expect / sum
+	}
+	ax, ay := float32(gx)+0.5, float32(gy)+0.5
+	s := float32(stride)
+	x1, y1, x2, y2 := ax-dist[0], ay-dist[1], ax+dist[2], ay+dist[3]
+	return (x1 + x2) / 2 * s, (y1 + y2) / 2 * s, (x2 - x1) * s, (y2 - y1) * s
+}
+
+// Rank the class planes in contiguous ranges and decode boxes only for
+// qualifying anchors. Comparing the final sigmoid scores preserves the
+// first class on ties, including logits that round to the same score.
+func (m *YOLOModel) detectLevel(candidates []Detection, box, cls yoloTensor, stride int, input YOLOImage, cfg YOLOConfig, best []yoloClassScore, bins []float32) []Detection {
+	plane := cls.plane()
+	best = best[:plane]
+	// A logit at or below -2 has a sigmoid below 0.12. At the
+	// standard 0.25 threshold such classes cannot affect a detection.
+	// Evaluate the first class regardless to preserve its NaN handling.
+	minLogit := float32(math.Inf(-1))
+	if cfg.ScoreThreshold >= 0.25 {
+		minLogit = -2
+	}
+	parallelChunks(plane, func(start, end int) {
+		part := best[start:end]
+		for i, logit := range cls.data[start:end] {
+			part[i] = yoloClassScore{score: numeric.SigmoidF32(logit)}
+		}
+		for class := 1; class < m.NumClasses; class++ {
+			row := class * plane
+			for i, logit := range cls.data[row+start : row+end] {
+				if logit <= minLogit {
+					continue
+				}
+				if score := numeric.SigmoidF32(logit); score > part[i].score {
+					part[i] = yoloClassScore{score: score, class: class}
+				}
+			}
+		}
+	})
+	for p, b := range best {
+		if b.score < cfg.ScoreThreshold || math.IsNaN(float64(b.score)) {
+			continue
+		}
+		cx, cy, w, h := decodeYOLOBox(box, p, p%box.w, p/box.w, stride, bins)
+		candidates = appendYOLODetection(candidates, b.class, b.score, cx, cy, w, h, input, cfg.ClassNames)
+	}
+	return candidates
+}
+
+type yoloClassScore struct {
+	score float32
+	class int
 }
 
 // Detect letterboxes img to cfg's input size, runs the network and returns
@@ -747,11 +812,20 @@ func (m *YOLOModel) Detect(img image.Image, cfg YOLOConfig) ([]Detection, error)
 	if err != nil {
 		return nil, err
 	}
-	out, rows, cols, err := m.Forward(input)
+	cfg = yoloDetectionDefaults(cfg)
+	var candidates []Detection
+	var best []yoloClassScore
+	bins := make([]float32, m.regMax)
+	err = m.forwardHead(input, func(box, cls yoloTensor, stride, _, _ int) {
+		if cap(best) < cls.plane() {
+			best = make([]yoloClassScore, cls.plane())
+		}
+		candidates = m.detectLevel(candidates, box, cls, stride, input, cfg, best, bins)
+	})
 	if err != nil {
 		return nil, err
 	}
-	return decodeYOLOv8(out, rows, cols, false, input, cfg)
+	return suppressYOLO(candidates, cfg.IoUThreshold, cfg.MaxDetections), nil
 }
 
 // COCOClassNames are the 80 COCO detection labels, in the class-index order

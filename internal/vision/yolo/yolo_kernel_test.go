@@ -209,6 +209,42 @@ func TestYOLOWorkspaceRecyclesDeadActivations(t *testing.T) {
 	}
 }
 
+func TestYOLODetectLevelMatchesFullDecode(t *testing.T) {
+	const anchors, classes, bins = 4, 3, 4
+	m := YOLOModel{NumClasses: classes, regMax: bins}
+	box := benchmarkYOLOTensor(4*bins, 1, anchors)
+	cls := yoloTensor{c: classes, h: 1, w: anchors, data: []float32{
+		17, -4, float32(math.NaN()), -3,
+		32, 1, 4, -2,
+		-3, 0, 6, -5,
+	}}
+	rows := 4 + classes
+	full := make([]float32, rows*anchors)
+	m.decodeLevel(box, cls, 8, full, 0, anchors)
+	input := YOLOImage{Width: 32, Height: 32, SourceWidth: 32, SourceHeight: 32, Scale: 1}
+	cfg := DefaultYOLOConfig()
+	cfg.ClassNames = []string{"zero", "one", "two"}
+	want, err := decodeYOLOv8(full, rows, anchors, false, input, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := m.detectLevel(nil, box, cls, 8, input, cfg, make([]yoloClassScore, anchors), make([]float32, bins))
+	got = suppressYOLO(got, cfg.IoUThreshold, cfg.MaxDetections)
+	if !slices.Equal(got, want) || len(got) != 2 || got[0].ClassID != 0 || got[1].ClassID != 1 {
+		t.Fatalf("sparse detection head = %+v, full head = %+v", got, want)
+	}
+	cfg.ScoreThreshold = 0.1
+	want, err = decodeYOLOv8(full, rows, anchors, false, input, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = m.detectLevel(nil, box, cls, 8, input, cfg, make([]yoloClassScore, anchors), make([]float32, bins))
+	got = suppressYOLO(got, cfg.IoUThreshold, cfg.MaxDetections)
+	if !slices.Equal(got, want) || len(got) != 3 || got[2].ClassID != 1 {
+		t.Fatalf("sparse detection at a lower threshold = %+v, full head = %+v", got, want)
+	}
+}
+
 func TestYOLOSharedScratchConcurrentForward(t *testing.T) {
 	m, err := LoadYOLOSafetensors(yolotest.V8().Safetensors(yoloUltralyticsNames))
 	if err != nil {
