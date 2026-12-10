@@ -3,7 +3,9 @@
 package engine
 
 import (
+	"encoding/binary"
 	"sync"
+	"unsafe"
 
 	"github.com/SimonWaldherr/GopherLLM/internal/voxtralblas"
 )
@@ -13,6 +15,7 @@ import (
 // for a phone, while a reusable row tile fits in at most four MiB.
 const prefillBLASTileElements = 1 << 20
 const prefillBLASMatrixMinTokens = 32
+const pixtralF16BLASMinPatches = 32
 const hasApplePrefillBLAS = true
 
 type prefillBLASScratch struct {
@@ -69,15 +72,45 @@ func matvecBatchBLASWithSlabs(w Weight, xs, outs [][]float32, useQ8 bool, inputS
 }
 
 func matvecBatchBLASMinPacked(w Weight, xs, outs [][]float32, useQ8 bool, inputSlab, outputSlab []float32, packedMinTokens int) bool {
+	return matvecBatchBLASProjection(w, xs, outs, useQ8, inputSlab, outputSlab, packedMinTokens, nil)
+}
+
+func matvecBatchPixtralF16(w Weight, xs, outs [][]float32, inputSlab, outputSlab []float32) bool {
+	if w.Type != GGMLTypeF16 || w.hadamard != nil || w.LittleBit != nil || !rawScalarWeight(w) {
+		return false
+	}
+	return matvecBatchBLASProjection(w, xs, outs, false, inputSlab, outputSlab, pixtralF16BLASMinPatches, dequantPrefillF16Row)
+}
+
+func dequantPrefillF16Row(src []byte, cols int, dst []float32) {
+	n := cols &^ 7
+	if n > 0 {
+		dequantPrefillF16NEON(unsafe.SliceData(src), unsafe.SliceData(dst), n)
+	}
+	for i := n; i < cols; i++ {
+		dst[i] = F16ToF32(binary.LittleEndian.Uint16(src[2*i:]))
+	}
+}
+
+//go:noescape
+func dequantPrefillF16NEON(src *byte, dst *float32, cols int)
+
+func matvecBatchBLASProjection(w Weight, xs, outs [][]float32, useQ8 bool, inputSlab, outputSlab []float32,
+	packedMinTokens int, dequant func([]byte, int, []float32)) bool {
 	p := len(xs)
-	if p < 16 || len(outs) != p {
+	if p < 16 || p > 1<<31-1 || len(outs) != p {
 		return false
 	}
 	cols, rows := len(xs[0]), w.Rows
-	if cols < 64 || cols > prefillBLASTileElements || p > prefillBLASInputElements/cols {
+	if cols < 64 || cols > prefillBLASTileElements {
 		return false
 	}
-	var dequant func([]byte, int, []float32)
+	// Pixtral's explicit FP16 path can use caller-owned input/output matrices
+	// directly even when copying them would exceed the prefill scratch budget.
+	directPacked := dequant != nil
+	if !directPacked && p > prefillBLASInputElements/cols {
+		return false
+	}
 	rowBytes := 0
 	if w.F32 != nil {
 		if len(w.F32)%cols != 0 {
@@ -89,7 +122,9 @@ func matvecBatchBLASMinPacked(w Weight, xs, outs [][]float32, useQ8 bool, inputS
 		if useQ8 || p < packedMinTokens || rows <= 0 || w.Cols != cols {
 			return false
 		}
-		dequant = dequantRowInto(w, cols)
+		if dequant == nil {
+			dequant = dequantRowInto(w, cols)
+		}
 		if dequant == nil {
 			return false
 		}
@@ -111,32 +146,45 @@ func matvecBatchBLASMinPacked(w Weight, xs, outs [][]float32, useQ8 bool, inputS
 	// Let Accelerate choose processor-specific matrix blocking on M4/SME as
 	// well as earlier Apple silicon. Contiguous F32 batches need just one GEMM
 	// and, when disjoint, no activation copies or additional output scratch.
-	if dequant == nil && p >= prefillBLASMatrixMinTokens {
-		input, directInput := batchRowsInSlab(xs, cols, inputSlab)
+	var input, output []float32
+	var direct bool
+	if directPacked || dequant == nil && p >= prefillBLASMatrixMinTokens {
+		var directInput, directOutput bool
+		input, directInput = batchRowsInSlab(xs, cols, inputSlab)
 		if !directInput {
 			input, directInput = contiguousBatchRows(xs, cols)
 		}
-		output, directOutput := batchRowsInSlab(outs, rows, outputSlab)
+		output, directOutput = batchRowsInSlab(outs, rows, outputSlab)
 		if !directOutput {
 			output, directOutput = contiguousBatchRows(outs, rows)
 		}
-		if directInput && directOutput && !batchSlicesOverlap(input, output) {
+		direct = directInput && directOutput && !batchSlicesOverlap(input, output)
+		if direct && dequant == nil {
 			voxtralblas.Mul(p, rows, cols, w.F32, input, output)
 			return true
 		}
 	}
+	if !direct && p > prefillBLASInputElements/cols {
+		return false
+	}
 	b := prefillBLASPool.Get().(*prefillBLASScratch)
 	defer prefillBLASPool.Put(b)
-	// Snapshot inputs once, including the in-place case, before writing any
-	// tile's outputs. Per-token views need not share a backing allocation.
-	ensureLenNoClear(&b.input, p*cols)
-	for i, x := range xs {
-		copy(b.input[i*cols:(i+1)*cols], x)
+	var tileRows, copyRows int
+	if direct {
+		// Fill the whole weight tile when there is no intermediate output to
+		// scatter. Narrow matrices need fewer worker and GEMM dispatches.
+		tileRows = min(prefillBLASTileElements/cols, rows)
+	} else {
+		// Snapshot inputs before writing any tile's outputs, including when
+		// input/output views overlap or are independently allocated.
+		ensureLenNoClear(&b.input, p*cols)
+		for i, x := range xs {
+			copy(b.input[i*cols:(i+1)*cols], x)
+		}
+		input = b.input
+		tileRows, copyRows = prefillBLASRowTiles(rows, cols, p, dequant != nil)
+		ensureLenNoClear(&b.output, p*tileRows)
 	}
-	// Larger F32 GEMMs avoid repeated packing/dispatch inside Accelerate while
-	// retaining the eight-MiB bound on temporary output memory.
-	tileRows, copyRows := prefillBLASRowTiles(rows, cols, p, dequant != nil)
-	ensureLenNoClear(&b.output, p*tileRows)
 	if dequant != nil {
 		ensureLenNoClear(&b.weights, tileRows*cols)
 		b.dequant = prefillBLASDequantTask{raw: w.Raw, dequant: dequant, weights: b.weights, cols: cols, rowBytes: rowBytes}
@@ -152,7 +200,11 @@ func matvecBatchBLASMinPacked(w Weight, xs, outs [][]float32, useQ8 bool, inputS
 		} else {
 			weights = weights[start*cols : (start+n)*cols]
 		}
-		voxtralblas.Mul(p, n, cols, weights, b.input, b.output[:p*n])
+		if direct {
+			voxtralblas.MulWithOutputStride(p, n, cols, rows, weights, input, output[start:])
+			continue
+		}
+		voxtralblas.Mul(p, n, cols, weights, input, b.output[:p*n])
 		// Retain the old tile-major scatter order, including when caller-owned
 		// output views overlap one another. Inputs were already snapshotted.
 		for offset := 0; offset < n; offset += copyRows {

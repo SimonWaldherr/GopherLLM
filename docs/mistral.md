@@ -115,3 +115,81 @@ attention blocks in place of 32-position blocks. Both variants produced
 the same 32-token greedy continuation. The benchmark notes document
 prefill, decode and the parity checks on the real checkpoints.
 [Ministral Metal performance](../benchmarks/metal/ministral-decode.md)
+
+### Pixtral image encoder
+
+The Apple Silicon CPU path uses Accelerate for eligible FP16 Pixtral
+projections. Weights stay in FP16, and the GEMM expands at
+most four MiB of weights per tile. The encoder shares its attention
+buffers with the patch merger and reuses the ARM64 vector softmax.
+
+The M2 Max encoded fixed, preprocessed patches with the real Ministral 3B
+Instruct F16 projector and eight threads. Each build encoded each grid
+twice per process, in A/B/B/A process order. Loading and preprocessing
+are outside the timing.
+
+| Patch grid | Encoder time before → after | Go allocations before → after |
+|---|---:|---:|
+| 12×12 | 1.456 → 0.383 s | 1,492 → 200 |
+| 16×28 | 4.407 → 0.679 s | 3,913 → 175 |
+
+Median peak process RSS for the combined run rose from 875 to 928 MiB.
+At 12×12, the maximum absolute difference in the projected image
+embeddings was `4.86e-6` and the lowest cosine similarity was
+`0.999999999941`.
+
+#### Direct FP16 projections and tiled attention
+
+The FP16 path expands each weight tile with NEON and writes Accelerate
+results into disjoint activation slabs. Caller-owned batches can exceed
+the 8 MiB packing limit while expanded weights still fit in 4 MiB.
+From 256 patches, the encoder uses the shared tiled Accelerate attention
+with up to 4 MiB of temporary scores. The projection reuses the query
+buffer after attention completes.
+
+The same M2 Max and Ministral 3B F16 projector encoded fixed preprocessed
+patches with eight workers. Each grid used three timed encodes per process
+and two processes per build in baseline, candidate, candidate, baseline
+order. Weight loading and patch preprocessing were outside the timer.
+
+| Patch grid | Previous FP16 path | Direct projections and tiled attention |
+|---|---:|---:|
+| 12×12 | 346 ms | 252 ms |
+| 16×28 | 655 ms | 439 ms |
+| 24×32 | 2.538 s | 0.769 s |
+
+Across the combined workloads, median peak process RSS dropped from
+998 to 910 MiB. The small grid's embeddings were bit-identical.
+The maximum absolute embedding difference across all grids was
+`5.76e-6`.
+
+#### Small grids and full weight tiles
+
+The direct FP16 path now starts at 32 rows, including the projector
+after patch merging. Direct projections fill the existing four-MiB
+weight tile, reducing dispatches for narrow matrices.
+
+On the M2 Max with the same Ministral 3B F16 projector and eight workers,
+the encoder measured the following medians over two processes per build
+with three timed encodes per grid. The process order was baseline,
+candidate, candidate, baseline. Patch preprocessing was outside the timer.
+
+| Patch grid | Previous | With smaller crossover and full tiles |
+|---|---:|---:|
+| 6×8 | 494 ms | 157 ms |
+| 12×12 | 276 ms | 216 ms |
+| 16×28 | 439 ms | 386 ms |
+| 24×32 | 755 ms | 686 ms |
+
+At 6×8, allocations rose from 3.2 to 7.8 MiB per encode as the FP16 path
+began using its expansion buffer. Median peak process RSS for the combined
+run was 905 and 908 MiB respectively. The maximum absolute embedding
+difference across the four grids was `1.20e-6`.
+
+The image resize also writes normalized pixels directly into the patch
+buffer. Concrete RGBA, NRGBA and YCbCr color reads avoid per-pixel
+interface boxing. For a synthetic 1280×900 NRGBA input, the dynamic
+preprocessor fell from 44.56 to 19.93 ms and from 32.41 to 9.40 MB
+allocated per image. Two samples per build timed six calls each in
+baseline, candidate, candidate, baseline order. Patch values matched
+bitwise, including inputs with alpha and nonzero image origins.

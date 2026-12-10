@@ -472,6 +472,10 @@ func attentionWeightsInPlace(scores []float32, softcap float32) float32 {
 			maxScore = s
 		}
 	}
+	return attentionWeightsFromMax(scores, maxScore)
+}
+
+func attentionWeightsFromMax(scores []float32, maxScore float32) float32 {
 	if denom, ok := attentionExpWeights(scores, maxScore); ok {
 		return denom
 	}

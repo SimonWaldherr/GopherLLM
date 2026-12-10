@@ -76,30 +76,7 @@ func PreprocessImagePixtral(img image.Image, patchSize, roundTo, maxEdge int, me
 	dstW = roundUpToMultiple(dstW, roundTo)
 	dstH = roundUpToMultiple(dstH, roundTo)
 
-	pixels := resizeBilinearNormalized(img, dstW, dstH, mean, std)
-
-	cols := dstW / patchSize
-	rows := dstH / patchSize
-	patchLen := 3 * patchSize * patchSize
-	out := &PreprocessedImage{Pixels: make([][]float32, 0, rows*cols), Rows: rows, Cols: cols}
-	for py := 0; py < rows; py++ {
-		for px := 0; px < cols; px++ {
-			patch := make([]float32, patchLen)
-			for c := 0; c < 3; c++ {
-				chanBase := c * patchSize * patchSize
-				for kh := 0; kh < patchSize; kh++ {
-					srcY := py*patchSize + kh
-					rowBase := chanBase + kh*patchSize
-					for kw := 0; kw < patchSize; kw++ {
-						srcX := px*patchSize + kw
-						patch[rowBase+kw] = pixels[(srcY*dstW+srcX)*3+c]
-					}
-				}
-			}
-			out.Pixels = append(out.Pixels, patch)
-		}
-	}
-	return out, nil
+	return resizePixtralPatches(img, dstW, dstH, patchSize, mean, std), nil
 }
 
 // PreprocessImagePixtralDynamic implements the dynamic Pixtral sizing rule
@@ -126,30 +103,7 @@ func PreprocessImagePixtralDynamic(img image.Image, patchSize, mergeSize, minTok
 		return nil, fmt.Errorf("preprocessing image: empty image (%dx%d)", srcW, srcH)
 	}
 	dstW, dstH := pixtralDynamicImageSize(srcW, srcH, align, minTokens*align*align, maxTokens*align*align)
-	pixels := resizeBilinearNormalized(img, dstW, dstH, mean, std)
-
-	cols := dstW / patchSize
-	rows := dstH / patchSize
-	patchLen := 3 * patchSize * patchSize
-	out := &PreprocessedImage{Pixels: make([][]float32, 0, rows*cols), Rows: rows, Cols: cols}
-	for py := 0; py < rows; py++ {
-		for px := 0; px < cols; px++ {
-			patch := make([]float32, patchLen)
-			for c := 0; c < 3; c++ {
-				chanBase := c * patchSize * patchSize
-				for kh := 0; kh < patchSize; kh++ {
-					srcY := py*patchSize + kh
-					rowBase := chanBase + kh*patchSize
-					for kw := 0; kw < patchSize; kw++ {
-						srcX := px*patchSize + kw
-						patch[rowBase+kw] = pixels[(srcY*dstW+srcX)*3+c]
-					}
-				}
-			}
-			out.Pixels = append(out.Pixels, patch)
-		}
-	}
-	return out, nil
+	return resizePixtralPatches(img, dstW, dstH, patchSize, mean, std), nil
 }
 
 // pixtralDynamicImageSize mirrors Pixtral's smart resize calculation. It
@@ -186,30 +140,23 @@ func roundUpToMultiple(v, m int) int {
 	return ((v + m - 1) / m) * m
 }
 
-// resizeBilinearNormalized resizes img to dstW x dstH using Pixtral's
-// reference bilinear sampling: source and destination corners align, and each
-// interpolated RGB value is truncated back to uint8 before normalization.
-//
-// That latter detail matters. The companion projector was trained on the
-// reference preprocessor's 8-bit resize output; leaving interpolation values
-// as floats changes the patch-convolution input enough for encoder activations
-// to diverge. The result is row-major, interleaved RGB float32 values already
-// normalized via (v-mean[c])/std[c].
-func resizeBilinearNormalized(img image.Image, dstW, dstH int, mean, std [3]float32) []float32 {
+// resizePixtralPatches uses align-corners bilinear sampling and truncates
+// interpolated RGB to uint8 before normalization, as the projector expects.
+// The legacy caller can supply a resize with incomplete edge patches.
+func resizePixtralPatches(img image.Image, dstW, dstH, patchSize int, mean, std [3]float32) *PreprocessedImage {
 	b := img.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
-	out := make([]float32, dstW*dstH*3)
-
-	sampleAt := func(x, y int) (r, g, bl uint8) {
-		rr, gg, bb, _ := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
-		// image.Image exposes channels in 16-bit form. The mtmd reference path
-		// consumes an 8-bit RGB bitmap, so keep the corresponding high byte
-		// before resize rather than interpolating 16-bit/float source values.
-		return uint8(rr >> 8), uint8(gg >> 8), uint8(bb >> 8)
+	rows, cols := dstH/patchSize, dstW/patchSize
+	plane := patchSize * patchSize
+	patchLen := 3 * plane
+	out := &PreprocessedImage{Pixels: make([][]float32, rows*cols), Rows: rows, Cols: cols}
+	flat := make([]float32, len(out.Pixels)*patchLen)
+	for i := range out.Pixels {
+		end := (i + 1) * patchLen
+		out.Pixels[i] = flat[i*patchLen : end : end]
 	}
 
-	// Match mtmd's resize_bilinear exactly: its endpoints are aligned rather
-	// than sampled at pixel centers. The zero-sized ratio handles a 1px output.
+	sampleAt := pixtralRGBSampler(img)
 	scaleX, scaleY := float32(0), float32(0)
 	if dstW > 1 {
 		scaleX = float32(srcW-1) / float32(dstW-1)
@@ -217,33 +164,55 @@ func resizeBilinearNormalized(img image.Image, dstW, dstH int, mean, std [3]floa
 	if dstH > 1 {
 		scaleY = float32(srcH-1) / float32(dstH-1)
 	}
-	for dy := 0; dy < dstH; dy++ {
-		sy := float32(dy) * scaleY
-		y0 := int(sy)
-		y1 := min(y0+1, srcH-1)
-		fy := sy - float32(y0)
-		for dx := 0; dx < dstW; dx++ {
-			sx := float32(dx) * scaleX
-			x0 := int(sx)
-			x1 := min(x0+1, srcW-1)
-			fx := sx - float32(x0)
-
-			r00, g00, b00 := sampleAt(x0, y0)
-			r10, g10, b10 := sampleAt(x1, y0)
-			r01, g01, b01 := sampleAt(x0, y1)
-			r11, g11, b11 := sampleAt(x1, y1)
-
-			r := bilerpU8(r00, r10, r01, r11, fx, fy)
-			g := bilerpU8(g00, g10, g01, g11, fx, fy)
-			bc := bilerpU8(b00, b10, b01, b11, fx, fy)
-
-			idx := (dy*dstW + dx) * 3
-			out[idx+0] = (float32(r)/255 - mean[0]) / std[0]
-			out[idx+1] = (float32(g)/255 - mean[1]) / std[1]
-			out[idx+2] = (float32(bc)/255 - mean[2]) / std[2]
+	for py := range rows {
+		for ky := range patchSize {
+			sy := float32(py*patchSize+ky) * scaleY
+			y0 := int(sy)
+			y1 := min(y0+1, srcH-1)
+			fy := sy - float32(y0)
+			y0, y1 = y0+b.Min.Y, y1+b.Min.Y
+			for px := range cols {
+				patch := out.Pixels[py*cols+px]
+				for kx := range patchSize {
+					sx := float32(px*patchSize+kx) * scaleX
+					x0 := int(sx)
+					x1 := min(x0+1, srcW-1)
+					fx := sx - float32(x0)
+					x0, x1 = x0+b.Min.X, x1+b.Min.X
+					r00, g00, b00 := sampleAt(x0, y0)
+					r10, g10, b10 := sampleAt(x1, y0)
+					r01, g01, b01 := sampleAt(x0, y1)
+					r11, g11, b11 := sampleAt(x1, y1)
+					r := bilerpU8(r00, r10, r01, r11, fx, fy)
+					g := bilerpU8(g00, g10, g01, g11, fx, fy)
+					bc := bilerpU8(b00, b10, b01, b11, fx, fy)
+					dst := ky*patchSize + kx
+					patch[dst] = (float32(r)/255 - mean[0]) / std[0]
+					patch[plane+dst] = (float32(g)/255 - mean[1]) / std[1]
+					patch[2*plane+dst] = (float32(bc)/255 - mean[2]) / std[2]
+				}
+			}
 		}
 	}
 	return out
+}
+
+// PNG and JPEG's common image types can return concrete colors without
+// boxing four color.Color interface values for every resized pixel.
+func pixtralRGBSampler(img image.Image) func(int, int) (uint8, uint8, uint8) {
+	rgb8 := func(r, g, b, _ uint32) (uint8, uint8, uint8) {
+		return uint8(r >> 8), uint8(g >> 8), uint8(b >> 8)
+	}
+	switch img := img.(type) {
+	case *image.NRGBA:
+		return func(x, y int) (uint8, uint8, uint8) { return rgb8(img.NRGBAAt(x, y).RGBA()) }
+	case *image.RGBA:
+		return func(x, y int) (uint8, uint8, uint8) { return rgb8(img.RGBAAt(x, y).RGBA()) }
+	case *image.YCbCr:
+		return func(x, y int) (uint8, uint8, uint8) { return rgb8(img.YCbCrAt(x, y).RGBA()) }
+	default:
+		return func(x, y int) (uint8, uint8, uint8) { return rgb8(img.At(x, y).RGBA()) }
+	}
 }
 
 func bilerpU8(v00, v10, v01, v11 uint8, fx, fy float32) uint8 {

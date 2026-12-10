@@ -117,15 +117,15 @@ func TestResizeBilinearNormalizedMatchesPixtralReference(t *testing.T) {
 	img.SetNRGBA(0, 0, color.NRGBA{R: 0, G: 10, B: 20, A: 255})
 	img.SetNRGBA(1, 0, color.NRGBA{R: 100, G: 110, B: 120, A: 255})
 	img.SetNRGBA(2, 0, color.NRGBA{R: 200, G: 210, B: 220, A: 255})
-	got := resizeBilinearNormalized(img, 4, 1, [3]float32{}, [3]float32{1, 1, 1})
+	got := resizePixtralPatches(img, 4, 1, 1, [3]float32{}, [3]float32{1, 1, 1}).Pixels
 	want := [][3]uint8{{0, 10, 20}, {66, 76, 86}, {133, 143, 153}, {200, 210, 220}}
-	if len(got) != len(want)*3 {
-		t.Fatalf("resized values = %d, want %d", len(got), len(want)*3)
+	if len(got) != len(want) {
+		t.Fatalf("resized values = %d, want %d", len(got), len(want))
 	}
 	for x, pixel := range want {
 		for c, raw := range pixel {
-			if delta := math.Abs(float64(got[x*3+c] - float32(raw)/255)); delta > 1e-6 {
-				t.Errorf("pixel %d channel %d = %.8f, want %.8f", x, c, got[x*3+c], float32(raw)/255)
+			if delta := math.Abs(float64(got[x][c] - float32(raw)/255)); delta > 1e-6 {
+				t.Errorf("pixel %d channel %d = %.8f, want %.8f", x, c, got[x][c], float32(raw)/255)
 			}
 		}
 	}
@@ -171,5 +171,36 @@ func TestPreprocessImagePixtralRejectsNonPositivePatchSize(t *testing.T) {
 	img := solidNRGBA(4, 4, 1, 2, 3)
 	if _, err := PreprocessImagePixtral(img, 0, 0, 1024, [3]float32{}, [3]float32{1, 1, 1}); err == nil {
 		t.Fatal("expected an error for patchSize=0")
+	}
+}
+
+// Expose the same pixels through the generic image.Image sampler.
+type pixtralGenericImage struct{ image.Image }
+
+func TestPixtralTypedSamplingMatchesColorInterface(t *testing.T) {
+	bounds := image.Rect(-5, 3, 36, 27)
+	nrgba := image.NewNRGBA(bounds)
+	rgba := image.NewRGBA(bounds)
+	ycbcr := image.NewYCbCr(bounds, image.YCbCrSubsampleRatio420)
+	for _, pix := range [][]byte{nrgba.Pix, rgba.Pix, ycbcr.Y, ycbcr.Cb, ycbcr.Cr} {
+		for i := range pix {
+			pix[i] = uint8(i*31 + i/7)
+		}
+	}
+	for _, img := range []image.Image{nrgba, rgba, ycbcr} {
+		mean, std := [3]float32{0.4, 0.3, 0.35}, [3]float32{0.24, 0.23, 0.26}
+		// The resize dimensions leave a partial patch at the right and bottom.
+		got := resizePixtralPatches(img, 31, 23, 5, mean, std)
+		want := resizePixtralPatches(pixtralGenericImage{img}, 31, 23, 5, mean, std)
+		for i, patch := range got.Pixels {
+			if len(patch) != cap(patch) {
+				t.Fatalf("%T patch %d includes capacity beyond its own pixels", img, i)
+			}
+			for j, v := range patch {
+				if math.Float32bits(v) != math.Float32bits(want.Pixels[i][j]) {
+					t.Fatalf("%T patch %d element %d mismatch", img, i, j)
+				}
+			}
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"math"
@@ -437,17 +438,22 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 		return nil, 0, 0, fmt.Errorf("encoding image: invalid vision config dim=%d headDim=%d heads=%d", dim, headDim, heads)
 	}
 
-	x := make([][]float32, n)
-	{
-		flat := make([]float32, n*dim)
-		for i := range x {
-			x[i] = flat[i*dim : (i+1)*dim : (i+1)*dim]
+	project := func(w Weight, x, out [][]float32, input, output []float32) {
+		if !matvecBatchPixtralF16(w, x, out, input, output) {
+			matvecBatchSlabs(w, x, out, input, output)
 		}
-		matvecBatch(weights.PatchEmbd, img.Pixels, x)
-		if len(weights.PatchEmbdB) >= dim {
-			for i := range x {
-				addInPlace(x[i], weights.PatchEmbdB[:dim])
-			}
+	}
+	newRows := func(rows, width int) ([][]float32, []float32) {
+		var flat []float32
+		var views [][]float32
+		reuseBatchViews(&flat, &views, rows, width)
+		return views, flat
+	}
+	x, xFlat := newRows(n, dim)
+	project(weights.PatchEmbd, img.Pixels, x, nil, xFlat)
+	if len(weights.PatchEmbdB) >= dim {
+		for i := range x {
+			addInPlace(x[i], weights.PatchEmbdB[:dim])
 		}
 	}
 	for i := range x {
@@ -457,22 +463,12 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 	rowInvFreq, colInvFreq := buildPixtralRope2DInvFreq(headDim, vc.RopeTheta)
 	scale := float32(1 / math.Sqrt(float64(headDim)))
 
-	q := make([][]float32, n)
-	k := make([][]float32, n)
-	v := make([][]float32, n)
-	attnOut := make([][]float32, n)
-	normed := make([][]float32, n)
-	ffnGateOut := make([][]float32, n)
-	ffnHidden := make([][]float32, n)
-	for i := range x {
-		q[i] = make([]float32, dim)
-		k[i] = make([]float32, dim)
-		v[i] = make([]float32, dim)
-		attnOut[i] = make([]float32, dim)
-		normed[i] = make([]float32, dim)
-		ffnGateOut[i] = make([]float32, vc.FeedForwardLength)
-		ffnHidden[i] = make([]float32, vc.FeedForwardLength)
-	}
+	q, qFlat := newRows(n, dim)
+	k, kFlat := newRows(n, dim)
+	v, vFlat := newRows(n, dim)
+	normed, normedFlat := newRows(n, dim)
+	ffnGateOut, ffnGateFlat := newRows(n, vc.FeedForwardLength)
+	ffnHidden, ffnHiddenFlat := newRows(n, vc.FeedForwardLength)
 
 	// A patch's 2D RoPE angles depend only on its (row, col) position, not on
 	// the block — but they used to be rebuilt inside the block loop, so every
@@ -504,19 +500,16 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 		}
 	}
 
-	// Head-major staging buffers for K and V, allocated once and refilled each
-	// block (see the transpose below).
-	kHead := make([]float32, heads*n*headDim)
-	vHead := make([]float32, heads*n*headDim)
+	var kHead, vHead, scores []float32
 
 	for li := range weights.Layers {
 		layer := &weights.Layers[li]
 		for i := range x {
 			rmsNormInto(x[i], layer.AttnNorm, vc.Epsilon, &normed[i])
 		}
-		matvecBatch(layer.Q, normed, q)
-		matvecBatch(layer.K, normed, k)
-		matvecBatch(layer.V, normed, v)
+		project(layer.Q, normed, q, normedFlat, qFlat)
+		project(layer.K, normed, k, normedFlat, kFlat)
+		project(layer.V, normed, v, normedFlat, vFlat)
 		for i := range x {
 			if len(layer.QB) >= dim {
 				addInPlace(q[i], layer.QB[:dim])
@@ -538,159 +531,30 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 			}
 		}
 
-		// Re-lay K and V head-major before attending: kHead[h] is a single
-		// contiguous [n][headDim] block, so the scores loop below walks memory
-		// sequentially.
-		//
-		// Previously it indexed k[j][off:off+headDim] with j as the loop
-		// variable, which strides across n separate per-token allocations and
-		// touches one headDim-sized fragment of each — the worst case for the
-		// prefetcher, repeated n*heads times per block. The transpose costs
-		// O(n*dim) per block against the O(n^2*heads*headDim) reads it feeds,
-		// so it pays for itself many times over on any real grid.
-		for j := range n {
-			kj, vj := k[j], v[j]
-			for h := range heads {
-				off := h * headDim
-				base := h*n*headDim + j*headDim
-				copy(kHead[base:base+headDim], kj[off:off+headDim])
-				copy(vHead[base:base+headDim], vj[off:off+headDim])
-			}
-		}
-
-		attendOne := func(i int, scores []float32) {
-			for h := 0; h < heads; h++ {
-				off := h * headDim
-				query := q[i][off : off+headDim]
-				kh := kHead[h*n*headDim : (h+1)*n*headDim]
-				vh := vHead[h*n*headDim : (h+1)*n*headDim]
-				maxScore := float32(-math.MaxFloat32)
-				for j := 0; j < n; j++ {
-					scores[j] = DotF32(query, kh[j*headDim:(j+1)*headDim]) * scale
-					maxScore = max(maxScore, scores[j])
-				}
-				denom := float32(0)
-				for j := 0; j < n; j++ {
-					// fastExpF32 rather than math.Exp(float64(...)): this is
-					// the hottest loop in the whole tower, running
-					// n*n*heads*blocks times (a 32x32 grid over 8 blocks is
-					// 67M evaluations), and it was the one place in the engine
-					// still paying for a float64 round-trip into libm. The
-					// text decoder's attention already uses this kernel and
-					// pins it against libm in
-					// TestAttentionWeightsFastMathMatchesLibm; fastExpF32 is
-					// accurate to about one ulp, far inside the noise of the
-					// quantized weights feeding it.
-					scores[j] = fastExpF32(scores[j] - maxScore)
-					denom += scores[j]
-				}
-				out := attnOut[i][off : off+headDim]
-				clear(out)
-				if denom > 0 {
-					// One reciprocal for the row instead of a divide per
-					// element of the value-weighted sum.
-					inv := 1 / denom
-					for j := 0; j < n; j++ {
-						AxpyF32(out, scores[j]*inv, vh[j*headDim:(j+1)*headDim])
-					}
-				}
-			}
-		}
-		// attendQuad is attendOne for four queries at once, and it exists for
-		// bandwidth rather than arithmetic. attendOne streams this head's whole
-		// K block and then its whole V block for every single query, so a block
-		// reads n*heads*2*n*headDim floats — at a 32x32 grid that is ~2 GB per
-		// block, which is why attention dominated the profile even after the
-		// head-major relayout made those reads sequential.
-		//
-		// Sharing each K/V row across four queries cuts that traffic 4x. The
-		// shape is exactly what dotF32x4/axpyF32x4 were written for in grouped
-		// attention (four query heads against one shared K/V row), so on arm64
-		// this lands on hand-written NEON kernels that keep the shared row in
-		// registers across all four; elsewhere the portable composition still
-		// gets the traffic reduction, because the shared row stays in L1 across
-		// its four uses.
-		attendQuad := func(i0 int, scores []float32) {
-			for h := 0; h < heads; h++ {
-				off := h * headDim
-				kh := kHead[h*n*headDim : (h+1)*n*headDim]
-				vh := vHead[h*n*headDim : (h+1)*n*headDim]
-				q0 := q[i0][off : off+headDim]
-				q1 := q[i0+1][off : off+headDim]
-				q2 := q[i0+2][off : off+headDim]
-				q3 := q[i0+3][off : off+headDim]
-				s0 := scores[0*n : 1*n]
-				s1 := scores[1*n : 2*n]
-				s2 := scores[2*n : 3*n]
-				s3 := scores[3*n : 4*n]
-
-				m0, m1, m2, m3 := negMaxF32, negMaxF32, negMaxF32, negMaxF32
-				for j := 0; j < n; j++ {
-					a, b, c, d := dotF32x4(&q0[0], &q1[0], &q2[0], &q3[0], &kh[j*headDim], headDim)
-					a, b, c, d = a*scale, b*scale, c*scale, d*scale
-					s0[j], s1[j], s2[j], s3[j] = a, b, c, d
-					m0, m1, m2, m3 = max(m0, a), max(m1, b), max(m2, c), max(m3, d)
-				}
-
-				// Each query has its own max and normalizer; a zero denominator
-				// becomes a zero reciprocal so its output stays cleared rather
-				// than producing NaN.
-				var d0, d1, d2, d3 float32
-				for j := 0; j < n; j++ {
-					s0[j] = fastExpF32(s0[j] - m0)
-					s1[j] = fastExpF32(s1[j] - m1)
-					s2[j] = fastExpF32(s2[j] - m2)
-					s3[j] = fastExpF32(s3[j] - m3)
-					d0, d1, d2, d3 = d0+s0[j], d1+s1[j], d2+s2[j], d3+s3[j]
-				}
-				inv0, inv1 := recipOrZero(d0), recipOrZero(d1)
-				inv2, inv3 := recipOrZero(d2), recipOrZero(d3)
-
-				out0 := attnOut[i0][off : off+headDim]
-				out1 := attnOut[i0+1][off : off+headDim]
-				out2 := attnOut[i0+2][off : off+headDim]
-				out3 := attnOut[i0+3][off : off+headDim]
-				clear(out0)
-				clear(out1)
-				clear(out2)
-				clear(out3)
-				for j := 0; j < n; j++ {
-					axpyF32x4(&out0[0], &out1[0], &out2[0], &out3[0],
-						s0[j]*inv0, s1[j]*inv1, s2[j]*inv2, s3[j]*inv3,
-						&vh[j*headDim], headDim)
-				}
-			}
-		}
-
-		attend := func(start, end int) {
-			scores := make([]float32, 4*n)
-			i := start
-			for ; i+4 <= end; i += 4 {
-				attendQuad(i, scores)
-			}
-			for ; i < end; i++ {
-				attendOne(i, scores)
-			}
-		}
-		if n >= 64 && heads > 1 {
-			parallelChunks(n, attend)
+		projected := normed
+		if hasApplePrefillBLAS && n >= 256 && imageAttentionBLAS(context.Background(), qFlat, kFlat, vFlat, normedFlat,
+			n, n, heads, headDim, 0, 0, &scores) {
+			// Attention has consumed Q, so its slab can hold the output projection.
+			project(layer.Out, normed, q, normedFlat, qFlat)
+			projected = q
 		} else {
-			attend(0, n)
+			ensureLenNoClear(&kHead, n*dim)
+			ensureLenNoClear(&vHead, n*dim)
+			pixtralAttentionRows(q, k, v, kHead, vHead, heads, headDim, scale)
+			project(layer.Out, k, normed, kFlat, normedFlat)
 		}
-
-		matvecBatch(layer.Out, attnOut, normed)
 		for i := range x {
 			if len(layer.OutB) >= dim {
-				addInPlace(normed[i], layer.OutB[:dim])
+				addInPlace(projected[i], layer.OutB[:dim])
 			}
-			addInPlace(x[i], normed[i])
+			addInPlace(x[i], projected[i])
 		}
 
 		for i := range x {
 			rmsNormInto(x[i], layer.FFNNorm, vc.Epsilon, &normed[i])
 		}
-		matvecBatch(layer.FFNGate, normed, ffnGateOut)
-		matvecBatch(layer.FFNUp, normed, ffnHidden)
+		project(layer.FFNGate, normed, ffnGateOut, normedFlat, ffnGateFlat)
+		project(layer.FFNUp, normed, ffnHidden, normedFlat, ffnHiddenFlat)
 		// The gated activation is the same SwiGLU the text decoder runs, so it
 		// goes through the same kernel: siluMulF32 is AVX2 on amd64 and NEON on
 		// arm64, where this was an open-coded scalar loop with a float64
@@ -706,7 +570,7 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 			}
 			siluMulF32(ffnGateOut[i], ffnHidden[i], ffnHidden[i])
 		}
-		matvecBatch(layer.FFNDown, ffnHidden, normed)
+		project(layer.FFNDown, ffnHidden, normed, ffnHiddenFlat, normedFlat)
 		for i := range x {
 			addInPlace(x[i], normed[i])
 		}
@@ -718,10 +582,12 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 
 	mergedN := mergedRows * mergedCols
 	mergedVecLen := dim * merge * merge
-	mergedIn := make([][]float32, mergedN)
-	for mi := range mergedIn {
+	// Complete merge windows fit in the two projection slabs.
+	var mergedIn, merged [][]float32
+	reuseBatchViews(&kFlat, &mergedIn, mergedN, mergedVecLen)
+	reuseBatchViews(&vFlat, &merged, mergedN, dim)
+	for mi, vec := range mergedIn {
 		mr, mc := mi/mergedCols, mi%mergedCols
-		vec := make([]float32, mergedVecLen)
 		for dy := 0; dy < merge; dy++ {
 			for dx := 0; dx < merge; dx++ {
 				src := x[(mr*merge+dy)*img.Cols+(mc*merge+dx)]
@@ -731,19 +597,11 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 				}
 			}
 		}
-		mergedIn[mi] = vec
 	}
-	merged := make([][]float32, mergedN)
-	for i := range merged {
-		merged[i] = make([]float32, dim)
-	}
-	matvecBatch(weights.PatchMerger, mergedIn, merged)
+	project(weights.PatchMerger, mergedIn, merged, kFlat, vFlat)
 
-	hidden := make([][]float32, mergedN)
-	for i := range hidden {
-		hidden[i] = make([]float32, vc.ProjectionDim)
-	}
-	matvecBatch(weights.Proj1, merged, hidden)
+	hidden, hiddenFlat := newRows(mergedN, vc.ProjectionDim)
+	project(weights.Proj1, merged, hidden, vFlat, hiddenFlat)
 	for i := range hidden {
 		if len(weights.Proj1B) > 0 {
 			addInPlace(hidden[i], weights.Proj1B)
@@ -753,15 +611,120 @@ func EncodeImagePixtral(vc PixtralVisionConfig, weights PixtralVisionWeights, im
 		}
 	}
 
-	out := make([][]float32, mergedN)
-	for i := range out {
-		out[i] = make([]float32, vc.ProjectionDim)
-	}
-	matvecBatch(weights.Proj2, hidden, out)
+	out, outFlat := newRows(mergedN, vc.ProjectionDim)
+	project(weights.Proj2, hidden, out, hiddenFlat, outFlat)
 	if len(weights.Proj2B) > 0 {
 		for i := range out {
 			addInPlace(out[i], weights.Proj2B)
 		}
 	}
 	return out, mergedRows, mergedCols, nil
+}
+
+// pixtralAttentionRows computes attention into k after staging its keys.
+func pixtralAttentionRows(q, k, v [][]float32, kHead, vHead []float32, heads, headDim int, scale float32) {
+	n := len(q)
+	// Stage each head's K/V rows contiguously, then reuse the token-major
+	// key slab for the attention output.
+	for j := range n {
+		kj, vj := k[j], v[j]
+		for h := range heads {
+			off := h * headDim
+			base := h*n*headDim + j*headDim
+			copy(kHead[base:base+headDim], kj[off:off+headDim])
+			copy(vHead[base:base+headDim], vj[off:off+headDim])
+		}
+	}
+
+	// The transpose makes the original K rows available as attention output.
+	attnOut := k
+	attendOne := func(i int, scores []float32) {
+		for h := 0; h < heads; h++ {
+			off := h * headDim
+			query := q[i][off : off+headDim]
+			kh := kHead[h*n*headDim : (h+1)*n*headDim]
+			vh := vHead[h*n*headDim : (h+1)*n*headDim]
+			maxScore := float32(-math.MaxFloat32)
+			for j := 0; j < n; j++ {
+				scores[j] = DotF32(query, kh[j*headDim:(j+1)*headDim]) * scale
+				maxScore = max(maxScore, scores[j])
+			}
+			denom := attentionWeightsFromMax(scores[:n], maxScore)
+			out := attnOut[i][off : off+headDim]
+			clear(out)
+			if denom > 0 {
+				// One reciprocal for the row instead of a divide per
+				// element of the value-weighted sum.
+				inv := 1 / denom
+				for j := 0; j < n; j++ {
+					AxpyF32(out, scores[j]*inv, vh[j*headDim:(j+1)*headDim])
+				}
+			}
+		}
+	}
+	// Share each key/value row across four queries in the same head.
+	attendQuad := func(i0 int, scores []float32) {
+		for h := 0; h < heads; h++ {
+			off := h * headDim
+			kh := kHead[h*n*headDim : (h+1)*n*headDim]
+			vh := vHead[h*n*headDim : (h+1)*n*headDim]
+			q0 := q[i0][off : off+headDim]
+			q1 := q[i0+1][off : off+headDim]
+			q2 := q[i0+2][off : off+headDim]
+			q3 := q[i0+3][off : off+headDim]
+			s0 := scores[0*n : 1*n]
+			s1 := scores[1*n : 2*n]
+			s2 := scores[2*n : 3*n]
+			s3 := scores[3*n : 4*n]
+
+			m0, m1, m2, m3 := negMaxF32, negMaxF32, negMaxF32, negMaxF32
+			for j := 0; j < n; j++ {
+				a, b, c, d := dotF32x4(&q0[0], &q1[0], &q2[0], &q3[0], &kh[j*headDim], headDim)
+				a, b, c, d = a*scale, b*scale, c*scale, d*scale
+				s0[j], s1[j], s2[j], s3[j] = a, b, c, d
+				m0, m1, m2, m3 = max(m0, a), max(m1, b), max(m2, c), max(m3, d)
+			}
+
+			// Each query has its own max and normalizer; a zero denominator
+			// becomes a zero reciprocal so its output stays cleared rather
+			// than producing NaN.
+			d0, d1 := attentionWeightsFromMax(s0, m0), attentionWeightsFromMax(s1, m1)
+			d2, d3 := attentionWeightsFromMax(s2, m2), attentionWeightsFromMax(s3, m3)
+			inv0, inv1 := recipOrZero(d0), recipOrZero(d1)
+			inv2, inv3 := recipOrZero(d2), recipOrZero(d3)
+
+			out0 := attnOut[i0][off : off+headDim]
+			out1 := attnOut[i0+1][off : off+headDim]
+			out2 := attnOut[i0+2][off : off+headDim]
+			out3 := attnOut[i0+3][off : off+headDim]
+			clear(out0)
+			clear(out1)
+			clear(out2)
+			clear(out3)
+			for j := 0; j < n; j++ {
+				axpyF32x4(&out0[0], &out1[0], &out2[0], &out3[0],
+					s0[j]*inv0, s1[j]*inv1, s2[j]*inv2, s3[j]*inv3,
+					&vh[j*headDim], headDim)
+			}
+		}
+	}
+
+	attend := func(start, end int) {
+		work := attnScoresPool.Get().(*[]float32)
+		ensureLenNoClear(work, 4*n)
+		defer attnScoresPool.Put(work)
+		scores := *work
+		i := start
+		for ; i+4 <= end; i += 4 {
+			attendQuad(i, scores)
+		}
+		for ; i < end; i++ {
+			attendOne(i, scores)
+		}
+	}
+	if n >= 64 && heads > 1 {
+		parallelChunks(n, attend)
+	} else {
+		attend(0, n)
+	}
 }

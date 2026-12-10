@@ -43,6 +43,44 @@ func TestImagePackedBLASCrossover(t *testing.T) {
 	}
 }
 
+func TestPixtralF16BLASParity(t *testing.T) {
+	const tokens, rows, cols = pixtralF16BLASMinPatches, 259, 257
+	w := benchF16Weight(rand.New(rand.NewSource(733)), rows, cols)
+	var input, output []float32
+	var xs, outs [][]float32
+	reuseBatchViews(&input, &xs, tokens, cols)
+	reuseBatchViews(&output, &outs, tokens, rows)
+	copy(input, benchFloatSlice(len(input)))
+	if matvecBatchPixtralF16(w, xs[:tokens-1], outs[:tokens-1], input, output) {
+		t.Fatal("Pixtral batch below the FP16 crossover entered BLAS")
+	}
+	if matvecBatchBLAS(w, xs, outs, false) {
+		t.Fatal("ordinary prefill should retain its FP16 row kernel")
+	}
+	if !matvecBatchPixtralF16(w, xs, outs, input, output) {
+		t.Fatal("Pixtral FP16 projection did not enter BLAS")
+	}
+	checkPrefillBLASOutput(t, outs, prefillBLASReference(w, xs))
+}
+
+func TestPixtralF16BLASLargeSlabs(t *testing.T) {
+	const cols, rows = 2048, 33
+	const tokens = prefillBLASInputElements/cols + 1
+	w := benchF16Weight(rand.New(rand.NewSource(734)), rows, cols)
+	var input, output []float32
+	var xs, outs [][]float32
+	reuseBatchViews(&input, &xs, tokens, cols)
+	reuseBatchViews(&output, &outs, tokens, rows)
+	copy(input, benchFloatSlice(len(input)))
+	if matvecBatchPixtralF16(w, xs, outs, nil, nil) {
+		t.Fatal("packing clipped views beyond the scratch budget")
+	}
+	if !matvecBatchPixtralF16(w, xs, outs, input, output) {
+		t.Fatal("caller-owned FP32 slabs should not count against the packing budget")
+	}
+	checkPrefillBLASOutput(t, outs, prefillBLASReference(w, xs))
+}
+
 func prefillBLASTestWeight(typ GGMLType, rows, cols int) Weight {
 	rng := rand.New(rand.NewSource(731))
 	w := Weight{Type: typ, Rows: rows, Cols: cols}
