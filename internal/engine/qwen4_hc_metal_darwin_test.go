@@ -130,8 +130,17 @@ func TestQwen4MetalHC(t *testing.T) {
 }
 
 func BenchmarkQwen4MetalHC(b *testing.B) {
+	b.Run("Q8 down and Q6 up", func(b *testing.B) {
+		benchmarkQwen4MetalHC(b, GGMLTypeQ8_0, GGMLTypeQ6_K)
+	})
+	b.Run("Q4 down and Q4 up", func(b *testing.B) {
+		benchmarkQwen4MetalHC(b, GGMLTypeQ4_K, GGMLTypeQ4_K)
+	})
+}
+
+func benchmarkQwen4MetalHC(b *testing.B, down, up GGMLType) {
 	const dim, streams, rank = 2048, 4, 256
-	cpu, metal, input, update := qwen4HCMetalFixture(b, dim, GGMLTypeQ8_0, GGMLTypeQ6_K, true)
+	cpu, metal, input, update := qwen4HCMetalFixture(b, dim, down, up, true)
 	c := Config{Dim: dim, RMSNormEps: 1e-6}
 	b.Run("CPU", func(b *testing.B) {
 		s := qwen4Scratch{residual: slices.Clone(input)}

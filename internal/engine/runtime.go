@@ -344,7 +344,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		if cache.qwen4DeviceDisabled {
 			cache.qwen4.device.reset()
 		} else {
-			cache.qwen4.device.rewind()
+			cache.qwen4.device.rewind(false)
 		}
 	}
 	if r.kind == loadedQwen35 && prefillOffset == 0 {
@@ -464,7 +464,15 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 			if qwen4Draft != nil {
 				prefillErr = r.prefillQwen4Draft(ctx, cache, buf, qwen4Draft, tokens, output)
 			} else {
-				prefillErr = r.prefillQwen4(ctx, cache, buf, tokens, output)
+				var resident bool
+				initialNextToken, resident, prefillErr = r.tryQwen4ResidentPrefill(ctx, cache, buf, tokens, recent,
+					options.Sampler.RepeatPenalty, output)
+				if resident && greedyFastPath {
+					haveInitialNextToken = true
+				}
+				if !resident && prefillErr == nil {
+					prefillErr = r.prefillQwen4(ctx, cache, buf, tokens, output)
+				}
 			}
 			if prefillErr != nil {
 				return GenerationResult{}, prefillErr
@@ -491,7 +499,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 				}
 			}
 		}
-		if greedyFastPath && r.kind != loadedInkling {
+		if greedyFastPath && r.kind != loadedInkling && !haveInitialNextToken {
 			if next, ok := r.greedyOutputToken(buf, recent, options.Sampler.RepeatPenalty, &logits); ok {
 				initialNextToken = next
 				haveInitialNextToken = true

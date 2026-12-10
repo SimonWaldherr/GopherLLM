@@ -527,21 +527,26 @@ func (r *Runner) forwardQwen4Body(cache *KVCache, b *DecodeBuffer, token uint32,
 }
 
 func (r *Runner) qwen4Workspace(cache *KVCache, b *DecodeBuffer, pos int) (*qwen4State, *qwen4Scratch) {
+	return r.qwen4WorkspaceAt(cache, b, pos, false)
+}
+
+func (r *Runner) qwen4WorkspaceAt(cache *KVCache, b *DecodeBuffer, pos int, residentPrefill bool) (*qwen4State, *qwen4Scratch) {
 	c, w := r.config, &r.qwen4
 	if cache.qwen4 == nil {
 		cache.qwen4 = &qwen4State{
-			delta: newQwen35Cache(c, w.deltaSlots),
-			qsa:   make([]qwen4QSACache, w.qsaSlots),
-			ple:   w.ple.newCache(w.pleCacheBytes),
+			qsa: make([]qwen4QSACache, w.qsaSlots),
+			ple: w.ple.newCache(w.pleCacheBytes),
 		}
 	}
 	st := cache.qwen4
-	if pos == 0 && st.next != 0 {
+	if pos == 0 && (st.next != 0 || st.device.prefilled() != 0) {
 		if cache.qwen4DeviceDisabled || !w.residentContextFits(cache.MaxLen) {
 			st.device.reset()
 		} else {
-			st.device.rewind()
+			st.device.rewind(residentPrefill)
 		}
+	}
+	if pos == 0 && st.next != 0 {
 		st.delta.reset()
 		for i := range st.qsa {
 			st.qsa[i].reset()
@@ -551,6 +556,9 @@ func (r *Runner) qwen4Workspace(cache *KVCache, b *DecodeBuffer, pos int) (*qwen
 	}
 	if pos != st.next {
 		panic("Qwen4 recurrent state must be advanced in sequence")
+	}
+	if !residentPrefill && st.delta == nil {
+		st.delta = newQwen35Cache(c, w.deltaSlots)
 	}
 	if b.qwen4 == nil {
 		b.qwen4 = new(qwen4Scratch)

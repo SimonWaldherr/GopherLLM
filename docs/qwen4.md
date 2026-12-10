@@ -97,6 +97,7 @@ can round differently from a per-token target, especially near a logit tie.
 | `GOPHERLLM_QWEN4_METAL_EXPERTS=1` | Enables Metal expert offload during CPU prefill and fallback. On the 32 GiB M2 Max, whole-model measurements favored leaving this off. |
 | `GOPHERLLM_QWEN4_METAL_PREFILL=1` | Experimental batched Metal projections for recurrent layers. Requires a prepared compatible Metal graph and falls back to native CPU projections when unavailable. |
 | `GOPHERLLM_QWEN4_RESIDENT` | Unset selects resident decoding for eligible checkpoints within the host budget. `0` disables the resident path. `1` overrides automatic host and memory-pressure checks. Request eligibility and the Metal working-set limit still apply. |
+| `GOPHERLLM_QWEN4_GPU_PREFILL=1` | Runs prompt tokens on the resident graph. Requires FP32 KV, a compatible working set and a request without NextN. |
 
 K/V pages grow on demand in 64-token increments. With the published header
 and the 512 MiB cache budget, the context cap is 9,984 tokens with FP32 K/V
@@ -535,3 +536,44 @@ All builds agreed on all 17 greedy predictions. The baseline recorded
 22 warm process page-ins and 0.28 MiB of process-attributed reads,
 compared with 15 page-ins and 0.02 MiB for the combined build. The OS
 file cache was left in place.
+
+### Resident prefill and decode
+
+The resident graph can process the whole prompt before it starts
+generation. Only the last prompt position projects onto the vocabulary.
+Earlier positions update the last layer's attention history and skip its
+feed-forward block. The CPU DeltaNet cache is allocated if execution
+starts or resumes on the CPU.
+For four streams and rank 256, the Q4_K and Q6_K up projections apply
+the residual gates in the same Metal kernel.
+Consecutive eligible GPU requests reset the graph's history and keep
+its residency set attached. A device failure can replay the consumed
+prompt and decode IDs on the CPU.
+
+On the 32 GiB M2 Max with Q4_K_M, eight CPU threads and FP32 KV, six
+warm samples per build used the same 48 prompt IDs and 32 decode inputs.
+Across the A/B runs, median prefill rose from 32.61 to 39.19 tok/s and
+decode from 31.08 to 36.02 tok/s. All 33 greedy predictions matched.
+Each build recorded 115 warm process page-ins and a 19.76 GiB Metal
+residency set. The GPU-only path dropped 62.81 MiB of CPU DeltaNet storage.
+
+An earlier CLI check regenerated all 51 prompt tokens in every request
+and performed 32 autoregressive decode forwards per run. Over four warm
+repetitions, the medians were 33.62 prefill tok/s and 31.24 decode
+forwards/s. The four warm decode rates ranged from 30.60 to 32.20.
+All runs produced the same text. In the first request, prefill
+including residency setup took 13.82 s. The OS file cache was left
+in place.
+
+Set `model` to the complete single-file Q4_K_M GGUF.
+
+```sh
+GOPHERLLM_QWEN4_RESIDENT=1 GOPHERLLM_QWEN4_GPU_PREFILL=1 \
+GOPHERLLM_QWEN4_PLE_CACHE_MIB=8 GOPHERLLM_KV_F16=0 \
+  bin/gopherllm-metal "$model" --metal --threads 8 --temp 0 --repeat-penalty 1 \
+  --raw-prompt --bench --bench-runs 5 --max-tokens 33 \
+  --prompt 'This is a simple counting exercise. Write out the positive integers in ascending order, separated by commas and spaces. Start at one and continue steadily until the list reaches one hundred. The requested sequence begins as follows: 1, 2, 3,'
+```
+
+For comparison with the fixed-input test, use 32 decode forwards for
+a request that emits 33 tokens. Its first token comes from prefill.

@@ -165,11 +165,16 @@ func TestDecoderComparison(t *testing.T) {
 		}
 		if q := cache.qwen4; q != nil {
 			record["qwen4_resident_decode_tokens"] = q.device.count()
+			record["qwen4_resident_prefill_tokens"] = q.device.prefilled()
 			record["qwen4_metal_prefill_input_batches"] = buf.qwen4.prefill.metalInputBatches
 			record["qwen4_metal_prefill_output_batches"] = buf.qwen4.prefill.metalOutputBatches
 			q.device.benchmarkStats(record)
 			if useMetal && os.Getenv("GOPHERLLM_QWEN4_RESIDENT") == "1" && q.device.count() != decode {
 				t.Errorf("Qwen4 resident decoder ran %d of %d decode steps", q.device.count(), decode)
+			}
+			if useMetal && os.Getenv("GOPHERLLM_QWEN4_RESIDENT") == "1" && os.Getenv("GOPHERLLM_QWEN4_GPU_PREFILL") == "1" &&
+				q.device.prefilled() != prompt {
+				t.Errorf("Qwen4 resident graph prefilled %d of %d tokens", q.device.prefilled(), prompt)
 			}
 			if r.qwen4.qsa.CacheF16 {
 				record["kv_format"] = "f16"
@@ -200,6 +205,16 @@ func comparisonPrefill(r *Runner, cache *KVCache, buf *DecodeBuffer, tokens []ui
 	case r.kind == loadedInkling:
 		err = r.prefillInklingAt(ctx, cache, buf, tokens, 0, output)
 	case r.kind == loadedQwen4:
+		token, resident, prefillErr := r.tryQwen4ResidentPrefill(ctx, cache, buf, tokens, nil, 1, output)
+		if prefillErr != nil {
+			return 0, prefillErr
+		}
+		if resident {
+			if greedy {
+				return token, nil
+			}
+			return comparisonArgmax(*logits)
+		}
 		err = r.prefillQwen4(ctx, cache, buf, tokens, output)
 	case r.canBatchPrefill() || r.canBatchNativeGemma4():
 		err = r.prefillBatchedAt(ctx, cache, buf, tokens, 0, output)

@@ -10,6 +10,7 @@ static id<MTLComputePipelineState> gllm_qwen4_hc_norm_pipe;
 static id<MTLComputePipelineState> gllm_qwen4_hc_silu_pipe;
 static id<MTLComputePipelineState> gllm_qwen4_hc_mix_pipe;
 static id<MTLComputePipelineState> gllm_qwen4_hc_scatter_pipe;
+static id<MTLComputePipelineState> gllm_qwen4_hc_q4_mix_pipe;
 static id<MTLComputePipelineState> gllm_qwen4_hc_q6_mix_pipe;
 
 static bool gllm_qwen4_hc_init(const char* source) {
@@ -33,15 +34,16 @@ static bool gllm_qwen4_hc_init(const char* source) {
             id<MTLLibrary> library = [gllm_device newLibraryWithSource:[NSString stringWithUTF8String:source]
                 options:options error:&error];
             [options release];
-            NSString* names[] = {@"qwen4_hc_normalize", @"qwen4_hc_silu", @"qwen4_hc_mix", @"qwen4_hc_scatter", @"qwen4_hc_q6_mix"};
-            id<MTLComputePipelineState> compiled[5] = {};
-            for (int i = 0; i < 5; i++) {
+            NSString* names[] = {@"qwen4_hc_normalize", @"qwen4_hc_silu", @"qwen4_hc_mix",
+                @"qwen4_hc_scatter", @"qwen4_hc_q6_mix", @"qwen4_hc_q4_mix"};
+            id<MTLComputePipelineState> compiled[sizeof(names) / sizeof(*names)] = {};
+            for (NSUInteger i = 0; i < sizeof(compiled) / sizeof(*compiled); i++) {
                 id<MTLFunction> fn = [library newFunctionWithName:names[i]];
                 if (fn != nil) compiled[i] = [gllm_device newComputePipelineStateWithFunction:fn error:&error];
                 [fn release];
                 if (compiled[i] == nil || [compiled[i] threadExecutionWidth] != 32 ||
                     [compiled[i] maxTotalThreadsPerThreadgroup] < 128) {
-                    for (int j = 0; j <= i; j++) [compiled[j] release];
+                    for (NSUInteger j = 0; j <= i; j++) [compiled[j] release];
                     [library release];
                     gllm_set_error(@"failed to initialize Qwen4 HC", error);
                     return;
@@ -53,6 +55,7 @@ static bool gllm_qwen4_hc_init(const char* source) {
             gllm_qwen4_hc_mix_pipe = compiled[2];
             gllm_qwen4_hc_scatter_pipe = compiled[3];
             gllm_qwen4_hc_q6_mix_pipe = compiled[4];
+            gllm_qwen4_hc_q4_mix_pipe = compiled[5];
         }
     });
     return gllm_qwen4_hc_norm_pipe != nil;
@@ -90,8 +93,13 @@ static bool gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
     [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)p->rank + 127) / 128, 1, 1) threadsPerThreadgroup:threads];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    if (up_type == 14 && p->streams == 4 && p->rank == 256) {
-        [enc setComputePipelineState:gllm_qwen4_hc_q6_mix_pipe];
+    id<MTLComputePipelineState> fused_mix = nil;
+    if (p->streams == 4 && p->rank == 256) {
+        if (up_type == 12) fused_mix = gllm_qwen4_hc_q4_mix_pipe;
+        if (up_type == 14) fused_mix = gllm_qwen4_hc_q6_mix_pipe;
+    }
+    if (fused_mix != nil) {
+        [enc setComputePipelineState:fused_mix];
         [enc setBuffer:up->weights offset:up->weight_offset atIndex:0];
         [enc setBuffer:down->out offset:0 atIndex:1];
         [enc setBuffer:normalized offset:0 atIndex:2];

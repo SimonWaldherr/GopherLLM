@@ -59,9 +59,66 @@ kernel void qwen4_hc_mix(const device float* normalized [[buffer(0)]],
     mixed[i] = value / float(p.streams);
 }
 
+static inline void qwen4_hc_mix4(const device float* normalized, device float* mixed,
+    uint row, uint dim, uint lane, float sum, float scale) {
+    sum += simd_shuffle_xor(sum, 4);
+    sum += simd_shuffle_xor(sum, 2);
+    sum += simd_shuffle_xor(sum, 1);
+    float contribution = 0.0f;
+    if (lane % 8 == 0) {
+        contribution = normalized[row] * qwen4_hc_sigmoid(sum * scale);
+    }
+    float total = simd_shuffle(contribution, 0) + simd_shuffle(contribution, 8) +
+        simd_shuffle(contribution, 16) + simd_shuffle(contribution, 24);
+    if (lane == 0) mixed[dim] = total * 0.25f;
+}
+
+static inline float qwen4_hc_half(const device uchar* packed) {
+    ushort bits = ushort(packed[0]) | (ushort(packed[1]) << 8);
+    return float(as_type<half>(bits));
+}
+
 // For the four-stream, rank-256 GGUF mixer, each SIMDgroup produces one
-// model lane. Eight adjacent threads reduce each stream's packed Q6_K
-// row before exchanging the four gated contributions within the group.
+// model lane. Eight threads reduce one packed row per stream, then mix
+// the four gated values without writing out the projected rows.
+kernel void qwen4_hc_q4_mix(const device uchar* weights [[buffer(0)]],
+    const device float4* rank [[buffer(1)]], const device float* normalized [[buffer(2)]],
+    device float* mixed [[buffer(3)]], constant Qwen4HCShape& p [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint dim = group * 4 + simd;
+    if (dim >= p.dim) return;
+    uint row = (lane / 8) * p.dim + dim;
+    uint quad = lane % 8;
+    const device uchar* block = weights + ulong(row) * 144;
+    const device uchar* codes = block + 4;
+    const device packed_uchar4* packed = reinterpret_cast<const device packed_uchar4*>(block + 16);
+    float d = qwen4_hc_half(block), dmin = qwen4_hc_half(block + 2);
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint pair = 0; pair < 4; pair++) {
+        uint j = (pair % 2) * 2;
+        uint2 sc = uint2(codes[j], codes[j + 1]);
+        uint2 mn = uint2(codes[j + 4], codes[j + 5]);
+        if (pair < 2) {
+            sc &= 63u;
+            mn &= 63u;
+        } else {
+            // Entries 4–7 store their low four bits in the last four bytes.
+            uint2 high = uint2(codes[j + 8], codes[j + 9]);
+            sc = (high & 15u) | ((sc >> 6) << 4);
+            mn = (high >> 4) | ((mn >> 6) << 4);
+        }
+        float2 scale = d * float2(sc);
+        float2 minimum = dmin * float2(mn);
+        uint4 q = uint4(uchar4(packed[pair * 8 + quad]));
+        uint i = pair * 16 + quad;
+        sum += dot(scale.x * float4(q & 15u) - minimum.x, rank[i]);
+        sum += dot(scale.y * float4(q >> 4) - minimum.y, rank[i + 8]);
+    }
+    qwen4_hc_mix4(normalized, mixed, row, dim, lane, sum, 1.0f);
+}
+
 kernel void qwen4_hc_q6_mix(const device uchar* weights [[buffer(0)]],
     const device float* rank [[buffer(1)]], const device float* normalized [[buffer(2)]],
     device float* mixed [[buffer(3)]], constant Qwen4HCShape& p [[buffer(4)]],
@@ -97,17 +154,7 @@ kernel void qwen4_hc_q6_mix(const device uchar* weights [[buffer(0)]],
             sum += dot((codes - 32.0f) * factors, inputs);
         }
     }
-    sum += simd_shuffle_xor(sum, 4);
-    sum += simd_shuffle_xor(sum, 2);
-    sum += simd_shuffle_xor(sum, 1);
-    ushort bits = ushort(packed[208]) | (ushort(packed[209]) << 8);
-    float contribution = 0.0f;
-    if (lane % 8 == 0) {
-        contribution = normalized[row] * qwen4_hc_sigmoid(sum * float(as_type<half>(bits)));
-    }
-    float total = simd_shuffle(contribution, 0) + simd_shuffle(contribution, 8) +
-        simd_shuffle(contribution, 16) + simd_shuffle(contribution, 24);
-    if (lane == 0) mixed[dim] = total * 0.25f;
+    qwen4_hc_mix4(normalized, mixed, row, dim, lane, sum, qwen4_hc_half(packed + 208));
 }
 
 kernel void qwen4_hc_scatter(device float* residual [[buffer(0)]],

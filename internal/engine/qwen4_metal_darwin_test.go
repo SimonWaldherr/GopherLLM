@@ -8,11 +8,66 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	metalbackend "github.com/SimonWaldherr/GopherLLM/internal/metal"
 	"github.com/SimonWaldherr/GopherLLM/internal/mmapfile"
 )
+
+func TestQwen4ResidentPrefillCPUFallback(t *testing.T) {
+	path := os.Getenv("GOPHERLLM_QWEN4_MODEL")
+	if path == "" {
+		t.Skip("set GOPHERLLM_QWEN4_MODEL to a resident-compatible checkpoint")
+	}
+	t.Setenv("GOPHERLLM_QWEN4_RESIDENT", "1")
+	t.Setenv("GOPHERLLM_QWEN4_GPU_PREFILL", "1")
+	t.Setenv("GOPHERLLM_KV_F16", "0")
+	t.Setenv("GOPHERLLM_KV_I8", "0")
+	setPerformanceThreads(t, 8)
+	r, _, err := RunnerFromPathWithOptions(path, LoadOptions{UseMetal: true, Prefault: MmapPrefaultNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.kind != loadedQwen4 || r.qwen4.resident == nil {
+		t.Fatalf("requires the resident Qwen4 graph: %s", MetalError())
+	}
+	tokens := r.tok.Encode("The capital of France is")
+	cache, buf := r.generationWorkspace(64)
+	var firstLogits []float32
+	next, ok, err := r.tryQwen4ResidentPrefill(t.Context(), cache, buf, tokens, nil, 1, &firstLogits)
+	if !ok || err != nil || cache.qwen4.device.prefilled() != len(tokens) || cache.qwen4.next != 0 {
+		t.Fatalf("resident prefill failed: %v (%s)", err, MetalError())
+	}
+	if cache.qwen4.delta != nil {
+		t.Fatal("resident prefill allocated a CPU DeltaNet cache")
+	}
+	pos := len(tokens)
+	nextAfter, ok := r.tryQwen4Resident(cache, buf, next, pos, nil, 1, nil)
+	if !ok || cache.qwen4.device.count() != 1 {
+		t.Fatalf("resident decode failed: %s", MetalError())
+	}
+	var repeatedLogits []float32
+	repeated, ok, err := r.tryQwen4ResidentPrefill(t.Context(), cache, buf, tokens, nil, 1, &repeatedLogits)
+	if !ok || err != nil || repeated != next || !slices.Equal(firstLogits, repeatedLogits) {
+		t.Fatalf("rewinding resident prefill changed the output: %v (%s)", err, MetalError())
+	}
+	nextAfterRepeat, ok := r.tryQwen4Resident(cache, buf, repeated, pos, nil, 1, nil)
+	if !ok || nextAfterRepeat != nextAfter {
+		t.Fatalf("rewinding resident decode changed the output: %s", MetalError())
+	}
+	cache.qwen4DeviceDisabled = true
+	var replayed, serial []float32
+	r.forwardTokenInto(cache, buf, nextAfter, pos+1, &replayed)
+	control, scratch := &KVCache{MaxLen: 64, qwen4DeviceDisabled: true}, new(DecodeBuffer)
+	for i, token := range append(tokens, next, nextAfter) {
+		r.forwardTokenInto(control, scratch, token, i, &serial)
+	}
+	if cache.qwen4.next != pos+2 || !slices.Equal(replayed, serial) {
+		t.Fatal("CPU fallback did not restore the full prompt and decode history")
+	}
+}
 
 func qwen4MetalTestWeights(tb testing.TB, dim, hidden int, gateType, downType GGMLType) (*SparseMoEWeights, []float32) {
 	tb.Helper()

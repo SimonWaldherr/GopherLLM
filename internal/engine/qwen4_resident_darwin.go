@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"context"
 	"math"
 	"os"
 
@@ -182,12 +183,14 @@ func (g *qwen4ResidentGraph) setLayer(i, dim int, l *qwen4Layer) bool {
 type qwen4ResidentDecode struct {
 	state           *metalbackend.Qwen4GraphState
 	capacity        int
+	prompt          int
 	tokens          []uint32
 	ple             qwen4PLECache
 	started, failed bool
 }
 
-func (d *qwen4ResidentDecode) count() int { return len(d.tokens) }
+func (d *qwen4ResidentDecode) count() int     { return len(d.tokens) - d.prompt }
+func (d *qwen4ResidentDecode) prefilled() int { return d.prompt }
 
 func (d *qwen4ResidentDecode) benchmarkStats(record map[string]any) {
 	if d.state == nil {
@@ -208,8 +211,8 @@ func (d *qwen4ResidentDecode) reset() {
 	*d = qwen4ResidentDecode{}
 }
 
-func (d *qwen4ResidentDecode) rewind() {
-	if d.state == nil || d.failed || !d.state.Rewind() {
+func (d *qwen4ResidentDecode) rewind(keepResidency bool) {
+	if d.state == nil || d.failed || !d.state.Rewind(keepResidency) {
 		d.reset()
 		return
 	}
@@ -223,9 +226,10 @@ func (r *Runner) restoreQwen4CPU(cache *KVCache, b *DecodeBuffer) {
 	}
 	tokens := q.device.tokens
 	q.device.reset()
+	q, scratch := r.qwen4Workspace(cache, b, q.next)
 	q.device.failed = true
 	for _, token := range tokens {
-		r.forwardQwen4Token(q, b.qwen4, b, token, q.next)
+		r.forwardQwen4Token(q, scratch, b, token, q.next)
 	}
 }
 
@@ -252,20 +256,22 @@ func (r *Runner) qwen4GPUStart(cache *KVCache) bool {
 			q.device.reset()
 		}
 	}()
-	if !s.UploadDelta(q.delta.Conv, q.delta.State) {
-		return false
-	}
-	row := 2 * w.qsa.KVHeads * w.qsa.HeadDim
-	for slot := range q.qsa {
-		for pos := 0; pos < q.next; pos += qwen4QSAPage {
-			n := min(qwen4QSAPage, q.next-pos)
-			if !s.UploadAttention(slot, pos, q.qsa[slot].pages[pos/qwen4QSAPage][:n*row]) {
-				return false
+	if q.next != 0 {
+		if !s.UploadDelta(q.delta.Conv, q.delta.State) {
+			return false
+		}
+		row := 2 * w.qsa.KVHeads * w.qsa.HeadDim
+		for slot := range q.qsa {
+			for pos := 0; pos < q.next; pos += qwen4QSAPage {
+				n := min(qwen4QSAPage, q.next-pos)
+				if !s.UploadAttention(slot, pos, q.qsa[slot].pages[pos/qwen4QSAPage][:n*row]) {
+					return false
+				}
 			}
 		}
-	}
-	if w.ple.enabled() && !s.UploadPLE(q.ple.conv) {
-		return false
+		if w.ple.enabled() && !s.UploadPLE(q.ple.conv) {
+			return false
+		}
 	}
 	if !w.resident.admitsRequest() || !s.SetPosition(q.next) || !s.RefreshResidency() {
 		return false
@@ -299,6 +305,53 @@ func (r *Runner) tryQwen4Resident(cache *KVCache, b *DecodeBuffer, token uint32,
 		d.failed = true
 		return 0, false
 	}
+	id, ok := r.qwen4MetalStep(q, b, token, pos, recent, repeatPenalty, true, logits)
+	if !ok {
+		r.restoreQwen4CPU(cache, b)
+	}
+	return id, ok
+}
+
+func (r *Runner) tryQwen4ResidentPrefill(ctx context.Context, cache *KVCache, b *DecodeBuffer,
+	tokens, recent []uint32, repeatPenalty float32, logits *[]float32) (uint32, bool, error) {
+	w := &r.qwen4
+	if !w.resident.admitsRequest() || cache.qwen4DeviceDisabled || len(tokens) == 0 || len(tokens) >= cache.MaxLen ||
+		!w.residentContextFits(cache.MaxLen) ||
+		os.Getenv("GOPHERLLM_QWEN4_GPU_PREFILL") != "1" {
+		return 0, false, nil
+	}
+	q, _ := r.qwen4WorkspaceAt(cache, b, 0, true)
+	if !r.qwen4GPUStart(cache) {
+		q.device.failed = true
+		return 0, false, nil
+	}
+	var id uint32
+	for pos, token := range tokens {
+		if err := ctx.Err(); err != nil {
+			q.device.reset()
+			return 0, false, err
+		}
+		if pos%qwen4PLEPrefetchSpan == 0 {
+			w.ple.prefetch(tokens[pos:], &q.device.ple)
+		}
+		last := pos == len(tokens)-1
+		var ok bool
+		id, ok = r.qwen4MetalStep(q, b, token, pos, recent, repeatPenalty, last, logits)
+		if !ok {
+			q.device.reset()
+			q.device.failed = true
+			return 0, false, nil
+		}
+	}
+	// Keep every consumed token from the CPU boundary onward so that a
+	// subsequent device failure can rebuild both the prompt and decode state.
+	q.device.prompt = len(tokens)
+	return id, true, nil
+}
+
+func (r *Runner) qwen4MetalStep(q *qwen4State, b *DecodeBuffer, token uint32, pos int, recent []uint32,
+	repeatPenalty float32, project bool, logits *[]float32) (uint32, bool) {
+	d, w := &q.device, &r.qwen4
 	ensureLenNoClear(&b.X, r.config.Dim)
 	w.embedding.RowInto(int(token), r.config.Dim, &b.X)
 	var pleEmbedding, angles, out []float32
@@ -313,13 +366,18 @@ func (r *Runner) tryQwen4Resident(cache *KVCache, b *DecodeBuffer, token uint32,
 			angles[2*i], angles[2*i+1] = rope.cos[i], rope.sin[i]
 		}
 	}
-	if logits != nil {
+	if project && logits != nil {
 		ensureLenNoClear(logits, r.config.VocabSize)
 		out = *logits
 	}
-	id, ok := d.state.Step(pos, b.X, pleEmbedding, angles, recent, repeatPenalty, out)
+	var id uint32
+	var ok bool
+	if project {
+		id, ok = d.state.Step(pos, b.X, pleEmbedding, angles, recent, repeatPenalty, out)
+	} else {
+		ok = d.state.PrefillStep(pos, b.X, pleEmbedding, angles)
+	}
 	if !ok {
-		r.restoreQwen4CPU(cache, b)
 		return 0, false
 	}
 	d.tokens = append(d.tokens, token)

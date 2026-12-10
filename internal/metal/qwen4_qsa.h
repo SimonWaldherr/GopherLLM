@@ -43,11 +43,9 @@ static bool gllm_qwen4_attention_init(const char *source) {
     }
 }
 
-// Encode the case where every index block is visible. The caller owns the
-// KV state, normalized projection scratch and command-buffer lifetime.
-static void gllm_qwen4_attention_encode(id<MTLComputeCommandEncoder> e, const GLLMQwen4Attention *p,
+static void gllm_qwen4_attention_prepare(id<MTLComputeCommandEncoder> e, const GLLMQwen4Attention *p,
         id<MTLBuffer> q, id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> cache, NSUInteger cache_offset,
-        id<MTLBuffer> norm, id<MTLBuffer> rope, id<MTLBuffer> scores, id<MTLBuffer> output) {
+        id<MTLBuffer> norm, id<MTLBuffer> rope) {
     [e setComputePipelineState:gllm_qwen4_attention_pipeline[GLLM_QWEN4_ATTN_PREPARE]];
     [e setBuffer:q offset:0 atIndex:0];
     [e setBuffer:k offset:0 atIndex:1];
@@ -57,6 +55,14 @@ static void gllm_qwen4_attention_encode(id<MTLComputeCommandEncoder> e, const GL
     [e setBuffer:rope offset:0 atIndex:5];
     [e setBytes:p length:sizeof(*p) atIndex:6];
     [e dispatchThreadgroups:MTLSizeMake(p->heads + p->kv_heads, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+// Encode the case where every index block is visible. The caller owns the
+// KV state, normalized projection scratch and command-buffer lifetime.
+static void gllm_qwen4_attention_encode(id<MTLComputeCommandEncoder> e, const GLLMQwen4Attention *p,
+        id<MTLBuffer> q, id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> cache, NSUInteger cache_offset,
+        id<MTLBuffer> norm, id<MTLBuffer> rope, id<MTLBuffer> scores, id<MTLBuffer> output) {
+    gllm_qwen4_attention_prepare(e, p, q, k, v, cache, cache_offset, norm, rope);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     [e setComputePipelineState:gllm_qwen4_attention_pipeline[GLLM_QWEN4_ATTN_SCORES]];

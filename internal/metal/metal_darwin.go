@@ -2462,8 +2462,8 @@ func (s *Qwen4GraphState) Close() {
 	}
 }
 
-func (s *Qwen4GraphState) Rewind() bool {
-	return s != nil && s.ptr != nil && bool(C.gllm_qwen4_graph_state_rewind(s.ptr))
+func (s *Qwen4GraphState) Rewind(keepResidency bool) bool {
+	return s != nil && s.ptr != nil && bool(C.gllm_qwen4_graph_state_rewind(s.ptr, C.bool(keepResidency)))
 }
 
 func (s *Qwen4GraphState) RefreshResidency() bool {
@@ -2499,6 +2499,15 @@ func (s *Qwen4GraphState) SetPosition(pos int) bool {
 }
 
 func (s *Qwen4GraphState) Step(pos int, embedding, pleEmbedding, rope []float32, recent []uint32, repeatPenalty float32, logits []float32) (uint32, bool) {
+	return s.step(pos, embedding, pleEmbedding, rope, recent, repeatPenalty, true, logits)
+}
+
+func (s *Qwen4GraphState) PrefillStep(pos int, embedding, pleEmbedding, rope []float32) bool {
+	_, ok := s.step(pos, embedding, pleEmbedding, rope, nil, 1, false, nil)
+	return ok
+}
+
+func (s *Qwen4GraphState) step(pos int, embedding, pleEmbedding, rope []float32, recent []uint32, repeatPenalty float32, project bool, logits []float32) (uint32, bool) {
 	g := s.graph
 	if s.ptr == nil || pos < 0 || pos >= s.capacity || len(embedding) != g.cfg.Dim || len(rope) != 2*g.cfg.RopePairs ||
 		g.cfg.PLELayer >= 0 && len(pleEmbedding) != g.cfg.Dim || len(logits) != 0 && len(logits) != g.vocab {
@@ -2506,8 +2515,12 @@ func (s *Qwen4GraphState) Step(pos int, embedding, pleEmbedding, rope []float32,
 	}
 	recent = recent[max(0, len(recent)-int(C.GLLM_REPEAT_WINDOW)):]
 	var id C.uint32_t
+	var selected *C.uint32_t
+	if project {
+		selected = &id
+	}
 	ok := C.gllm_qwen4_graph_step(g.ptr, s.ptr, C.uint32_t(pos), floatPtr(embedding), floatPtr(pleEmbedding), floatPtr(rope),
-		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(recent))), C.uint32_t(len(recent)), C.float(repeatPenalty), &id, floatPtr(logits))
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(recent))), C.uint32_t(len(recent)), C.float(repeatPenalty), C.bool(project), selected, floatPtr(logits))
 	runtime.KeepAlive(s)
 	return uint32(id), bool(ok)
 }

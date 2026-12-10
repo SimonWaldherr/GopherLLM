@@ -412,8 +412,6 @@ static void* gllm_qwen4_graph_state_new(void* handle, uint32_t capacity) {
             }
         }
 #endif
-        if (conv != 0) memset([s->conv contents], 0, conv * sizeof(float));
-        if (delta != 0) memset([s->delta contents], 0, delta * sizeof(float));
         return s;
     }
 }
@@ -460,21 +458,25 @@ static bool gllm_qwen4_graph_upload_ple(void* handle, const float* conv) {
 static bool gllm_qwen4_graph_position(void* handle, uint32_t position) {
     GLLMQwen4GraphState* s = handle;
     if (s == NULL || s->failed || s->next != 0 || position >= s->length) return false;
+    if (position == 0) {
+        // Attention and Engram overwrite each frame before reading it.
+        if (s->conv != nil) memset([s->conv contents], 0, [s->conv length]);
+        if (s->delta != nil) memset([s->delta contents], 0, [s->delta length]);
+    }
     s->next = position;
     return true;
 }
 
-// Reuse the allocated buffers. Before setting the new position, the caller
-// uploads recurrent state, the visible KV rows, and the Engram ring for the
-// new CPU prefix. Rows outside that prefix are overwritten before use.
-static bool gllm_qwen4_graph_state_rewind(void* handle) {
+// Reuse the allocated buffers. The caller uploads history when continuing
+// a CPU prefix, or starts an empty history with position zero.
+static bool gllm_qwen4_graph_state_rewind(void* handle, bool keep_residency) {
     GLLMQwen4GraphState* s = handle;
     if (s == NULL) return false;
     @synchronized(gllm_queue) {
         if (s->failed) return false;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
-            gllm_qwen4_graph_end_residency(s);
+            if (!keep_residency) gllm_qwen4_graph_end_residency(s);
         }
 #endif
         s->next = 0;
@@ -522,11 +524,11 @@ static bool gllm_qwen4_graph_project(id<MTLComputeCommandEncoder> e, const GLLMQ
     return gllm_ig_project(e, l->matrix[index], l->type[index], input);
 }
 
-static id<MTLBuffer> gllm_qwen4_graph_attention(id<MTLComputeCommandEncoder> e, GLLMQwen4Graph* g,
-        const GLLMQwen4GraphLayer* l, GLLMQwen4GraphState* s, uint32_t position) {
+static bool gllm_qwen4_graph_attention(id<MTLComputeCommandEncoder> e, GLLMQwen4Graph* g,
+        const GLLMQwen4GraphLayer* l, GLLMQwen4GraphState* s, uint32_t position, id<MTLBuffer>* output) {
     GLLMMetalWeight* const* m = l->matrix;
-    if (!gllm_qwen4_graph_project(e, l, Q4G_Q, g->mixed) ||
-        !gllm_qwen4_graph_project(e, l, Q4G_K, g->mixed)) return nil;
+    if (((l->recurrent || output != NULL) && !gllm_qwen4_graph_project(e, l, Q4G_Q, g->mixed)) ||
+        !gllm_qwen4_graph_project(e, l, Q4G_K, g->mixed)) return false;
     if (l->recurrent) {
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         const NSUInteger channels = g->channels, inner = g->inner, heads = g->cfg.delta_heads;
@@ -542,24 +544,34 @@ static id<MTLBuffer> gllm_qwen4_graph_attention(id<MTLComputeCommandEncoder> e, 
             .state = {s->delta, slot * inner * GLLM_QWEN4_DELTA_WIDTH * f},
             .convolved = {g->convolved, 0}, .out = {g->delta_out, 0}
         };
-        if (!gllm_qwen4_delta_encode(e, &d) || !gllm_qwen4_graph_project(e, l, Q4G_V, g->delta_out)) return nil;
+        if (!gllm_qwen4_delta_encode(e, &d)) return false;
+        if (output == NULL) return true;
+        if (!gllm_qwen4_graph_project(e, l, Q4G_V, g->delta_out)) return false;
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        return m[Q4G_V]->out;
+        *output = m[Q4G_V]->out;
+        return true;
     }
 
-    if (!gllm_qwen4_graph_project(e, l, Q4G_V, g->mixed)) return nil;
+    if (!gllm_qwen4_graph_project(e, l, Q4G_V, g->mixed)) return false;
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     const GLLMQwen4Attention p = {
-        g->cfg.heads, g->cfg.kv_heads, g->cfg.head_dim, position + 1, g->cfg.rope_pairs,
+        output != NULL ? g->cfg.heads : 0, g->cfg.kv_heads, g->cfg.head_dim, position + 1, g->cfg.rope_pairs,
         g->cfg.epsilon, g->cfg.qsa_scale
     };
     const NSUInteger offset = 2 * (NSUInteger)s->length * l->slot * g->kv_width * sizeof(float);
+    if (output == NULL) {
+        // Zero query heads dispatches only the key/value groups.
+        gllm_qwen4_attention_prepare(e, &p, m[Q4G_Q]->out, m[Q4G_K]->out, m[Q4G_V]->out,
+            s->kv, offset, l->constants, g->rope);
+        return true;
+    }
     gllm_qwen4_attention_encode(e, &p, m[Q4G_Q]->out, m[Q4G_K]->out, m[Q4G_V]->out,
         s->kv, offset, l->constants, g->rope, g->scores, g->attention_out);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    if (!gllm_qwen4_graph_project(e, l, Q4G_O, g->attention_out)) return nil;
+    if (!gllm_qwen4_graph_project(e, l, Q4G_O, g->attention_out)) return false;
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    return m[Q4G_O]->out;
+    *output = m[Q4G_O]->out;
+    return true;
 }
 
 static bool gllm_qwen4_graph_ffn(id<MTLComputeCommandEncoder> e, GLLMQwen4Graph* g, const GLLMQwen4GraphLayer* l) {
@@ -590,7 +602,7 @@ static bool gllm_qwen4_graph_ffn(id<MTLComputeCommandEncoder> e, GLLMQwen4Graph*
 }
 
 static bool gllm_qwen4_graph_encode(id<MTLComputeCommandEncoder> e, GLLMQwen4Graph* g,
-        GLLMQwen4GraphState* s, uint32_t position, bool select, uint32_t recent_count, float penalty) {
+        GLLMQwen4GraphState* s, uint32_t position, bool project, bool select, uint32_t recent_count, float penalty) {
     const NSUInteger wide_bytes = (NSUInteger)g->cfg.dim * g->cfg.streams * sizeof(float);
     for (uint32_t i = 0; i < g->cfg.layers; i++) {
         const GLLMQwen4GraphLayer* l = &g->layers[i];
@@ -599,8 +611,11 @@ static bool gllm_qwen4_graph_encode(id<MTLComputeCommandEncoder> e, GLLMQwen4Gra
         if (!gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, l->normals, 0,
             l->matrix[Q4G_ATTN_DOWN], l->matrix[Q4G_ATTN_UP],
             l->type[Q4G_ATTN_DOWN], l->type[Q4G_ATTN_UP], g->normalized, g->mixed)) return false;
-        id<MTLBuffer> attention = gllm_qwen4_graph_attention(e, g, l, s, position);
-        if (attention == nil) return false;
+        // Intermediate prompt tokens only need the final layer's attention history.
+        const bool cache_only = !project && i + 1 == g->cfg.layers;
+        id<MTLBuffer> attention;
+        if (!gllm_qwen4_graph_attention(e, g, l, s, position, cache_only ? NULL : &attention)) return false;
+        if (cache_only) return true;
         gllm_qwen4_hc_encode_scatter(e, &g->hc, g->residual, attention, l->matrix[Q4G_ATTN_DOWN]->out);
         if (!gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, l->normals, wide_bytes,
             l->matrix[Q4G_FFN_DOWN], l->matrix[Q4G_FFN_UP],
@@ -622,13 +637,13 @@ static bool gllm_qwen4_graph_encode(id<MTLComputeCommandEncoder> e, GLLMQwen4Gra
 
 static bool gllm_qwen4_graph_step(void* handle, void* state, uint32_t position,
         const float* embedding, const float* ple_embedding, const float* rope,
-        const uint32_t* recent, uint32_t recent_count, float repeat_penalty, uint32_t* token_id, float* logits) {
+        const uint32_t* recent, uint32_t recent_count, float repeat_penalty, bool project, uint32_t* token_id, float* logits) {
     @autoreleasepool {
         GLLMQwen4Graph* g = handle;
         GLLMQwen4GraphState* s = state;
         if (g == NULL || s == NULL || s->owner != g || embedding == NULL ||
             (g->cfg.rope_pairs != 0 && rope == NULL) || (g->ple != NULL && ple_embedding == NULL) ||
-            (token_id == NULL && logits == NULL) || recent_count > GLLM_REPEAT_WINDOW ||
+            (project && token_id == NULL && logits == NULL) || recent_count > GLLM_REPEAT_WINDOW ||
             (recent_count != 0 && recent == NULL) || !isfinite(repeat_penalty) || repeat_penalty <= 0) return false;
         @synchronized(gllm_queue) {
             if (s->failed || position != s->next || position >= s->length) return false;
@@ -642,7 +657,7 @@ static bool gllm_qwen4_graph_step(void* handle, void* state, uint32_t position,
             if (g->ple != NULL) memcpy([g->ple_embedding contents], ple_embedding, dim_bytes);
             if (g->cfg.rope_pairs != 0) memcpy([g->rope contents], rope, 2 * g->cfg.rope_pairs * sizeof(float));
             if (recent_count != 0) memcpy([g->recent contents], recent, recent_count * sizeof(uint32_t));
-            bool encoded = gllm_qwen4_graph_encode(e, g, s, position, token_id != NULL, recent_count, repeat_penalty);
+            bool encoded = gllm_qwen4_graph_encode(e, g, s, position, project, project && token_id != NULL, recent_count, repeat_penalty);
             [e endEncoding];
             if (!encoded) return false;
             uint64_t encoded_at = gllm_qwen4_graph_now();
