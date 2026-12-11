@@ -358,7 +358,7 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   gllm_decode_barrier(e,concurrent);
   if(littleBit){
    gllm_encode_littlebit_gate_up(e,l->littleBit[4],l->littleBit[5],p->b[PF_XN],p->b[PF_LBZ],(NSUInteger)rows*d->littleBitStride,p->b[PF_HID],rows,false);
-  }else if(rows!=1 || !gllm_decode_gate_up(e,l,p->b[PF_XN],p->b[PF_HID],single_schedule,true,false)){
+  }else if(rows!=1 || !gllm_decode_gate_up(e,l,p->b[PF_XN],p->b[PF_HID],single_schedule,true,GLLMDecDefault)){
    gllm_prefill_quantized(e,l->w[4],l->quant[4],p->b[PF_XN],p->b[PF_GATE],rows,projection);
    gllm_prefill_quantized(e,l->w[5],l->quant[5],p->b[PF_XN],p->b[PF_UP],rows,projection);
    gllm_decode_barrier(e,concurrent);

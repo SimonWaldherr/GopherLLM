@@ -5,8 +5,67 @@ package engine
 import (
 	"fmt"
 	"math"
+	"slices"
 	"testing"
+
+	metalbackend "github.com/SimonWaldherr/GopherLLM/internal/metal"
 )
+
+func TestMetalMinistralDecode(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip(MetalError())
+	}
+	forceExactMetalReference(t)
+	t.Setenv("GOPHERLLM_METAL_DENSE_VECTOR", "1")
+	t.Setenv("GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER", "1")
+	t.Setenv("GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM", "1")
+	for _, dim := range []int{768, 3072, 5120} {
+		t.Run(fmt.Sprint(dim), func(t *testing.T) {
+			c, _, w := metalResidualNormFixture(t, "ministral", dim)
+			// A Q6_K vocabulary exercises the two submissions as well as the
+			// alternate reduction. The 768-wide case has an odd block count.
+			n, _ := GGMLTypeQ6_K.DataSize(dim)
+			raw := w.Layers[0].WK.Raw[:n*c.VocabSize]
+			head := &MetalWeight{q6: metalbackend.PrepareQ6K(raw, c.VocabSize, dim, false)}
+			if head.q6 == nil {
+				t.Fatal(MetalError())
+			}
+			t.Cleanup(func() { releaseMetalWeight(head) })
+			w.Output = Weight{Raw: raw, Rows: c.VocabSize, Cols: dim, Type: GGMLTypeQ6_K, Metal: head}
+			run := func(mode, fused, concurrent string) []float32 {
+				t.Setenv("GOPHERLLM_METAL_MINISTRAL_DECODE", mode)
+				t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_GATE", fused)
+				t.Setenv("GOPHERLLM_METAL_DENSE_CONCURRENT", concurrent)
+				cache, buf := metalPrefillBuffer(t, c, 16)
+				var logits, state []float32
+				for _, pos := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 6, 7} {
+					var next uint32
+					if !tryMetalDenseStep(c, w, cache, buf, uint32(pos), pos, &logits, nil, 1, &next) {
+						t.Fatal("dense decode inactive:", MetalError())
+					}
+					if next != argmaxFiniteToken(logits) {
+						t.Fatalf("greedy token differs from logits at position %d", pos)
+					}
+					state = append(state, logits...)
+					state = append(state, buf.X...)
+					state = append(state, buf.XN...)
+					for i := range cache.K {
+						state = append(state, cache.K[i][pos*c.KVDim:(pos+1)*c.KVDim]...)
+						state = append(state, cache.V[i][pos*c.KVDim:(pos+1)*c.KVDim]...)
+					}
+				}
+				return state
+			}
+			want, got := run("0", "1", "1"), run("1", "1", "1")
+			if slices.Equal(got, want) {
+				t.Fatal("specialized reduction did not change any FP32 values")
+			}
+			assertMetalFiniteClose(t, got, want)
+			metalDenseMemoryExact(t, "separate gates", run("1", "0", "1"), got)
+			metalDenseMemoryExact(t, "serial encoder", run("1", "1", "0"), got)
+		})
+	}
+}
 
 // Split sums change rounding. Use the common GPU/CPU numerical bound for
 // complete decoder states rather than requiring the previous FP32 additions.

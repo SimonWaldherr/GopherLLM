@@ -245,10 +245,15 @@ GLLM_METAL_KV_SOURCE
 "struct MV { uint rows,cols,row_bytes,rows_per_group; };\n"
 "constant bool dec_independent_sums [[function_constant(0)]];\n"
 "constant bool dec_q4_word_header [[function_constant(1)]];\n"
+"constant bool dec_ministral [[function_constant(5)]];\n"
+"inline bool dec_ministral_kernels() { return is_function_constant_defined(dec_ministral) && dec_ministral; }\n"
 "inline bool dec_split_sums() { return !is_function_constant_defined(dec_independent_sums) || dec_independent_sums; }\n"
 "// Independent low/high sums shorten the Q4 accumulation dependency chain.\n"
 "// This reassociates FP32 additions; the control keeps the previous order.\n"
-"inline float dec_q4_sum(float2 sum) { return simd_sum(dec_split_sums()?sum.x+sum.y:sum.x); }\n"
+"inline float dec_q4_sum(float4 sum) {\n"
+" if(dec_ministral_kernels())return simd_sum(dot(sum,float4(1)));\n"
+" return simd_sum(dec_split_sums()?sum.x+sum.y:sum.x);\n"
+"}\n"
 "// Both callers unroll the four fixed subgroups of a Q4_K block so the\n"
 "// compiler can resolve their scale/min selection at compile time.\n"
 "inline bool dec_q4_uses_word_header() { return is_function_constant_defined(dec_q4_word_header) && dec_q4_word_header; }\n"
@@ -263,7 +268,7 @@ GLLM_METAL_KV_SOURCE
 " uint2 last=(uint2(packed.w,packed.w>>4)&uint2(0x0f0f0f0f))|((packed.yz>>2)&uint2(0x30303030));\n"
 " return DecQ4Header{float(factors.x),float(factors.y),uint2(first.x,last.x),uint2(first.y,last.y)};\n"
 "}\n"
-"inline void dec_q4_accumulate(const device uchar* v,DecQ4Header header,uint step,uint sub,float4 a,float4 z,thread float2& sum) {\n"
+"inline void dec_q4_accumulate(const device uchar* v,DecQ4Header header,uint step,uint sub,float4 a,float4 z,thread float4& sum) {\n"
 " uint s0,m0,s1,m1;\n"
 " if(dec_q4_uses_word_header()){\n"
 "  uint shift=(step&1u)*16,s=header.scales[step>>1]>>shift,m=header.mins[step>>1]>>shift;\n"
@@ -274,12 +279,20 @@ GLLM_METAL_KV_SOURCE
 "  else{s0=(sc[j+4]&15)|((sc[j-4]>>6)<<4);m0=(sc[j+4]>>4)|((sc[j]>>6)<<4);s1=(sc[j+5]&15)|((sc[j-3]>>6)<<4);m1=(sc[j+5]>>4)|((sc[j+1]>>6)<<4);}\n"
 " }\n"
 " uchar4 packed=*((const device uchar4*)(v+16+step*32+sub*4));\n"
+" if(dec_ministral_kernels()){\n"
+"  // Alternate pairs of accumulators. The six-bit factors fit exactly in half.\n"
+"  // Keep the high nibble in place and compensate in the FP32 block scale.\n"
+"  uint i=(step&1u)*2;\n"
+"  sum[i]+=dot(header.d*float(half(s0))*float4(packed&uchar4(15))-header.dm*float(half(m0)),a);\n"
+"  sum[i+1]+=dot((header.d*0.0625f)*float(half(s1))*float4(packed&uchar4(240))-header.dm*float(half(m1)),z);\n"
+"  return;\n"
+" }\n"
 " sum.x+=dot(header.d*float(s0)*float4(packed&uchar4(15))-header.dm*float(m0),a);\n"
 " sum[dec_split_sums()?1:0]+=dot(header.d*float(s1)*float4(packed>>uchar4(4))-header.dm*float(m1),z);\n"
 "}\n"
 "kernel void dec_q4(const device uchar* data [[buffer(0)]],const device float* x [[buffer(1)]],device float* y [[buffer(2)]],constant MV& p [[buffer(3)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " uint row=group*p.rows_per_group+sg; if(row>=p.rows)return;\n"
-" float2 sum=0; uint sub=lane%8;\n"
+" float4 sum=0; uint sub=lane%8;\n"
 " for(uint b=lane/8;b<p.cols/256;b+=4) {\n"
 "  const device uchar* v=data+ulong(row)*p.row_bytes+b*144;\n"
 "  DecQ4Header header=dec_q4_header(v);\n"
@@ -294,7 +307,7 @@ GLLM_METAL_KV_SOURCE
 "}\n"
 "kernel void dec_q4_gate_up(const device uchar* gate [[buffer(0)]],const device uchar* up [[buffer(1)]],const device float* x [[buffer(2)]],device float* hidden [[buffer(3)]],constant MV& p [[buffer(4)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
 " uint row=group*p.rows_per_group+sg;if(row>=p.rows)return;\n"
-" float2 g=0,u=0;uint sub=lane%8;\n"
+" float4 g=0,u=0;uint sub=lane%8;\n"
 " for(uint b=lane/8;b<p.cols/256;b+=4) {\n"
 "  const device uchar* gv=gate+ulong(row)*p.row_bytes+b*144;\n"
 "  const device uchar* uv=up+ulong(row)*p.row_bytes+b*144;\n"
@@ -330,6 +343,22 @@ GLLM_METAL_KV_SOURCE
 "    float4 a=*((const device float4*)(x+b*256+h*128+part*32+sub*4));\n"
 "    sum+=scale*dot(float4(values.q[part])-32.0f,a);\n"
 "   }\n"
+"  }\n"
+" }\n"
+" sum=simd_sum(sum);if(lane==0)y[row]=sum;\n"
+"}\n"
+"// Each half of a Q6_K block now belongs to a separate group of eight lanes.\n"
+"kernel void dec_ministral_q6(const device uchar* data [[buffer(0)]],const device float4* x [[buffer(1)]],device float* y [[buffer(2)]],constant MV& p [[buffer(3)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+" uint row=group*p.rows_per_group+sg;if(row>=p.rows)return;\n"
+" uint sub=lane%8,h=(lane/8)%2;float sum=0;\n"
+" for(uint b=lane/16;b<p.cols/256;b+=2) {\n"
+"  const device uchar* v=data+ulong(row)*p.row_bytes+b*210;\n"
+"  float d=float(*((const device half*)(v+208)));\n"
+"  DecQ6Slice values=dec_q6_slice(v,h,sub);\n"
+"  #pragma clang loop unroll(full)\n"
+"  for(uint part=0;part<4;part++) {\n"
+"   float scale=d*float(as_type<char>(v[192+h*8+part*2+sub/4]));\n"
+"   sum+=scale*dot(float4(values.q[part])-32.0f,x[b*64+h*32+part*8+sub]);\n"
 "  }\n"
 " }\n"
 " sum=simd_sum(sum);if(lane==0)y[row]=sum;\n"
@@ -481,6 +510,8 @@ static id<MTLLibrary> gllm_dec_library=nil;
 // Two small control pipelines share the shader source and all model buffers.
 static id<MTLComputePipelineState> gllm_dec_q4_reference[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_q4_words[2]={nil};
+typedef enum { GLLMDecDefault, GLLMDecWords, GLLMDecMinistral } GLLMDecProjection;
+static id<MTLComputePipelineState> gllm_dec_ministral_q4, gllm_dec_ministral_gate, gllm_dec_ministral_q6;
 static id<MTLComputePipelineState> gllm_dec_parallel_max=nil;
 static id<MTLComputePipelineState> gllm_dec_mid_attention=nil;
 static id<MTLComputePipelineState> gllm_dec_wide_attention=nil;
@@ -490,7 +521,17 @@ static id<MTLComputePipelineState> gllm_dec_half_attention128=nil;
 static id<MTLComputePipelineState> gllm_dec_half_wide_attention=nil;
 enum { GLLMDecodeMidAttentionSpan=64, GLLMDecodeAttentionSpan128=128, GLLMDecodeWideAttentionSpan=256 };
 static void gllm_prefill_release(void* ptr);
-static id<MTLComputePipelineState> gllm_decode_kv_specialization(id<MTLLibrary> lib,int index,MTLFunctionConstantValues* options,int threads);
+static id<MTLComputePipelineState> gllm_decode_specialization(id<MTLLibrary> lib,NSString* name,MTLFunctionConstantValues* options,int threads) {
+ id<MTLFunction> fn=[lib newFunctionWithName:name constantValues:options error:NULL];
+ id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:NULL]:nil;
+ [fn release];
+ if([pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=threads)return pipe;
+ [pipe release];
+ return nil;
+}
+static id<MTLComputePipelineState> gllm_decode_kv_specialization(id<MTLLibrary> lib,int index,MTLFunctionConstantValues* options,int threads) {
+ return gllm_decode_specialization(lib,gllm_dec_names[index],options,threads);
+}
 static id<MTLComputePipelineState> gllm_decode_attention_span(id<MTLLibrary> lib,MTLFunctionConstantValues* options,uint32_t width) {
  [options setConstantValue:&width type:MTLDataTypeUInt atIndex:3];
  return gllm_decode_kv_specialization(lib,GLLMDecodePairedAttention,options,128);
@@ -532,20 +573,17 @@ static bool gllm_decode_init(void) {
    bool specialize=true;
    MTLFunctionConstantValues* options=[MTLFunctionConstantValues new];
    [options setConstantValue:&specialize type:MTLDataTypeBool atIndex:1];
-   for(int i=0;i<2;i++){
-    id<MTLFunction> fn=[lib newFunctionWithName:gllm_dec_names[i==0?6:12] constantValues:options error:NULL];
-    id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:NULL]:nil;
-    [fn release];
-    if([pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=256)gllm_dec_q4_words[i]=pipe;
-    else [pipe release];
-   }
+   gllm_dec_q4_words[0]=gllm_decode_specialization(lib,@"dec_q4",options,256);
+   gllm_dec_q4_words[1]=gllm_decode_specialization(lib,@"dec_q4_gate_up",options,256);
+   // Compile the optional Ministral pipelines before FP16 KV setup can
+   // release the shared library. Keep the generic path if any is missing.
+   [options setConstantValue:&specialize type:MTLDataTypeBool atIndex:5];
+   gllm_dec_ministral_q4=gllm_decode_specialization(lib,@"dec_q4",options,256);
+   gllm_dec_ministral_gate=gllm_decode_specialization(lib,@"dec_q4_gate_up",options,256);
    [options reset];
+   gllm_dec_ministral_q6=gllm_decode_specialization(lib,@"dec_ministral_q6",options,256);
    [options setConstantValue:&specialize type:MTLDataTypeBool atIndex:2];
-   id<MTLFunction> fn=[lib newFunctionWithName:gllm_dec_names[5] constantValues:options error:NULL];
-   id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:NULL]:nil;
-   [fn release];
-   if([pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=32)gllm_dec_parallel_max=pipe;
-   else [pipe release];
+   gllm_dec_parallel_max=gllm_decode_specialization(lib,gllm_dec_names[5],options,32);
    [options reset];
    gllm_dec_mid_attention=gllm_decode_attention_span(lib,options,GLLMDecodeMidAttentionSpan);
    gllm_dec_wide_attention=gllm_decode_attention_span(lib,options,GLLMDecodeWideAttentionSpan);
@@ -558,14 +596,6 @@ static bool gllm_decode_init(void) {
   return true;
  }
  return false;
-}
-static id<MTLComputePipelineState> gllm_decode_kv_specialization(id<MTLLibrary> lib,int index,MTLFunctionConstantValues* options,int threads) {
- id<MTLFunction> fn=[lib newFunctionWithName:gllm_dec_names[index] constantValues:options error:NULL];
- id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:NULL]:nil;
- [fn release];
- if([pipe threadExecutionWidth]==32 && [pipe maxTotalThreadsPerThreadgroup]>=threads)return pipe;
- [pipe release];
- return nil;
 }
 static bool gllm_decode_init_half(void) {
  @synchronized(gllm_queue) {
@@ -805,26 +835,33 @@ static void gllm_decode_quantized_with_pipe(id<MTLComputeCommandEncoder> e,GLLMM
  else if(quant==6)gllm_metal_encode_q6k_to(e,w,x,out,1,4);
  else gllm_metal_encode_q8_0_to(e,w,x,out,1);
 }
-static id<MTLComputePipelineState> gllm_decode_matvec_pipe(GLLMMetalWeight* w,uint32_t quant,bool separate,bool words) {
+static id<MTLComputePipelineState> gllm_decode_matvec_pipe(GLLMMetalWeight* w,uint32_t quant,bool separate,GLLMDecProjection mode) {
  if(quant==4 && !separate)return gllm_dec_q4_reference[0];
- if(quant==4 && words && (w->weight_offset&15)==0)return gllm_dec_q4_words[0];
+ if(quant==4 && mode!=GLLMDecDefault && (w->weight_offset&15)==0)
+  return mode==GLLMDecMinistral?gllm_dec_ministral_q4:gllm_dec_q4_words[0];
+ if(quant==6 && mode==GLLMDecMinistral)return gllm_dec_ministral_q6;
  return gllm_dec_pipes[quant==4?6:(quant==6?7:8)];
 }
 static void gllm_decode_quantized_with_schedule(id<MTLComputeCommandEncoder> e,GLLMMetalWeight* w,uint32_t quant,id<MTLBuffer> x,id<MTLBuffer> out,int schedule) {
- gllm_decode_quantized_with_pipe(e,w,quant,x,out,schedule,gllm_decode_matvec_pipe(w,quant,true,false));
+ gllm_decode_quantized_with_pipe(e,w,quant,x,out,schedule,gllm_decode_matvec_pipe(w,quant,true,GLLMDecDefault));
 }
 static void gllm_decode_quantized(id<MTLComputeCommandEncoder> e,GLLMMetalWeight* w,uint32_t quant,id<MTLBuffer> x,id<MTLBuffer> out) {
  gllm_decode_quantized_with_schedule(e,w,quant,x,out,gllm_decode_schedule());
 }
-static void gllm_decode_matvec(id<MTLComputeCommandEncoder> e,GLLMDecodeLayer* l,int i,id<MTLBuffer> x,id<MTLBuffer> out,int schedule,bool separate,bool words) {
- gllm_decode_quantized_with_pipe(e,l->w[i],l->quant[i],x,out,schedule,gllm_decode_matvec_pipe(l->w[i],l->quant[i],separate,words));
+static void gllm_decode_matvec(id<MTLComputeCommandEncoder> e,GLLMDecodeLayer* l,int i,id<MTLBuffer> x,id<MTLBuffer> out,int schedule,bool separate,GLLMDecProjection mode) {
+ // Keep separate Q6 gate/up reductions identical to the fused Q6 kernel.
+ if(l->quant[i]==6 && (i==4 || i==5))mode=GLLMDecDefault;
+ gllm_decode_quantized_with_pipe(e,l->w[i],l->quant[i],x,out,schedule,gllm_decode_matvec_pipe(l->w[i],l->quant[i],separate,mode));
 }
-static bool gllm_decode_gate_up(id<MTLComputeCommandEncoder> e,GLLMDecodeLayer* l,id<MTLBuffer> x,id<MTLBuffer> hidden,int schedule,bool separate,bool words) {
+static bool gllm_decode_gate_up(id<MTLComputeCommandEncoder> e,GLLMDecodeLayer* l,id<MTLBuffer> x,id<MTLBuffer> hidden,int schedule,bool separate,GLLMDecProjection mode) {
  uint32_t quant=l->quant[4];
  if(schedule<0 || quant!=l->quant[5] || (quant!=4 && quant!=6 && quant!=8))return false;
  GLLMMetalWeight* gate=l->w[4];GLLMMetalWeight* up=l->w[5];
  id<MTLComputePipelineState> pipe=quant==8?gllm_dec_pipes[21]:quant==6?gllm_dec_pipes[18]:(separate?gllm_dec_pipes[12]:gllm_dec_q4_reference[1]);
- if(quant==4 && separate && words && ((gate->weight_offset|up->weight_offset)&15)==0)pipe=gllm_dec_q4_words[1];
+ if(quant==4 && separate && mode!=GLLMDecDefault) {
+  if(((gate->weight_offset|up->weight_offset)&15)==0)pipe=mode==GLLMDecMinistral?gllm_dec_ministral_gate:gllm_dec_q4_words[1];
+  else if(mode==GLLMDecMinistral)return false; // Each view needs its own alignment check.
+ }
  [e setComputePipelineState:pipe];
  [e setBuffer:gate->weights offset:gate->weight_offset atIndex:0];[e setBuffer:up->weights offset:up->weight_offset atIndex:1];
  [e setBuffer:x offset:0 atIndex:2];[e setBuffer:hidden offset:0 atIndex:3];
@@ -968,19 +1005,36 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
  bool separate=setting==NULL || strcmp(setting,"0")!=0;
  setting=getenv("GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER");
  bool words=gllm_dec_q4_words[0]!=nil && gllm_dec_q4_words[1]!=nil && (setting==NULL || strcmp(setting,"0")!=0);
+ GLLMDecProjection projection=words?GLLMDecWords:GLLMDecDefault;
+ setting=getenv("GOPHERLLM_METAL_MINISTRAL_DECODE");
+ bool ministral_shape=gqa32x8 && ((ministral3 && d->hidden==9216) || (ministral14 && d->hidden==16384));
+ bool ministral_enabled=(setting==NULL || !*setting)?ministral_shape:strcmp(setting,"1")==0;
+ if(ministral_enabled && schedule>=0 && separate && words && d->littleBitZ==nil &&
+    gllm_dec_ministral_q4!=nil && gllm_dec_ministral_gate!=nil && gllm_dec_ministral_q6!=nil)
+  projection=GLLMDecMinistral;
  setting=getenv("GOPHERLLM_METAL_DENSE_PARALLEL_MAX");
  bool parallel_max=gllm_dec_parallel_max!=nil && (setting==NULL || strcmp(setting,"0")!=0);
  setting=getenv("GOPHERLLM_METAL_DENSE_FUSED_RESIDUAL_NORM");
  bool fused_norm=setting==NULL || strcmp(setting,"0")!=0;
  setting=getenv("GOPHERLLM_METAL_DENSE_FUSED_ROPE_KV");
  bool fused_rope_kv=setting==NULL || strcmp(setting,"0")!=0;
+ id<MTLCommandBuffer> first=nil;
  id<MTLCommandBuffer> cb=gllm_metal_new_command_buffer();
  id<MTLComputeCommandEncoder> e=[cb computeCommandEncoderWithDispatchType:concurrent?MTLDispatchTypeConcurrent:MTLDispatchTypeSerial];
+ if(e==nil)return false;
  if(fused_norm) {
   gllm_decode_norm(e,d->x,d->layer[0].norm,d->xn,d->dim,1,d->eps);
   gllm_decode_barrier(e,concurrent);
  }
  for(int layer=0;layer<d->layers;layer++) {
+  // Start the first layer while the CPU encodes the rest. Both submissions
+  // use the same queue and tracked buffers. Only split complete Q6-head steps.
+  if(layer==1 && projection==GLLMDecMinistral && d->outputQuant==6 && (logits!=NULL || next!=NULL)) {
+   [e endEncoding];[cb commit];first=cb;
+   cb=gllm_metal_new_command_buffer();
+   e=[cb computeCommandEncoderWithDispatchType:concurrent?MTLDispatchTypeConcurrent:MTLDispatchTypeSerial];
+   if(e==nil){[first waitUntilCompleted];return false;}
+  }
   GLLMDecodeLayer* l=&d->layer[layer];
   if(!fused_norm) {
    gllm_decode_norm(e,d->x,l->norm,d->xn,d->dim,1,d->eps);
@@ -996,9 +1050,9 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
    gllm_decode_barrier(e,concurrent);
    for(int i=0;i<3;i++)gllm_encode_littlebit_output(e,l->littleBit[i],d->littleBitZ,i*d->littleBitStride,qkv[i],0,1);
   } else {
-   if(!cache_tail)gllm_decode_matvec(e,l,0,d->xn,d->q,schedule,separate,words);
-   gllm_decode_matvec(e,l,1,d->xn,d->k,schedule,separate,words);
-   gllm_decode_matvec(e,l,2,d->xn,d->v,schedule,separate,words);
+   if(!cache_tail)gllm_decode_matvec(e,l,0,d->xn,d->q,schedule,separate,projection);
+   gllm_decode_matvec(e,l,1,d->xn,d->k,schedule,separate,projection);
+   gllm_decode_matvec(e,l,2,d->xn,d->v,schedule,separate,projection);
   }
   gllm_decode_barrier(e,concurrent);
   if(cache_tail) {
@@ -1084,7 +1138,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   }
   gllm_decode_barrier(e,concurrent);
   if(littleBit)gllm_encode_littlebit_matvec(e,l->littleBit[3],d->attn,d->littleBitZ,d->proj,1,concurrent);
-  else gllm_decode_matvec(e,l,3,d->attn,d->proj,schedule,separate,words);
+  else gllm_decode_matvec(e,l,3,d->attn,d->proj,schedule,separate,projection);
   gllm_decode_barrier(e,concurrent);
   if(fused_norm) {
    gllm_decode_add_norm(e,d->x,d->proj,l->ffnNorm,d->xn,d->dim,d->eps);
@@ -1097,14 +1151,14 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   }
   if(littleBit) {
    gllm_encode_littlebit_gate_up(e,l->littleBit[4],l->littleBit[5],d->xn,d->littleBitZ,d->littleBitStride,d->hid,1,concurrent);
-  } else if(!fused_gate || !gllm_decode_gate_up(e,l,d->xn,d->hid,schedule,separate,words)) {
-   gllm_decode_matvec(e,l,4,d->xn,d->gate,schedule,separate,words);gllm_decode_matvec(e,l,5,d->xn,d->up,schedule,separate,words);
+  } else if(!fused_gate || !gllm_decode_gate_up(e,l,d->xn,d->hid,schedule,separate,projection)) {
+   gllm_decode_matvec(e,l,4,d->xn,d->gate,schedule,separate,projection);gllm_decode_matvec(e,l,5,d->xn,d->up,schedule,separate,projection);
    gllm_decode_barrier(e,concurrent);
    gllm_metal_encode_silu(e,d->gate,d->up,d->hid,d->hidden);
   }
   gllm_decode_barrier(e,concurrent);
   if(littleBit)gllm_encode_littlebit_matvec(e,l->littleBit[6],d->hid,d->littleBitZ,d->proj,1,concurrent);
-  else gllm_decode_matvec(e,l,6,d->hid,d->proj,schedule,separate,words);
+  else gllm_decode_matvec(e,l,6,d->hid,d->proj,schedule,separate,projection);
   gllm_decode_barrier(e,concurrent);
   if(fused_norm) {
    id<MTLBuffer> nextNorm=layer+1<d->layers?d->layer[layer+1].norm:d->outputNorm;
@@ -1121,7 +1175,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   if(d->outputQuant==16) {
    if(!gllm_metal_encode_bf16_head(e,d->outputWeight,d->xn,d->logits)){[e endEncoding];return false;}
   } else {
-   gllm_decode_quantized_with_pipe(e,d->outputWeight,d->outputQuant,d->xn,d->logits,schedule,gllm_decode_matvec_pipe(d->outputWeight,d->outputQuant,separate,words));
+   gllm_decode_quantized_with_pipe(e,d->outputWeight,d->outputQuant,d->xn,d->logits,schedule,gllm_decode_matvec_pipe(d->outputWeight,d->outputQuant,separate,projection));
   }
  }
  if(next!=NULL) {
@@ -1129,6 +1183,10 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   gllm_decode_argmax(e,d,recent_count,penalty,concurrent);
  }
  [e endEncoding];[cb commit];[cb waitUntilCompleted];
+ if(first!=nil && [first status]!=MTLCommandBufferStatusCompleted){
+  [first waitUntilCompleted];
+  if([first status]!=MTLCommandBufferStatusCompleted){gllm_set_error(@"first decode layer failed",[first error]);return false;}
+ }
  if([cb status]!=MTLCommandBufferStatusCompleted){gllm_set_error(@"dense decode command failed",[cb error]);return false;}
  if(next!=NULL) {
   GLLMArgmaxResult result;memcpy(&result,[d->argmax contents],sizeof(result));

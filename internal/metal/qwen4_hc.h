@@ -80,7 +80,7 @@ static bool gllm_qwen4_project(id<MTLComputeCommandEncoder> e, GLLMMetalWeight* 
     if (gllm_qwen4_dense_available && (type == 12 || type == 14) && !(w->weight_offset & 3)) {
         uint32_t quant = type == 12 ? 4 : 6;
         gllm_decode_quantized_with_pipe(e, w, quant, input, w->out, 4,
-            gllm_decode_matvec_pipe(w, quant, true, gllm_dec_q4_words[0] != nil));
+            gllm_decode_matvec_pipe(w, quant, true, gllm_dec_q4_words[0] != nil ? GLLMDecWords : GLLMDecDefault));
         return true;
     }
     return gllm_ig_project(e, w, type, input);

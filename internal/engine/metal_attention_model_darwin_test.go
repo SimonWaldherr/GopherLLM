@@ -43,12 +43,17 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		setting = "GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION"
 	} else if os.Getenv("GOPHERLLM_DECODE_KERNEL_AB") == "1" {
 		axis, setting = "kernels", "GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER"
+		// Isolate the header loader from Ministral's FP32 reduction order.
+		t.Setenv("GOPHERLLM_METAL_MINISTRAL_DECODE", "0")
+	} else if os.Getenv("GOPHERLLM_MINISTRAL_DECODE_AB") == "1" {
+		axis, setting = "ministral", "GOPHERLLM_METAL_MINISTRAL_DECODE"
 	} else if os.Getenv("GOPHERLLM_ATTENTION_WIDE_AB") == "1" {
 		axis, setting = "wide", "GOPHERLLM_METAL_DENSE_WIDE_ATTENTION"
 	} else if os.Getenv("GOPHERLLM_ATTENTION_SINGLE_AB") == "1" {
 		axis, setting = "single", "GOPHERLLM_METAL_DENSE_SINGLE_ATTENTION_TILE"
 	}
 	wideTiles := axis == "wide"
+	reordered := wideTiles || axis == "ministral"
 	depth := 160
 	minDepth := 32
 	if axis == "paired" {
@@ -97,7 +102,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		t.Setenv("GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION", "")
 	}
 	modes := [2]string{"0", "1"}
-	if wideTiles || axis == "kernels" || axis == "single" || (axis == "paired" && depth >= 4096 && r.config.NHeads == 32 && r.config.NKVHeads == 8) {
+	if reordered || axis == "kernels" || axis == "single" || (axis == "paired" && depth >= 4096 && r.config.NHeads == 32 && r.config.NKVHeads == 8) {
 		modes[1] = "" // Exercise the runtime default.
 	}
 	setMode := func(mode int) {
@@ -152,7 +157,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 			digest := ministralDecodeFloatDigest(t, values...)
 			if i == 0 {
 				state, prediction = digest, next
-				if wideTiles {
+				if reordered {
 					for _, row := range values {
 						reference = append(reference, slices.Clone(row))
 					}
@@ -162,7 +167,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 					t.Fatalf("position %d: greedy token %d, want %d", pos, next, prediction)
 				}
 				if digest != state {
-					if !wideTiles {
+					if !reordered {
 						t.Fatalf("position %d: paired decode changed its live state", pos)
 					}
 					bitwise = false
@@ -176,7 +181,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		for i := range timings {
 			timings[i] = append(timings[i], elapsed[i])
 		}
-		if wideTiles && (pos == depth || pos == depth+steps-1) {
+		if reordered && (pos == depth || pos == depth+steps-1) {
 			var logits [2][]float32
 			for _, mode := range []int{1, 0} {
 				setMode(mode)
@@ -189,8 +194,8 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		savings = append(savings, elapsed[0]-elapsed[1])
 		samples = append(samples, map[string]any{"position": pos, "separate_ns": elapsed[0].Nanoseconds(), optimized: elapsed[1].Nanoseconds()})
 	}
-	if wideTiles && bitwise {
-		t.Fatal("wide attention comparison did not observe a change in FP32 state")
+	if reordered && bitwise {
+		t.Fatalf("%s comparison did not observe a change in FP32 state", axis)
 	}
 	result := map[string]any{
 		"model": filepath.Base(path), "samples": samples, "bitwise_equal": bitwise, "max_relative_l2": maxRelative, "variant": axis,
@@ -199,7 +204,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		"paired_saving_median_ns": specABDuration(savings).Nanoseconds(),
 		"borrowed_weight_bytes":   buffer.metalDense.borrowedWeightBytes, "copied_weight_bytes": buffer.metalDense.copiedWeightBytes,
 	}
-	if wideTiles {
+	if reordered {
 		// The A/B timing overwrites the same position in both modes. Also
 		// follow each mode's own predictions and KV suffix for a full sequence.
 		var sequence [2][]uint32

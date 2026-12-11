@@ -221,6 +221,53 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_KV_BIND_CONTEXT=8192 \
   go test -tags metal ./internal/engine -run '^TestMetalMinistralKVBindSetup$' -count=2 -v
 ```
 
+## Ministral Metal decode with Q4_K and Q6_K
+
+The dense decoder selects specialized projections for the 26-layer 3B and
+40-layer 14B shapes with 32 query heads and eight KV heads. The Q4_K
+matrix-vector and fused gate/up kernels alternate between two pairs of FP32
+accumulators. They mask the high nibble in place and multiply its scale by
+1/16. For Q6_K, sixteen SIMD lanes share each 256-weight block. Each half
+goes to eight lanes. For a full step with a Q6_K vocabulary, Metal starts
+the first layer while the CPU encodes the remaining layers on the same queue.
+
+The M2 Max comparison used the LM Studio Community Q4_K_M checkpoints,
+eight CPU threads, 64 or 512 prompt tokens and 32 fixed decode positions. Each
+position ran in ABBA order on the same mapped model with greedy selection
+and a repeat penalty of 1.1. Rates are the reciprocals of median step
+times. The paired gain is the median of the per-position speed ratios.
+Background load varied, so compare the two paths within each row.
+
+| Model | Prefix | KV | Previous → optimized steps/s | Paired gain | Faster positions |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Ministral 3B Instruct | 64 | FP32 | 73.96 → 81.40 | +8.52% | 29/32 |
+| Ministral 3B Instruct | 64 | FP16 | 81.32 → 91.79 | +9.72% | 28/32 |
+| Ministral 3B Instruct | 512 | FP32 | 81.89 → 91.42 | +12.17% | 32/32 |
+| Ministral 14B Reasoning | 64 | FP32 | 25.87 → 29.35 | +11.40% | 32/32 |
+| Ministral 14B Reasoning | 64 | FP16 | 19.17 → 22.93 | +12.51% | 25/32 |
+| Ministral 14B Reasoning | 512 | FP32 | 25.82 → 28.24 | +9.47% | 30/32 |
+
+All fixed-input greedy choices and all six 32-token autoregressive
+continuations matched. Reordering the FP32 additions changes rounding.
+Maximum measured relative L2 error across checked states and logits was
+`1.24e-6` with FP32 KV and `4.91e-5` with FP16 KV. A second check with the
+CLI generated identical 65-token counting sequences for both checkpoints.
+
+To repeat the paired comparison, set `model` to the GGUF file and use
+`GOPHERLLM_KV_F16=0` or `1`.
+
+```sh
+GOPHERLLM_MINISTRAL_DECODE_AB=1 GOPHERLLM_NO_METAL_WARMUP=1 \
+  GOPHERLLM_ATTENTION_MODEL="$model" GOPHERLLM_ATTENTION_DEPTH=64 \
+  GOPHERLLM_KV_F16=0 go test -tags metal ./internal/engine \
+  -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v
+```
+
+In normal use the optimized route is automatic. Set
+`GOPHERLLM_METAL_MINISTRAL_DECODE=0` to restore the previous path. Disabling
+the dense vector kernels, split sums or word header also selects the
+previous path. Unaligned Q4_K views use the original byte loader.
+
 ## Q4_K header loads and attention merge
 
 The Q4_K decode projections load an aligned block header as one vector
