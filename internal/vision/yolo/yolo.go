@@ -48,6 +48,10 @@ type YOLOImage struct {
 // reference implementation rather than drifting with nearest-neighbour
 // aliasing.
 func PrepareYOLOImage(img image.Image, cfg YOLOConfig) (YOLOImage, error) {
+	return prepareYOLOImage(img, cfg, nil)
+}
+
+func prepareYOLOImage(img image.Image, cfg YOLOConfig, work *yoloWorkspace) (YOLOImage, error) {
 	if cfg.InputWidth <= 0 || cfg.InputHeight <= 0 {
 		return YOLOImage{}, fmt.Errorf("preparing YOLO image: input dimensions must be positive, got %dx%d", cfg.InputWidth, cfg.InputHeight)
 	}
@@ -60,7 +64,7 @@ func PrepareYOLOImage(img image.Image, cfg YOLOConfig) (YOLOImage, error) {
 	rw, rh := max(1, int(math.Round(float64(float32(sw)*scale)))), max(1, int(math.Round(float64(float32(sh)*scale))))
 	padX, padY := (cfg.InputWidth-rw)/2, (cfg.InputHeight-rh)/2
 	plane := cfg.InputWidth * cfg.InputHeight
-	out := YOLOImage{Pixels: make([]float32, 3*plane), Width: cfg.InputWidth, Height: cfg.InputHeight, SourceWidth: sw, SourceHeight: sh, Scale: scale, PadX: float32(padX), PadY: float32(padY)}
+	out := YOLOImage{Pixels: work.alloc(3 * plane), Width: cfg.InputWidth, Height: cfg.InputHeight, SourceWidth: sw, SourceHeight: sh, Scale: scale, PadX: float32(padX), PadY: float32(padY)}
 	for i := range out.Pixels {
 		out.Pixels[i] = 114.0 / 255.0
 	}

@@ -128,13 +128,25 @@ func (cv *yoloConv) forward(x yoloTensor, work *yoloWorkspace) (yoloTensor, erro
 // out. It is too little arithmetic per output to benefit from im2col.
 func yoloDepthwise(x yoloTensor, cv *yoloConv, pad int, out yoloTensor) {
 	k, s := cv.k, cv.stride
+	// YOLO uses same-padded, stride-one 3×3 filters for its depthwise
+	// layers. The interior rows can skip the per-pixel padding checks.
+	interior3 := k == 3 && s == 1 && pad == 1 && x.w == out.w && x.w >= 3
 	parallelChunks(x.c, func(start, end int) {
 		for c := start; c < end; c++ {
 			src, dst, w := x.data[c*x.plane():(c+1)*x.plane()], out.data[c*out.plane():(c+1)*out.plane()], cv.w[c*k*k:(c+1)*k*k]
 			for oy := range out.h {
 				sy := oy*s - pad
 				ky0, ky1 := max(0, -sy), min(k, x.h-sy)
-				for ox := range out.w {
+				row := dst[oy*out.w : (oy+1)*out.w]
+				step := 1
+				if interior3 && ky0 == 0 && ky1 == 3 {
+					top := src[sy*x.w : (sy+1)*x.w]
+					middle := src[(sy+1)*x.w : (sy+2)*x.w]
+					bottom := src[(sy+2)*x.w : (sy+3)*x.w]
+					yoloDepthwise3x3Interior(row[1:out.w-1], top, middle, bottom, w)
+					step = out.w - 1 // Only the two padded pixels are left.
+				}
+				for ox := 0; ox < out.w; ox += step {
 					sx := ox*s - pad
 					kx0, kx1 := max(0, -sx), min(k, x.w-sx)
 					var sum float32
@@ -145,11 +157,33 @@ func yoloDepthwise(x yoloTensor, cv *yoloConv, pad int, out yoloTensor) {
 							sum += srow[sx+kx] * wrow[kx]
 						}
 					}
-					dst[oy*out.w+ox] = sum
+					row[ox] = sum
 				}
 			}
 		}
 	})
+}
+
+// Multiply in kernel row order to match the generic depthwise path exactly.
+func yoloDepthwise3x3Interior(dst, top, middle, bottom, w []float32) {
+	end := len(dst) + 1
+	_, _, _ = top[end], middle[end], bottom[end]
+	w00, w01, w02 := w[0], w[1], w[2]
+	w10, w11, w12 := w[3], w[4], w[5]
+	w20, w21, w22 := w[6], w[7], w[8]
+	for i := range dst {
+		var sum float32
+		sum += top[i] * w00
+		sum += top[i+1] * w01
+		sum += top[i+2] * w02
+		sum += middle[i] * w10
+		sum += middle[i+1] * w11
+		sum += middle[i+2] * w12
+		sum += bottom[i] * w20
+		sum += bottom[i+1] * w21
+		sum += bottom[i+2] * w22
+		dst[i] = sum
+	}
 }
 
 // yoloIm2col lays out every k×k receptive field as one column of a

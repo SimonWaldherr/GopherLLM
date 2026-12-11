@@ -115,6 +115,29 @@ On the M2 Max with eight workers, the same loaded YOLO11n checkpoint ran
 samples per build was 29.82 → 28.79 ms for the bus image and 28.66 →
 28.80 ms for the football image.
 
+## Depthwise convolution and input workspace reuse
+
+The stride-one 3×3 depthwise convolution processes the interior with nine
+fixed taps in the original accumulation order. The generic kernel handles
+the padded edges. `Detect` borrows its letterboxed CHW input from the
+activation workspace, so the first convolution can release it for use by
+later layers. The idle workspace still holds at most 32 MiB.
+
+On the M2 Max with eight workers and `GOGC=200`, four fresh processes per
+build ran in ABBA ABBA order. Each process measured 32 warm detections per
+photo with the real YOLO11n checkpoint at 640×640.
+
+| Photo | Median latency before → after | Go allocation traffic per detection |
+| --- | ---: | ---: |
+| Bus | 33.77 → 29.02 ms | 26.61 → 23.01 MiB |
+| Football | 33.43 → 28.36 ms | 24.26 → 19.98 MiB |
+
+Baseline samples spanned 29.9–48.8 ms across both photos; the candidate
+spanned 26.1–34.8 ms. A separate ABBA microbenchmark on a 32×80×80 tensor
+measured the median depthwise kernel at 495.8 → 123.7 µs.
+Detection JSON was byte-identical across builds for YOLO11n and YOLOv8n,
+both photos, 320×320 and 640×640, and confidence thresholds of 0.1 and 0.25.
+
 ## Reproduction
 
 Use the local checkpoint and the two photographs above. The opt-in benchmark
@@ -124,9 +147,9 @@ reads local files and uses the same default detection configuration as the CLI.
 export GOPHERLLM_YOLO11_MODEL=/path/to/yolo11n.pt
 export GOPHERLLM_YOLO11_IMAGES=/path/to/photos
 CGO_ENABLED=1 GOMAXPROCS=8 GOGC=200 go test ./internal/vision/yolo -run '^$' \
-  -bench '^BenchmarkYOLO11Detect$' -benchtime=14x
+  -bench '^BenchmarkYOLO11Detect$' -benchtime=32x
 CGO_ENABLED=1 GOMAXPROCS=8 go test ./internal/vision/yolo -run '^$' \
-  -bench '^(BenchmarkYOLOAttention|BenchmarkYOLOIm2colInto)$'
+  -bench '^Benchmark(YOLOAttention|YOLOIm2colInto|YOLODepthwise)$' -benchtime=300ms
 go run ./cmd/yolo-detect -model "$GOPHERLLM_YOLO11_MODEL" \
   -image "$GOPHERLLM_YOLO11_IMAGES/bus.jpg" -size 640 -json -out /tmp/yolo-bus.png
 ```

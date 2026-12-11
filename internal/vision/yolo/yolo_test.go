@@ -52,6 +52,28 @@ func TestPrepareYOLOImageParallelMatchesSerial(t *testing.T) {
 	}
 }
 
+func TestPrepareYOLOImageOverwritesRecycledPixels(t *testing.T) {
+	cfg := YOLOConfig{InputWidth: 64, InputHeight: 64}
+	img := yoloSynthImage()
+	var work yoloWorkspace
+	old := work.alloc(3 * cfg.InputWidth * cfg.InputHeight)
+	for i := range old {
+		old[i] = -1
+	}
+	work.finishLayer(nil)
+	got, err := prepareYOLOImage(img, cfg, &work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := PrepareYOLOImage(img, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &got.Pixels[0] != &old[0] || !slices.Equal(got.Pixels, want.Pixels) {
+		t.Fatal("preparing into a recycled buffer must overwrite all CHW pixels and padding")
+	}
+}
+
 func TestDecodeYOLOv8MapsAndSuppressesBoxes(t *testing.T) {
 	input := YOLOImage{Width: 640, Height: 640, SourceWidth: 320, SourceHeight: 160, Scale: 2, PadY: 160}
 	// [features, anchors]: boxes 100,200,80,40 and 102,200,80,40 both map

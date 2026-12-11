@@ -576,7 +576,9 @@ func (l *yoloLoader) classBranch(name string) yoloChain {
 // scores. That is exactly the layout DecodeYOLOv8 consumes. The prepared
 // image's dimensions must be multiples of 32.
 func (m *YOLOModel) Forward(input YOLOImage) (output []float32, rows, cols int, err error) {
-	err = m.forwardHead(input, func(box, cls yoloTensor, stride, offset, anchors int) {
+	work := m.borrowWorkspace()
+	defer m.releaseWorkspace(work)
+	err = m.forwardHead(input, work, func(box, cls yoloTensor, stride, offset, anchors int) {
 		if output == nil {
 			rows, cols = 4+m.NumClasses, anchors
 			output = make([]float32, rows*cols)
@@ -589,29 +591,33 @@ func (m *YOLOModel) Forward(input YOLOImage) (output []float32, rows, cols int, 
 	return output, rows, cols, nil
 }
 
+func (m *YOLOModel) borrowWorkspace() *yoloWorkspace {
+	select {
+	case work := <-m.workspace:
+		return work
+	default:
+		return new(yoloWorkspace)
+	}
+}
+
+func (m *YOLOModel) releaseWorkspace(work *yoloWorkspace) {
+	work.finishLayer(nil)
+	// Retain at most one idle workspace. Contending inference calls
+	// always have their own buffers and never wait for the cache.
+	select {
+	case m.workspace <- work:
+	default:
+	}
+}
+
 // Each visit borrows the head outputs until the workspace recycles them.
-func (m *YOLOModel) forwardHead(input YOLOImage, visit func(box, cls yoloTensor, stride, offset, anchors int)) error {
+func (m *YOLOModel) forwardHead(input YOLOImage, work *yoloWorkspace, visit func(box, cls yoloTensor, stride, offset, anchors int)) error {
 	if input.Width <= 0 || input.Height <= 0 || input.Width%32 != 0 || input.Height%32 != 0 {
 		return fmt.Errorf("%s forward: input %dx%d is not a positive multiple of 32", m.Version, input.Width, input.Height)
 	}
 	if len(input.Pixels) != 3*input.Width*input.Height {
 		return fmt.Errorf("%s forward: %d pixels for a %dx%d RGB input", m.Version, len(input.Pixels), input.Width, input.Height)
 	}
-	var work *yoloWorkspace
-	select {
-	case work = <-m.workspace:
-	default:
-		work = new(yoloWorkspace)
-	}
-	defer func() {
-		work.finishLayer(nil)
-		// Retain at most one idle workspace. Contending inference calls
-		// always have their own buffers and never wait for the cache.
-		select {
-		case m.workspace <- work:
-		default:
-		}
-	}()
 	levels, err := m.features(yoloTensor{c: 3, h: input.Height, w: input.Width, data: input.Pixels}, work)
 	if err != nil {
 		return fmt.Errorf("%s forward: %w", m.Version, err)
@@ -808,19 +814,24 @@ func (m *YOLOModel) Detect(img image.Image, cfg YOLOConfig) ([]Detection, error)
 	if cfg.ClassNames == nil {
 		cfg.ClassNames = m.ClassNames
 	}
-	input, err := PrepareYOLOImage(img, cfg)
+	work := m.borrowWorkspace()
+	defer m.releaseWorkspace(work)
+	input, err := prepareYOLOImage(img, cfg, work)
 	if err != nil {
 		return nil, err
 	}
+	// The first convolution releases the prepared pixels into the workspace.
+	geometry := input
+	geometry.Pixels = nil
 	cfg = yoloDetectionDefaults(cfg)
 	var candidates []Detection
 	var best []yoloClassScore
 	bins := make([]float32, m.regMax)
-	err = m.forwardHead(input, func(box, cls yoloTensor, stride, _, _ int) {
+	err = m.forwardHead(input, work, func(box, cls yoloTensor, stride, _, _ int) {
 		if cap(best) < cls.plane() {
 			best = make([]yoloClassScore, cls.plane())
 		}
-		candidates = m.detectLevel(candidates, box, cls, stride, input, cfg, best, bins)
+		candidates = m.detectLevel(candidates, box, cls, stride, geometry, cfg, best, bins)
 	})
 	if err != nil {
 		return nil, err
