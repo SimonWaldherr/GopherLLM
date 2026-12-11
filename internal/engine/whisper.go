@@ -40,49 +40,85 @@ func whisperSuppressPiece(piece string) bool {
 	return false
 }
 
-func (m *WhisperModel) whisperMel(ctx context.Context, samples []float32) ([]float32, error) {
+type whisperFrames struct {
+	rows                     [][]float32
+	repeatedFrom, repeatedTo int // Half-open run of identical rows.
+}
+
+func (m *WhisperModel) whisperMel(ctx context.Context, samples []float32) (whisperFrames, error) {
 	const nfft, hop, frames = 400, 160, whisperMaxSamples / 160
-	padded := make([]float32, whisperMaxSamples+nfft)
-	copy(padded[nfft/2:], samples)
-	// Centered STFT reflects the first frame and the right boundary of the
-	// fixed-size clip, which is zero-padded before reflection.
-	for i := range nfft / 2 {
-		padded[i] = padded[nfft-i]
-		padded[len(padded)-1-i] = padded[len(padded)-nfft+i-1]
+	const half = nfft / 2
+	// Each window starting at or beyond the end of the PCM is all zero.
+	// Keep the full encoder input shape and fill those frames after normalization.
+	active := min(frames, (len(samples)+half+hop-1)/hop)
+	paddedLen := (active-1)*hop + nfft
+	if active == frames {
+		paddedLen = whisperMaxSamples + nfft
 	}
-	mel := make([]float32, frames*m.mels)
+	padded := make([]float32, paddedLen)
+	copy(padded[half:], samples)
+	for i := range half {
+		padded[i] = padded[nfft-i]
+	}
+	if active == frames {
+		// Reflect at the right boundary of the fixed 30-second clip.
+		for i := range half {
+			padded[len(padded)-1-i] = padded[len(padded)-nfft+i-1]
+		}
+	}
+	rows := audioMatrixRows(frames, m.mels)
+	mel := rows[0][:frames*m.mels]
+	computed := mel[:active*m.mels]
 	task := speechMelTask{ctx: ctx, dft: cachedSpeechDFT(nfft), samples: padded,
-		window: voxtralPeriodicHannWindow(nfft), filterbank: m.filterbank, mel: mel, frames: frames, hop: hop}
+		window: voxtralPeriodicHannWindow(nfft), filterbank: m.filterbank, mel: computed, frames: active, hop: hop, rowMajor: true}
 	if err := task.run(); err != nil {
-		return nil, err
+		return whisperFrames{}, err
 	}
 	peak := float32(-10)
-	for i, value := range mel {
-		mel[i] = float32(math.Log10(float64(max(value, 1e-10))))
-		peak = max(peak, mel[i])
+	for i, value := range computed {
+		computed[i] = float32(math.Log10(float64(max(value, 1e-10))))
+		peak = max(peak, computed[i])
 	}
-	for i := range mel {
-		mel[i] = (max(mel[i], peak-8) + 4) / 4
+	for i, value := range computed {
+		computed[i] = (max(value, peak-8) + 4) / 4
 	}
-	return mel, ctx.Err()
+	padding := (max(-10, peak-8) + 4) / 4
+	for i := active * m.mels; i < len(mel); i++ {
+		mel[i] = padding
+	}
+	return whisperFrames{rows: rows, repeatedFrom: active, repeatedTo: frames}, ctx.Err()
 }
 
 func (l whisperLinear) batch(x [][]float32) [][]float32 {
 	out := audioMatrixRows(len(x), l.weight.Rows)
+	l.batchInto(x, out)
+	return out
+}
+
+func (l whisperLinear) batchInto(x, out [][]float32) {
 	parakeetMatvecBatch(l.weight, x, out)
 	if l.bias != nil {
 		for _, row := range out {
 			addInPlace(row, l.bias)
 		}
 	}
-	return out
 }
 
-func whisperConvolve(l whisperLinear, x [][]float32, stride int) [][]float32 {
+func (frames whisperFrames) convolve(l whisperLinear, stride int) whisperFrames {
+	x := frames.rows
 	n, in := len(x), len(x[0])
-	patches := audioMatrixRows((n+stride-1)/stride, 3*in)
+	count := (n + stride - 1) / stride
+	// Retain the first patch whose three taps are all in the repeated run.
+	// Patches touching either edge still use their original neighboring rows.
+	first := min(count, (frames.repeatedFrom+stride)/stride)
+	end := max(first, min(count, (frames.repeatedTo+stride-2)/stride))
+	skipped := max(0, end-first-1)
+	patches := audioMatrixRows(count-skipped, 3*in)
 	for i, patch := range patches {
 		center := i * stride
+		if i > first {
+			center += skipped * stride
+		}
 		for tap := range 3 {
 			if j := center + tap - 1; j >= 0 && j < n {
 				for c, value := range x[j] {
@@ -91,9 +127,20 @@ func whisperConvolve(l whisperLinear, x [][]float32, stride int) [][]float32 {
 			}
 		}
 	}
-	out := l.batch(patches)
-	whisperGELU(out)
-	return out
+	out := audioMatrixRows(count, l.weight.Rows)
+	computed := out[:len(patches)]
+	l.batchInto(patches, computed)
+	whisperGELU(computed)
+	if skipped > 0 {
+		if end < count {
+			tail := (count - end) * l.weight.Rows
+			copy(out[end][:tail], out[first+1][:tail])
+		}
+		for i := first + 1; i < end; i++ {
+			copy(out[i], out[first])
+		}
+	}
+	return whisperFrames{rows: out, repeatedFrom: first, repeatedTo: end}
 }
 
 func whisperGELU(rows [][]float32) {
@@ -108,10 +155,14 @@ func whisperGELU(rows [][]float32) {
 
 func (n whisperNorm) apply(x [][]float32) [][]float32 {
 	out := audioMatrixRows(len(x), len(n.weight))
+	n.applyInto(x, out)
+	return out
+}
+
+func (n whisperNorm) applyInto(x, out [][]float32) {
 	for i, row := range x {
 		layerNormInto(row, n.weight, n.bias, 1e-5, &out[i])
 	}
-	return out
 }
 
 func whisperResidual(dst, src [][]float32) {
@@ -122,21 +173,21 @@ func whisperResidual(dst, src [][]float32) {
 
 // Input and output use time-major, head-interleaved rows. The caller supplies
 // exactly the visible K/V prefix for single-token decoder self-attention.
-func whisperAttend(ctx context.Context, query [][]float32, key, value []float32, heads int) [][]float32 {
+func whisperAttendInto(ctx context.Context, query [][]float32, key, value []float32, heads int, out [][]float32, scratch *[]float32) {
 	n, width := len(query), len(query[0])
 	total, dim := len(key)/width, width/heads
-	out := audioMatrixRows(n, width)
 	flatQ, _ := contiguousBatchRows(query, width)
 	flatOut, _ := contiguousBatchRows(out, width)
-	var tmp []float32
-	if imageAttentionBLAS(ctx, flatQ, key, value, flatOut, n, total, heads, dim, 0, 0, &tmp) {
-		return out
+	if imageAttentionBLAS(ctx, flatQ, key, value, flatOut, n, total, heads, dim, 0, 0, scratch) {
+		return
 	}
+	clear(flatOut)
 	scale := float32(1 / math.Sqrt(float64(dim)))
 	workers := min(max(1, numThreads()), n*heads)
+	ensureLenNoClear(scratch, workers*total)
 	parallelChunks(workers, func(start, end int) {
-		scores := make([]float32, total)
 		for worker := start; worker < end; worker++ {
+			scores := (*scratch)[worker*total : (worker+1)*total]
 			for job := worker; job < n*heads; job += workers {
 				if ctx.Err() != nil {
 					return
@@ -159,41 +210,48 @@ func whisperAttend(ctx context.Context, query [][]float32, key, value []float32,
 			}
 		}
 	})
-	return out
 }
 
 func (m *WhisperModel) whisperEncode(ctx context.Context, samples []float32) ([][]float32, error) {
-	mel, err := m.whisperMel(ctx, samples)
+	frames, err := m.whisperMel(ctx, samples)
 	if err != nil {
 		return nil, err
 	}
-	frames := m.audioCtx * 2
-	x := audioMatrixRows(frames, m.mels)
-	for t, row := range x {
-		for c := range row {
-			row[c] = mel[c*frames+t]
-		}
-	}
-	x = whisperConvolve(m.conv1, x, 1)
+	frames = frames.convolve(m.conv1, 1)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	x = whisperConvolve(m.conv2, x, 2)
+	x := frames.convolve(m.conv2, 2).rows
 	for i, row := range x {
 		addInPlace(row, m.audioPos[i*m.audioDim:(i+1)*m.audioDim])
 	}
+	rows := len(x)
+	norm := audioMatrixRows(rows, m.audioDim)
+	q, k, v := audioMatrixRows(rows, m.audioDim), audioMatrixRows(rows, m.audioDim), audioMatrixRows(rows, m.audioDim)
+	attn := audioMatrixRows(rows, m.audioDim)
+	hidden := audioMatrixRows(rows, 4*m.audioDim)
+	key, _ := contiguousBatchRows(k, m.audioDim)
+	value, _ := contiguousBatchRows(v, m.audioDim)
+	var scores []float32
 	for _, layer := range m.encoder {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		n := layer.selfNorm.apply(x)
-		q, k, v := layer.self.query.batch(n), layer.self.key.batch(n), layer.self.value.batch(n)
-		key, _ := contiguousBatchRows(k, m.audioDim)
-		value, _ := contiguousBatchRows(v, m.audioDim)
-		whisperResidual(x, layer.self.out.batch(whisperAttend(ctx, q, key, value, m.audioHeads)))
-		whisperResidual(x, layer.whisperMLP(x))
+		layer.selfNorm.applyInto(x, norm)
+		layer.self.query.batchInto(norm, q)
+		layer.self.key.batchInto(norm, k)
+		layer.self.value.batchInto(norm, v)
+		whisperAttendInto(ctx, q, key, value, m.audioHeads, attn, &scores)
+		layer.self.out.batchInto(attn, norm)
+		whisperResidual(x, norm)
+		layer.mlpNorm.applyInto(x, norm)
+		layer.expand.batchInto(norm, hidden)
+		whisperGELU(hidden)
+		layer.contract.batchInto(hidden, norm)
+		whisperResidual(x, norm)
 	}
-	return m.audioNorm.apply(x), ctx.Err()
+	m.audioNorm.applyInto(x, norm)
+	return norm, ctx.Err()
 }
 
 func (b whisperBlock) whisperMLP(x [][]float32) [][]float32 {
@@ -207,7 +265,12 @@ type whisperCache struct {
 	crossKey, crossValue []float32
 }
 
-func (m *WhisperModel) whisperStep(ctx context.Context, cache []whisperCache, token, pos int, logits *[]float32) error {
+type whisperDecodeScratch struct {
+	attn   [][]float32
+	scores []float32
+}
+
+func (m *WhisperModel) whisperStep(ctx context.Context, cache []whisperCache, scratch *whisperDecodeScratch, token, pos int, logits *[]float32) error {
 	dim := m.textDim
 	x := audioMatrixRows(1, dim)
 	m.embedding.RowInto(token, dim, &x[0])
@@ -222,9 +285,11 @@ func (m *WhisperModel) whisperStep(ctx context.Context, cache []whisperCache, to
 		copy(c.key[pos*dim:], k[0])
 		copy(c.value[pos*dim:], v[0])
 		limit := (pos + 1) * dim
-		whisperResidual(x, layer.self.out.batch(whisperAttend(ctx, q, c.key[:limit], c.value[:limit], m.textHeads)))
+		whisperAttendInto(ctx, q, c.key[:limit], c.value[:limit], m.textHeads, scratch.attn, &scratch.scores)
+		whisperResidual(x, layer.self.out.batch(scratch.attn))
 		q = layer.cross.query.batch(layer.crossNorm.apply(x))
-		whisperResidual(x, layer.cross.out.batch(whisperAttend(ctx, q, c.crossKey, c.crossValue, m.textHeads)))
+		whisperAttendInto(ctx, q, c.crossKey, c.crossValue, m.textHeads, scratch.attn, &scratch.scores)
+		whisperResidual(x, layer.cross.out.batch(scratch.attn))
 		whisperResidual(x, layer.whisperMLP(x))
 	}
 	if logits != nil {
@@ -275,8 +340,9 @@ func (m *WhisperModel) Transcribe(ctx context.Context, samples []float32, langua
 	}
 	transcribe := m.start + 2 + m.languages
 	noSpeech, noTimestamps := transcribe+3, transcribe+4
+	scratch := whisperDecodeScratch{attn: audioMatrixRows(1, m.textDim)}
 	var logits []float32
-	if err := m.whisperStep(ctx, cache, m.start, 0, &logits); err != nil {
+	if err := m.whisperStep(ctx, cache, &scratch, m.start, 0, &logits); err != nil {
 		return "", err
 	}
 	noSpeechProb := math.Exp(float64(logits[noSpeech]) - whisperLogSum(logits))
@@ -297,7 +363,7 @@ func (m *WhisperModel) Transcribe(ctx context.Context, samples []float32, langua
 		if i == len(prefix)-1 {
 			dst = &logits
 		}
-		if err := m.whisperStep(ctx, cache, token, i+1, dst); err != nil {
+		if err := m.whisperStep(ctx, cache, &scratch, token, i+1, dst); err != nil {
 			return "", err
 		}
 	}
@@ -333,7 +399,7 @@ func (m *WhisperModel) Transcribe(ctx context.Context, samples []float32, langua
 			}
 			break
 		}
-		if err := m.whisperStep(ctx, cache, best, pos, &logits); err != nil {
+		if err := m.whisperStep(ctx, cache, &scratch, best, pos, &logits); err != nil {
 			return "", err
 		}
 	}

@@ -217,6 +217,8 @@ The multilingual Base F16 model was tested on a German FLEURS clip with
 automatic language selection and with `de`, including on a CGo-disabled
 build. The implementation follows the [OpenAI Whisper model](https://github.com/openai/whisper/blob/main/whisper/model.py)
 and the [Whisper audio frontend](https://github.com/openai/whisper/blob/main/whisper/audio.py).
+The [Whisper Base benchmark](../benchmarks/encoders/speech-frontend.md#whisper-base-f16)
+reports transcription time and memory on the M2 Max.
 
 ## German speech
 

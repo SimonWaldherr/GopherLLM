@@ -173,3 +173,37 @@ GOPHERLLM_STT_EXPECT_TEXT='Hello, this is a test of automatic audio transcriptio
 The checkpoint harness explicitly requires local paths and never downloads
 models or audio. Speech synthesis may differ with OS voice revisions; retain
 the same PCM file for both implementations.
+
+## Whisper Base F16
+
+Whisper computes the mel windows that touch the input PCM and fills the
+silent tail with its normalized value. Each stem convolution evaluates one
+representative of the identical interior padding patches. The output still
+has every encoder position, including the original convolution edges. The
+encoder reuses its projection and feed-forward buffers between layers, and
+the decoder reuses its attention buffers for each token.
+
+The M2 Max ran the [multilingual Base GGML checkpoint](https://huggingface.co/ggerganov/whisper.cpp/blob/fb5ed9369c26eaf08392504d8446da431e0fffb9/ggml-base.bin)
+on the [6.9-second German FLEURS recording](https://huggingface.co/datasets/FluidInference/fleurs/resolve/main/de_de/de_de_0015.wav)
+with Accelerate, eight workers and explicit `de`. With a warm filesystem
+cache, three fresh processes per build each timed six transcriptions after
+one warm-up. Model opening was outside the benchmark timer. Peak RSS covers
+each complete process.
+
+| Metric | Baseline | Reused buffers and mel trimming | With padding convolution reuse |
+| --- | ---: | ---: | ---: |
+| Median transcription time | 394.94 ms | 404.98 ms | 356.38 ms |
+| Go allocation traffic per transcription | 353.30 MiB | 122.98 MiB | 116.36 MiB |
+| Median peak process RSS | 288.89 MiB | 273.27 MiB | 296.86 MiB |
+
+Baseline times ranged from 367 to 470 ms, and the final times ranged from
+331 to 374 ms. Both builds returned the same transcript with `auto` and `de`.
+On that recording, both stem convolutions also matched the full padded
+calculation bit for bit.
+
+```sh
+GOPHERLLM_WHISPER_MODEL=/path/to/ggml-base.bin \
+GOPHERLLM_WHISPER_WAV=/path/to/de_de_0015.wav \
+GOMAXPROCS=8 CGO_ENABLED=1 go test ./integration -run '^TestNativeWhisperBase$' \
+  -bench '^BenchmarkNativeWhisperBase/de$' -benchtime=6x
+```
