@@ -95,6 +95,17 @@ type qwen4QSAHeads struct {
 	scale          float32
 }
 
+// Scores are overwritten on every step. Reserve a page of positions at a
+// time, keeping the active rows tightly packed even on a partial page.
+func (s *qwen4QSAScratch) scoreBuffer(n, rows int) []float32 {
+	if cap(s.scores) < n*rows {
+		pages := (n + qwen4QSAPage - 1) / qwen4QSAPage
+		s.scores = make([]float32, pages*qwen4QSAPage*rows)
+	}
+	s.scores = s.scores[:n*rows]
+	return s.scores
+}
+
 func (t *qwen4QSAHeads) runRows(start, end int) {
 	c := t.config
 	kvWidth := c.KVHeads * c.HeadDim
@@ -258,12 +269,10 @@ func qwen4QSAAttend(c qwen4QSAConfig, w *qwen4QSALayer, cache *qwen4QSACache, sc
 	task := &scratch.task
 	*task = qwen4QSAHeads{config: c, cache: cache, q: q, out: scratch.attention, selected: selected, n: n, scale: scale}
 	if n >= 256 && c.Heads >= 8 && c.HeadDim >= 64 {
-		ensureLenNoClear(&scratch.scores, n*c.Heads)
-		task.scores, task.stride = scratch.scores, n
+		task.scores, task.stride = scratch.scoreBuffer(n, c.Heads), n
 		parallelChunksTask(c.Heads, task)
 	} else {
-		ensureLenNoClear(&scratch.scores, n)
-		task.scores = scratch.scores
+		task.scores = scratch.scoreBuffer(n, 1)
 		task.runRows(0, c.Heads)
 	}
 	*task = qwen4QSAHeads{}

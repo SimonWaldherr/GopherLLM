@@ -482,6 +482,14 @@ to 12.36 in llama.cpp. The processes recorded 13 and 7,321 warm page-ins,
 respectively, and read 0.23 and 115.11 MiB. The two engines agreed on
 14 of 17 predictions.
 
+### CPU attention scratch space
+
+QSA grows its score buffer in pages of 64 positions. The serial path
+uses one row. When attention switches to parallel execution, each head
+gets a separate row with a stride equal to the current context length.
+Run `go test ./internal/engine -bench Qwen4QSAScoreBufferGrowth -benchmem -run '^$'`
+to measure allocations over 512 positions.
+
 ### Grouped CPU projections
 
 The llama.cpp CPU run reported a 19.48 GiB buffer for repacked weights.

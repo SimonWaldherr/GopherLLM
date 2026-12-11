@@ -35,13 +35,67 @@ func TestQwen4QSAParallelHeadsMatchSerial(t *testing.T) {
 	setPerformanceThreads(t, 4)
 	for _, f16 := range []bool{false, true} {
 		task := qwen4QSAHeadFixture(257, f16)
+		var scratch qwen4QSAScratch
+		task.scores = scratch.scoreBuffer(task.n, 1)
 		task.runRows(0, task.config.Heads)
 		want := slices.Clone(task.out)
-		task.stride = task.n
+		task.scores, task.stride = scratch.scoreBuffer(task.n, task.config.Heads), task.n
 		parallelChunksTask(task.config.Heads, &task)
 		if !slices.Equal(want, task.out) {
 			t.Fatalf("parallel attention differs from serial with f16=%t", f16)
 		}
+	}
+}
+
+func TestQwen4QSAScoreBufferGrowth(t *testing.T) {
+	const heads, positions = 16, 5*qwen4QSAPage + 1
+	var scratch qwen4QSAScratch
+	grow := func() {
+		for n := 1; n <= positions; n++ {
+			rows := 1
+			if n >= 256 {
+				rows = heads
+			}
+			scores := scratch.scoreBuffer(n, rows)
+			if len(scores) != n*rows {
+				t.Fatalf("n=%d rows=%d: got %d scores", n, rows, len(scores))
+			}
+		}
+	}
+	// Four serial pages, then parallel rows at 256, 257 and 321.
+	if allocs := testing.AllocsPerRun(10, func() {
+		scratch.scores = nil
+		grow()
+	}); allocs > 7 {
+		t.Fatalf("score buffer grew %g times, want at most 7", allocs)
+	}
+	if capacity, limit := cap(scratch.scores), 6*qwen4QSAPage*heads; capacity > limit {
+		t.Fatalf("score buffer retained %d floats, want at most %d", capacity, limit)
+	}
+	if allocs := testing.AllocsPerRun(10, grow); allocs != 0 {
+		t.Fatalf("replaying a shorter prefix and growing again allocated %g times", allocs)
+	}
+}
+
+func BenchmarkQwen4QSAScoreBufferGrowth(b *testing.B) {
+	for _, mode := range []string{"exact", "paged"} {
+		b.Run(mode, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var scratch qwen4QSAScratch
+				for n := 1; n <= 512; n++ {
+					rows := 1
+					if n >= 256 {
+						rows = 16
+					}
+					if mode == "exact" {
+						ensureLenNoClear(&scratch.scores, n*rows)
+					} else {
+						scratch.scoreBuffer(n, rows)
+					}
+				}
+			}
+		})
 	}
 }
 
