@@ -95,6 +95,7 @@ func TestLittleBitMetalParity(t *testing.T) {
 		{67, 133, 33, 9, 7, true},
 		{67, 133, 33, 9, 17, true},
 		{512, 1056, 257, 33, 2, true},
+		{512, 1056, 257, 33, 65, true},
 	} {
 		label := fmt.Sprintf("%dx%d_rank%d_residual%d_batch%d", c.rows, c.cols, c.rank, c.residual, c.batch)
 		t.Run(label, func(t *testing.T) {
@@ -355,7 +356,7 @@ func TestLittleBitMetalGroupedGraph(t *testing.T) {
 	up := littleBitMetalTestWeight(hidden, cols, 13, 0, false)
 	down := littleBitMetalTestWeight(cols, hidden, 65, 9, true)
 	uploadLittleBitGraphWeights(t, q, k, v, gate, up, down)
-	for _, batch := range []int{1, 5} {
+	for _, batch := range []int{1, 5, 17} {
 		t.Run(fmt.Sprintf("batch%d", batch), func(t *testing.T) {
 			x := littleBitMetalTestInputs(cols, batch)
 			qOut, kOut, vOut := make([]float32, batch*q.Rows), make([]float32, batch*k.Rows), make([]float32, batch*v.Rows)

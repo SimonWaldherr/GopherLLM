@@ -5,6 +5,9 @@ package engine
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -120,6 +123,65 @@ func TestMetalDenseAttentionTileParity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMetalLittleBitAttentionTileParity(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip(MetalError())
+	}
+	if !metalDenseDecodeEnabled {
+		t.Skip("resident Metal decode disabled")
+	}
+	t.Setenv("GOPHERLLM_METAL_LITTLEBIT_RESIDENT", "1")
+	t.Setenv("GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION", "1")
+	fixture := newLittleBitModelFixture(t, 256, 288, 2, 2, 1, 35, 7, 2, true)
+	path := filepath.Join(t.TempDir(), "littlebit.gguf")
+	if err := os.WriteFile(path, writeLittleBitFixture(t, fixture.meta, fixture.packed), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner, _, err := RunnerFromPathWithOptions(path, LoadOptions{UseMetal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { runner.Close() })
+	config := runner.Config()
+	const capacity = 801
+	cache, buffer := metalPrefillBuffer(t, config, capacity)
+	rng := rand.New(rand.NewSource(8192))
+	for layer := range cache.K {
+		for i := range cache.K[layer] {
+			cache.K[layer][i], cache.V[layer][i] = rng.Float32()-0.5, rng.Float32()-0.5
+		}
+	}
+	modes := []struct{ wide, mid string }{{"0", "0"}, {"0", "1"}, {"1", "0"}}
+	changed := make([]bool, len(modes))
+	for _, pos := range []int{511, 512, 767, 768, capacity - 1} {
+		var logits []float32
+		var reference, referenceHidden []float32
+		for i, mode := range modes {
+			t.Setenv("GOPHERLLM_METAL_DENSE_WIDE_ATTENTION", mode.wide)
+			t.Setenv("GOPHERLLM_METAL_DENSE_MID_ATTENTION", mode.mid)
+			if !tryMetalDenseDecode(config, runner.standard, cache, buffer, uint32(pos%config.VocabSize), pos) {
+				t.Fatal("LittleBit dense decode unavailable:", MetalError())
+			}
+			ProjectLogitsInto(config, runner.standard, buffer, &logits)
+			if i == 0 {
+				reference, referenceHidden = slices.Clone(logits), slices.Clone(buffer.XN)
+				continue
+			}
+			checkAttentionRelativeL2(t, buffer.XN, referenceHidden)
+			checkAttentionRelativeL2(t, logits, reference)
+			if argmaxFiniteToken(logits) != argmaxFiniteToken(reference) {
+				t.Fatalf("greedy token differs at position %d with schedule %d", pos, i)
+			}
+			changed[i] = changed[i] || !slices.Equal(referenceHidden, buffer.XN)
+		}
+	}
+	for i := 1; i < len(changed); i++ {
+		if !changed[i] {
+			t.Fatalf("schedule %d never changed the FP32 reduction", i)
+		}
 	}
 }
 

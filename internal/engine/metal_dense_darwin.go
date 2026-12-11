@@ -563,11 +563,12 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 	if os.Getenv("GOPHERLLM_METAL_WHOLE_PREFILL") == "0" || !metalBatchAttentionEnabled || !metalFusedFFNEnabled {
 		return false, nil
 	}
+	generation := !allRows && os.Getenv("GOPHERLLM_NO_METAL_PREFILL_TAIL") != "1"
 	eligible := false
 	if metalDenseLittleBitModel(w) {
-		// Use the resident graph on regular prefill slabs. Speculative
-		// verification still requires its separate device-logits path.
-		eligible = !shortVerifier && batch >= 16 && batch <= metalBatchFFNMaxTokens &&
+		// Short generation suffixes also benefit from one submission.
+		// Speculative verification requires the separate device-logits path.
+		eligible = !shortVerifier && batch > 0 && batch <= metalBatchFFNMaxTokens && (batch >= 16 || generation) &&
 			os.Getenv("GOPHERLLM_METAL_LITTLEBIT_PREFILL") != "0" && os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" &&
 			metalDenseFor(c, w, k, b) != nil
 	} else if shortVerifier && batch >= 2 && batch <= 8 {
@@ -590,7 +591,6 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 	}
 	var ok bool
 	var err error
-	generation := !allRows && !metalDenseLittleBitModel(w) && os.Getenv("GOPHERLLM_NO_METAL_PREFILL_TAIL") != "1"
 	switch {
 	case s.format == kvF16 && generation:
 		ok, err = s.decoder.PrefillGenerationF16(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat, last)

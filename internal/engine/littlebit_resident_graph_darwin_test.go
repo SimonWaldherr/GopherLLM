@@ -27,11 +27,15 @@ func TestQwen3LittleBitResidentPrefillParity(t *testing.T) {
 	prompt = prompt[:128]
 	cache, buf := r.generationWorkspace(len(prompt))
 	t.Setenv("GOPHERLLM_METAL_LITTLEBIT_PREFILL", "0")
+	t.Setenv("GOPHERLLM_METAL_LITTLEBIT_MATRIX", "0")
+	t.Setenv("GOPHERLLM_METAL_LITTLEBIT_PAIRED_OUTPUT", "0")
 	var grouped []float32
 	if err := forwardBatchIntoContext(context.Background(), r.config, r.standard, cache, buf, prompt, 0, true, &grouped, nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GOPHERLLM_METAL_LITTLEBIT_PREFILL", "1")
+	t.Setenv("GOPHERLLM_METAL_LITTLEBIT_MATRIX", "1")
+	t.Setenv("GOPHERLLM_METAL_LITTLEBIT_PAIRED_OUTPUT", "1")
 	var resident []float32
 	if err := forwardBatchIntoContext(context.Background(), r.config, r.standard, cache, buf, prompt, 0, true, &resident, nil); err != nil {
 		t.Fatal(err)
@@ -78,6 +82,7 @@ func testLittleBitMetalResidentGraph(t *testing.T, wholePrefill bool) {
 		t.Setenv("GOPHERLLM_METAL_LITTLEBIT_PREFILL", "")
 		t.Setenv("GOPHERLLM_METAL_WHOLE_PREFILL", "1")
 		t.Setenv("GOPHERLLM_METAL_DENSE_PREFILL", "1")
+		t.Setenv("GOPHERLLM_NO_METAL_PREFILL_TAIL", "0")
 	}
 	for _, arch := range []string{"llama", "qwen3"} {
 		for _, shared := range []string{"0", "1"} {
@@ -165,7 +170,11 @@ func testLittleBitMetalResidentGraph(t *testing.T, wholePrefill bool) {
 				if wholePrefill {
 					rewind := len(prefix) - 3
 					suffix := prefix[:19]
-					ForwardBatchInto(c, got.standard, gotK, gotB, suffix, rewind, true, &gotLogits)
+					// Publish only KV for the first chunk, then compute the
+					// final hidden row on a short suffix of the cached prompt.
+					const first = 16
+					ForwardBatchInto(c, got.standard, gotK, gotB, suffix[:first], rewind, false, nil)
+					ForwardBatchInto(c, got.standard, gotK, gotB, suffix[first:], rewind+first, true, &gotLogits)
 					for i, token := range suffix {
 						ForwardInto(c, want.standard, wantK, wantB, token, rewind+i, &wantLogits)
 					}

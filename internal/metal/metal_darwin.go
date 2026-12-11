@@ -3971,9 +3971,6 @@ func decoderPrefillBatch[T float32 | uint16](d *Decoder, ctx context.Context, in
 	if recent != nil && (d.outputRows <= 0 || d.bf16Output || d.littleBit) {
 		return false, nil
 	}
-	if d.littleBit && mode != C.GLLM_PREFILL_ALL_ROWS {
-		return false, nil
-	}
 	n := (start + batch) * d.kvheads * 128
 	for layer := range keys {
 		if len(keys[layer]) < n || len(values[layer]) < n || (d.sharedK[layer] != nil && (d.sharedK[layer] != unsafe.Pointer(&keys[layer][0]) || d.sharedV[layer] != unsafe.Pointer(&values[layer][0]))) {

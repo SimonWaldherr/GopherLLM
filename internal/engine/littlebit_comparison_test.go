@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,7 +133,23 @@ func TestQwen3MetalDecodeContexts(t *testing.T) {
 	if !useMetal || !r.canBatchPrefill() {
 		t.Skip("requires Metal and batched prefill")
 	}
-	const maxDepth, steps = 1536, 48
+	const steps = 48
+	depths := []int{1536, 512, 128}
+	if setting := os.Getenv("GOPHERLLM_QWEN3_BENCH_DEPTHS"); setting != "" {
+		depths = nil
+		limit := min(metalDenseMaxKVLen, r.config.MaxSeqLen) - steps
+		for _, field := range strings.Split(setting, ",") {
+			depth, err := strconv.Atoi(strings.TrimSpace(field))
+			if err != nil || depth < 1 || depth > limit {
+				t.Fatalf("GOPHERLLM_QWEN3_BENCH_DEPTHS requires comma-separated depths in 1..%d", limit)
+			}
+			depths = append(depths, depth)
+		}
+		slices.Sort(depths)
+		depths = slices.Compact(depths)
+		slices.Reverse(depths)
+	}
+	maxDepth := depths[0]
 	prompt := r.tok.EncodeWithoutBOS(strings.Repeat("Air scatters blue light more than red light. ", maxDepth))
 	if len(prompt) <= maxDepth {
 		t.Fatalf("comparison prompt has only %d tokens", len(prompt))
@@ -141,7 +159,7 @@ func TestQwen3MetalDecodeContexts(t *testing.T) {
 	if err := r.prefillBatched(context.Background(), cache, buf, prompt[:maxDepth], &logits); err != nil {
 		t.Fatal(err)
 	}
-	for _, depth := range []int{maxDepth, 512, 128} {
+	for _, depth := range depths {
 		var expected string
 		for repeat := 0; repeat <= 3; repeat++ {
 			next := prompt[depth]

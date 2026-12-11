@@ -867,26 +867,16 @@ static void gllm_decode_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,id
 static void gllm_decode_barrier(id<MTLComputeCommandEncoder> e,bool concurrent) {
  if(concurrent)[e memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
-static void gllm_encode_littlebit_project(id<MTLComputeCommandEncoder> e,GLLMLittleBitWeight* w,id<MTLBuffer> z,NSUInteger offset,id<MTLBuffer> out,NSUInteger batch) {
- [e setComputePipelineState:gllm_littlebit_output_pipeline];
- [e setBuffer:w->data offset:0 atIndex:0];[e setBuffer:z offset:offset atIndex:1];[e setBuffer:out offset:0 atIndex:2];
- [e setBytes:&w->params length:sizeof(w->params) atIndex:3];
- [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)w->params.rows+15)/16,batch,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-}
 static void gllm_encode_littlebit_gate_up(id<MTLComputeCommandEncoder> e,GLLMLittleBitWeight* gate,GLLMLittleBitWeight* up,id<MTLBuffer> x,id<MTLBuffer> z,NSUInteger stride,id<MTLBuffer> hidden,NSUInteger batch,bool concurrent) {
  gllm_encode_littlebit_latent(e,gate,x,z,0,batch);
  gllm_encode_littlebit_latent(e,up,x,z,stride,batch);
  gllm_decode_barrier(e,concurrent);
- [e setComputePipelineState:gllm_littlebit_swiglu_pipeline];
- [e setBuffer:gate->data offset:0 atIndex:0];[e setBuffer:up->data offset:0 atIndex:1];
- [e setBuffer:z offset:0 atIndex:2];[e setBuffer:z offset:stride atIndex:3];[e setBuffer:hidden offset:0 atIndex:4];
- [e setBytes:&gate->params length:sizeof(gate->params) atIndex:5];[e setBytes:&up->params length:sizeof(up->params) atIndex:6];
- [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)gate->params.rows+15)/16,batch,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+ gllm_encode_littlebit_swiglu(e,gate,up,z,stride,hidden,batch);
 }
 static void gllm_encode_littlebit_matvec(id<MTLComputeCommandEncoder> e,GLLMLittleBitWeight* w,id<MTLBuffer> x,id<MTLBuffer> z,id<MTLBuffer> out,NSUInteger batch,bool concurrent) {
  gllm_encode_littlebit_latent(e,w,x,z,0,batch);
  gllm_decode_barrier(e,concurrent);
- gllm_encode_littlebit_project(e,w,z,0,out,batch);
+ gllm_encode_littlebit_output(e,w,z,0,out,0,batch);
 }
 // Shared by dense and native Gemma vocabulary selection. Producers must have
 // completed before entry; concurrent encoders need the explicit merge barrier.
@@ -960,24 +950,25 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
  id<MTLComputePipelineState> wide_pipe=d->halfKV?gllm_dec_half_wide_attention:gllm_dec_wide_attention;
  bool ministral14=d->dim==5120 && d->layers==40;
  bool ministral3=d->dim==3072 && d->layers==26;
+ bool littlebit_qwen3=d->littleBitZ!=nil && !d->halfKV && d->dim==4096 && d->hidden==12288 && d->layers==36;
  const char* single_setting=getenv("GOPHERLLM_METAL_DENSE_SINGLE_ATTENTION_TILE");
  bool force_single=single_setting!=NULL && strcmp(single_setting,"1")==0;
  bool single_attention_tile=force_single || (gqa32x8 && (ministral3 || ministral14) &&
   (single_setting==NULL || strcmp(single_setting,"0")!=0));
- bool wide_shape=gqa32x8 && (d->dim==3072 || ministral14);
+ bool wide_shape=gqa32x8 && (d->littleBitZ!=nil?littlebit_qwen3:(d->dim==3072 || ministral14));
  uint32_t wide_start=ministral14 && !d->halfKV?6144:8192;
  bool wide_attention=wide_pipe!=nil &&
   (force_wide || (wide_shape && (setting==NULL || strcmp(setting,"0")!=0)));
  setting=getenv("GOPHERLLM_METAL_DENSE_MID_ATTENTION");
  bool force_mid=setting!=NULL && strcmp(setting,"1")==0;
  bool force_128=d->halfKV && setting!=NULL && strcmp(setting,"128")==0;
- bool mid_shape=gqa32x8 && (d->dim==3072 || (ministral14 && d->halfKV)) &&
+ bool mid_shape=gqa32x8 && (d->littleBitZ!=nil?littlebit_qwen3:(d->dim==3072 || (ministral14 && d->halfKV))) &&
   (setting==NULL || strcmp(setting,"0")!=0);
  id<MTLComputePipelineState> mid_pipe=d->halfKV?gllm_dec_half_mid_attention:gllm_dec_mid_attention;
  id<MTLComputePipelineState> medium_pipe=d->halfKV?gllm_dec_half_attention128:nil;
- // The FP16 crossover is later than FP32: at short spans the
- // smaller tiles already feed the GPU without reloading much K/V.
- uint32_t mid_start=d->halfKV?2560:1536;
+ // LittleBit gained at 4096 positions in the checkpoint sweep. At
+ // shorter spans the original tiles already keep the GPU busy.
+ uint32_t mid_start=littlebit_qwen3?4096:(d->halfKV?2560:1536);
  uint32_t mid_end=ministral14?4607:4352;
  setting=getenv("GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM");
  bool separate=setting==NULL || strcmp(setting,"0")!=0;
@@ -1009,7 +1000,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
    id<MTLBuffer> qkv[3]={d->q,d->k,d->v};
    for(int i=0;i<3;i++)gllm_encode_littlebit_latent(e,l->littleBit[i],d->xn,d->littleBitZ,i*d->littleBitStride,1);
    gllm_decode_barrier(e,concurrent);
-   for(int i=0;i<3;i++)gllm_encode_littlebit_project(e,l->littleBit[i],d->littleBitZ,i*d->littleBitStride,qkv[i],1);
+   for(int i=0;i<3;i++)gllm_encode_littlebit_output(e,l->littleBit[i],d->littleBitZ,i*d->littleBitStride,qkv[i],0,1);
   } else {
    if(!cache_tail)gllm_decode_matvec(e,l,0,d->xn,d->q,schedule,separate,words);
    gllm_decode_matvec(e,l,1,d->xn,d->k,schedule,separate,words);
@@ -1069,7 +1060,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
    bool paired=paired_attention && chunks>(force_paired?16:128);
    uint32_t visible=pos-start+1;
    id<MTLComputePipelineState> split_pipe;
-   if(paired && !littleBit && wide_attention && (force_wide || (!force_mid && !force_128 && visible>=wide_start))) {
+   if(paired && wide_attention && (force_wide || (!force_mid && !force_128 && visible>=wide_start))) {
     chunks=(visible+GLLMDecodeWideAttentionSpan-1)/GLLMDecodeWideAttentionSpan;
     split_pipe=wide_pipe;
    } else if(!littleBit && paired_attention && medium_pipe!=nil &&
@@ -1077,7 +1068,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
     chunks=(visible+GLLMDecodeAttentionSpan128-1)/GLLMDecodeAttentionSpan128;
     split_pipe=medium_pipe;
     paired=true;
-   } else if(!littleBit && paired_attention && mid_pipe!=nil &&
+   } else if(paired_attention && mid_pipe!=nil &&
              (force_mid || (mid_shape && visible>=mid_start && visible<=mid_end))) {
     // At medium spans, 64 rows per tile reduce dispatch and merge work
     // while leaving enough SIMD groups active for the 32:8 geometry.

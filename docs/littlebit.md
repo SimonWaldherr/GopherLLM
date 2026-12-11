@@ -232,3 +232,24 @@ The 48 generated IDs agreed before and after in every run at each depth. These a
 | 1,536 | 34.87 → 41.94 | 33.18 → 38.81 |
 
 The same Q4_K change improved full-logit decode on the two cached 3B models measured with `TestMetalFixedDecodeBenchmark`. Hermes reached 89.31 from 77.75 tok/s and Ministral reached 88.89 from 74.46 tok/s. Both models had bit-identical logits at the last step.
+
+### Tiled Metal prefill on Qwen3-8B LittleBit 2
+
+On Apple GPU Family 7 and later, prefill batches of at least 64 can apply the packed V projection with FP32 SIMD-group matrix operations. A 32-row by 16-token tile holds expanded signs and scaled activations in 3 KiB of threadgroup memory. The factor and scale buffers remain packed, and the same dispatch handles the main and residual paths. Projections with fewer than 32 main latent rows or incomplete input words use the vector kernels. For batches of at least 16, the U and SwiGLU shaders can share packed signs and row scales across two tokens, including odd batches.
+
+The resident generation graph publishes K/V rows for every prompt token. It skips work after the final layer's K/V projections for intermediate prompt slabs and computes the last hidden row on the final slab. Short prompt suffixes can use the same graph.
+
+On an M2 Max with Go 1.27.5 and four Go workers, the median prefill rate for the released Qwen3-8B 0.55 BPW checkpoint rose from 142.12 to 209.63 token/s for 128 prompt tokens. In the updated build, the vector-kernel control measured 149.09 token/s with `GOPHERLLM_METAL_LITTLEBIT_MATRIX=0`. The final repeat reached 216.79 token/s. The 26-token prompt measured 126.50 before and 132.28 token/s in that repeat. Each figure is the median of three serial runs after warm-up. The 16- and 128-step greedy outputs were identical across builds. Peak process RSS for the combined short and 128-token runs remained approximately 3.57 GB.
+
+The real-checkpoint parity test compared all 151,936 logits with the vector-projection graph at 128 tokens. Its maximum absolute difference was `2.77e-5`. A separate same-build matrix toggle gave a maximum difference below `4.68e-5` across 64-, 96-, 128- and 256-token prompts. The argmax matched the control for every prompt.
+
+For comparison, `GOPHERLLM_METAL_LITTLEBIT_PAIRED_OUTPUT=0` selects the single-token U/SwiGLU shaders and `GOPHERLLM_NO_METAL_PREFILL_TAIL=1` selects full-row prefill. An ARM64 experiment that shared one duplicated sign byte between two NEON shift masks helped the rank-32 microbenchmark. The real CPU checkpoint and larger-rank results varied, so the ARM64 experiment was dropped.
+
+On the same machine, resident decode uses 64-position attention tiles from a visible span of 4,096 through 4,352 for this model, and 256-position tiles from 8,192. The comparison timed 48 fixed greedy steps with a prefilled cache and used three serial runs after warm-up per depth. Greedy token IDs agreed across tile schedules. The 64-position tiles gave 44.11 versus 44.37 token/s at depth 1,536, so that depth keeps the original schedule.
+
+| KV depth | Control decode (token/s) | Tiled decode (token/s) |
+| ---: | ---: | ---: |
+| 4,096 | 40.04 | 40.90 |
+| 8,192 | 32.30 | 36.60 |
+
+Use `GOPHERLLM_QWEN3_BENCH_DEPTHS=8192,4096` with `TestQwen3MetalDecodeContexts` to repeat the context comparison. Set `GOPHERLLM_METAL_DENSE_MID_ATTENTION=0 GOPHERLLM_METAL_DENSE_WIDE_ATTENTION=0` for the control.
