@@ -179,43 +179,18 @@ func decodeVoxtralRealtimeOffline(ctx context.Context, cfg VoxtralRealtimeConfig
 	// (silence-derived, thanks to the left padding above) audio embedding --
 	// see this file's doc comment. Only the LAST prefill position's logits
 	// matter; every one before it just needs to run for its K/V side effect.
-	promptIDs := make([]int, 1+voxtralLeftPadTokens+cfg.Time.DefaultNumDelayTokens)
-	promptIDs[0] = bosID
-	for i := 1; i < len(promptIDs); i++ {
-		promptIDs[i] = padID
-	}
-	L := len(promptIDs)
+	L := 1 + voxtralLeftPadTokens + cfg.Time.DefaultNumDelayTokens
 	if L > len(audioEmbeds) {
 		return "", fmt.Errorf("audio too short: need at least %d adapter frames for the prefill alone, got %d (try a longer clip)", L, len(audioEmbeds))
 	}
 
 	decodeStart := time.Now()
 	var prevToken int
-	first := 0
 	// The initial tokens are known. Batch their KV updates on eligible Metal
 	// decoders and leave the final prompt position to select the first token.
-	if prefix, ok := fast.(interface {
-		prefillPrefix(context.Context, []float32, int) (bool, error)
-	}); ok && L >= 3 && L <= 64 {
-		dim := cfg.Decoder.HiddenSize
-		input := make([]float32, (L-1)*dim)
-		for pos, token := range promptIDs[:L-1] {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			row := input[pos*dim : (pos+1)*dim : (pos+1)*dim]
-			if err := embedVoxtralRealtimeTokenInto(cfg, w, token, &row); err != nil {
-				return "", fmt.Errorf("prefill pos %d: embedding token %d: %w", pos, token, err)
-			}
-			addInPlace(row, audioEmbeds[pos])
-		}
-		batched, err := prefix.prefillPrefix(ctx, input, L-1)
-		if err != nil {
-			return "", err
-		}
-		if batched {
-			first = L - 1
-		}
+	first, err := prefillVoxtralKnownPrefix(ctx, fast, cfg, w, bosID, audioEmbeds[:L-1])
+	if err != nil {
+		return "", err
 	}
 	// RowInto replaces the entire token row on each call. Fuse audio into this
 	// owned request scratch; CPU and Metal steps consume the input before return.
@@ -224,8 +199,12 @@ func decodeVoxtralRealtimeOffline(ctx context.Context, cfg VoxtralRealtimeConfig
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if err := embedVoxtralRealtimeTokenInto(cfg, w, promptIDs[pos], &fused); err != nil {
-			return "", fmt.Errorf("prefill pos %d: embedding token %d: %w", pos, promptIDs[pos], err)
+		token := padID
+		if pos == 0 {
+			token = bosID
+		}
+		if err := embedVoxtralRealtimeTokenInto(cfg, w, token, &fused); err != nil {
+			return "", fmt.Errorf("prefill pos %d: embedding token %d: %w", pos, token, err)
 		}
 		for i := range fused {
 			fused[i] += audioEmbeds[pos][i]

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -158,5 +159,82 @@ func TestVoxtralStreamingDecoderKeepsStateAndFlushes(t *testing.T) {
 	}
 	if _, err = chunks.Push(context.Background(), pcm, false); err == nil {
 		t.Fatal("accepted audio after finish")
+	}
+}
+
+type voxtralPrefixRecorder struct {
+	batch       bool
+	attempts    int
+	prefilled   int
+	inputs      [][]float32
+	generations []bool
+}
+
+func (d *voxtralPrefixRecorder) prefillPrefix(_ context.Context, input []float32, count int) (bool, error) {
+	d.attempts++
+	if !d.batch {
+		return false, nil
+	}
+	d.prefilled = count
+	dim := len(input) / count
+	for i := range count {
+		d.inputs = append(d.inputs, slices.Clone(input[i*dim:(i+1)*dim]))
+		d.generations = append(d.generations, false)
+	}
+	return true, nil
+}
+
+func (d *voxtralPrefixRecorder) Step(input []float32, pos int, generate bool) (int, error) {
+	if pos != len(d.inputs) {
+		return 0, fmt.Errorf("position %d, want %d", pos, len(d.inputs))
+	}
+	d.inputs = append(d.inputs, slices.Clone(input))
+	d.generations = append(d.generations, generate)
+	return 4, nil
+}
+
+func (*voxtralPrefixRecorder) Close() {}
+
+func TestVoxtralStreamingBatchesOnlyKnownPrefix(t *testing.T) {
+	cfg, weights := buildTinyVoxtralRealtimeWeights()
+	cfg.StreamingPadTokenID = 3
+	const bosID, eosID, outputID = 1, 2, 4
+	vocab := make([]string, cfg.Decoder.VocabSize)
+	vocab[outputID] = "a"
+	pcm := make([]float32, 1927)
+	for i := range pcm {
+		pcm[i] = float32(math.Sin(float64(i) * .1))
+	}
+	onset := voxtralLeftPadTokens + cfg.Time.DefaultNumDelayTokens
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+			run := func(batch bool) (*voxtralPrefixRecorder, string) {
+				t.Helper()
+				front, err := newVoxtralStreamAudio(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d := &voxtralPrefixRecorder{batch: batch}
+				s := &VoxtralRealtimeSession{cfg: cfg, weights: weights, tokenizer: &Tokenizer{Vocab: vocab}, bosID: bosID, eosID: eosID, audio: front, fast: d}
+				if warm {
+					if text, err := s.Push(t.Context(), nil, false); err != nil || text != "" {
+						t.Fatalf("warmup generated text: %q, %v", text, err)
+					}
+				}
+				text, err := s.Push(t.Context(), pcm, true)
+				if err != nil || text == "" {
+					t.Fatalf("final text: %q, %v", text, err)
+				}
+				return d, text
+			}
+			serial, want := run(false)
+			batched, got := run(true)
+			if batched.attempts != 1 || serial.attempts != 1 || batched.prefilled == 0 || batched.prefilled > onset || !warm && batched.prefilled != onset {
+				t.Fatalf("unexpected prefix dispatch: attempted %d/%d times, prefilled %d of %d", serial.attempts, batched.attempts, batched.prefilled, onset)
+			}
+			if got != want || slices.Index(batched.generations, true) != onset || !slices.Equal(batched.generations, serial.generations) || !slices.EqualFunc(batched.inputs, serial.inputs, slices.Equal[[]float32]) {
+				t.Fatal("batching changed the prompt, generation positions, or transcript")
+			}
+		})
 	}
 }

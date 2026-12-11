@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -36,6 +37,7 @@ type VoxtralRealtimeSession struct {
 
 type voxtralFastDecoder interface {
 	Step(input []float32, pos int, generate bool) (int, error)
+	prefillPrefix(context.Context, []float32, int) (bool, error)
 	Close()
 }
 
@@ -96,6 +98,17 @@ func (s *VoxtralRealtimeSession) Push(ctx context.Context, pcm []float32, final 
 		return "", err
 	}
 	promptLen := 1 + voxtralLeftPadTokens + s.cfg.Time.DefaultNumDelayTokens
+	// Warming a new session produces most of the fixed prompt from silence.
+	// The position that predicts the first transcript token still runs as a step.
+	if s.pos == 0 && promptLen > 2 {
+		prefilled, err := prefillVoxtralKnownPrefix(ctx, s.fast, s.cfg, s.weights, s.bosID, embeds[:min(len(embeds), promptLen-1)])
+		if err != nil {
+			s.finished = true
+			return "", err
+		}
+		s.pos = prefilled
+		embeds = embeds[prefilled:]
+	}
 	for _, audio := range embeds {
 		token := s.prev
 		if s.pos == 0 {
@@ -128,6 +141,36 @@ func (s *VoxtralRealtimeSession) Push(ctx context.Context, pcm []float32, final 
 	}
 	s.finished = final
 	return strings.TrimSpace(s.text.String()), nil
+}
+
+// Prefill a fresh fast decoder with the known BOS/pad positions. Returning
+// zero means the caller should run its usual serial steps from position zero.
+func prefillVoxtralKnownPrefix(ctx context.Context, fast voxtralFastDecoder, cfg VoxtralRealtimeConfig, w VoxtralRealtimeWeights, bosID int, audio [][]float32) (int, error) {
+	count := len(audio)
+	if fast == nil || count < 2 || count >= 64 {
+		return 0, nil
+	}
+	dim := cfg.Decoder.HiddenSize
+	input := make([]float32, count*dim)
+	for pos, embed := range audio {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		token := cfg.StreamingPadTokenID
+		if pos == 0 {
+			token = bosID
+		}
+		row := input[pos*dim : (pos+1)*dim : (pos+1)*dim]
+		if err := embedVoxtralRealtimeTokenInto(cfg, w, token, &row); err != nil {
+			return 0, fmt.Errorf("prefill pos %d: embedding token %d: %w", pos, token, err)
+		}
+		addInPlace(row, embed)
+	}
+	ok, err := fast.prefillPrefix(ctx, input, count)
+	if err != nil || !ok {
+		return 0, err
+	}
+	return count, nil
 }
 
 func (s *VoxtralRealtimeSession) Close() error {

@@ -386,3 +386,31 @@ order. Closing the model was outside the timer.
 Both quantizations reproduced their existing 21.57-second offline
 transcripts byte for byte. The expansion test also compares every
 element of the parallel Q4_K and Q6_K output with serial row extraction.
+
+## Live session warmup with batched Metal prefill
+
+`NewSession` pushes the fixed left silence before accepting live audio.
+Metal batches the BOS and padding positions available during this warmup.
+The first position that can emit a transcript token still runs as a
+regular decoding step. CPU and unsupported Metal configurations retain the
+serial path.
+
+The M2 Max (32 GiB, eight workers) opened the local Voxtral Mini 4B Realtime
+checkpoint once per process. Four fresh processes per quantization ran in
+baseline, batched, batched, baseline order. Each process discarded one
+warmup session and timed five calls to `NewSession`, with `Close` and model
+opening outside the timer.
+
+| GGUF | Median session startup | Baseline range | Batched range |
+| --- | ---: | ---: | ---: |
+| Q4_K_M | 601.6 → 357.7 ms | 587.6–625.6 ms | 346.8–379.7 ms |
+| Q6_K | 628.8 → 365.9 ms | 619.2–658.4 ms | 340.5–448.6 ms |
+
+The last session in each process received the same 6.9-second [German
+FLEURS recording](https://huggingface.co/datasets/FluidInference/fleurs/resolve/main/de_de/de_de_0015.wav)
+in 100 ms chunks. Every interim snapshot and the final transcript matched
+byte for byte across builds for both quantizations. The startup times do
+not measure sustained streaming throughput. Whole-process peak RSS includes
+checkpoint opening and the final stream. Its medians were 5.38 → 5.44 GiB
+for Q4_K_M and 5.13 → 5.62 GiB for Q6_K, with varying file page residency
+between processes.
