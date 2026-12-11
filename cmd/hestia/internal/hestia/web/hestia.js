@@ -1,5 +1,7 @@
 'use strict';
 
+import {ListenAudio, canFollowWake, joinFrames, listenFrameMS, pcmBytesPerMS, wakeFollowupPCM} from './listen-audio.mjs';
+
 const form = document.getElementById('command');
 const textField = document.getElementById('text');
 const send = document.getElementById('send');
@@ -182,7 +184,7 @@ function finishPlayback(utterance) {
   if (playback !== utterance) return;
   playback = null;
   if (capture?.mode === 'listen') {
-    capture.cooldown = 2; // Discard audio from the speaker's tail.
+    capture.cooldown = 400 * pcmBytesPerMS; // Discard audio from the speaker's tail.
     setTracksEnabled(capture, true);
     micStatus.textContent = capture.waiting ? 'Prüfe Aktivierungswort…' : listeningStatus();
   }
@@ -195,9 +197,7 @@ function stopPlayback() {
   finishPlayback(utterance);
 }
 
-const silenceFrames = 3; // 200 ms per frame from the shared worklet.
-const maxListenFrames = 40;
-const maxManualBytes = 30 * 32000;
+const maxManualBytes = 30000 * pcmBytesPerMS;
 const pcmHeaders = {'Content-Type': 'application/octet-stream'};
 
 function listeningStatus() {
@@ -217,9 +217,10 @@ function updateCaptureButtons() {
 function clearUtterance(job) {
   job.frames = [];
   job.bytes = 0;
-  job.previous = null;
-  job.silence = 0;
-  job.overflowing = false;
+  job.listenAudio?.reset();
+  job.listenEpoch++;
+  job.pending = null;
+  job.wake = null;
 }
 
 function setTracksEnabled(job, enabled) {
@@ -258,7 +259,8 @@ function stopCapture(job, status) {
 
 async function startCapture(mode) {
   if (capture || !canRecord) return;
-  const job = {mode, aborter: new AbortController(), displaySeconds: 0, cooldown: 0};
+  const job = {mode, aborter: new AbortController(), displaySeconds: 0, cooldown: 0, listenEpoch: 0};
+  if (mode === 'listen') job.listenAudio = new ListenAudio();
   clearUtterance(job);
   capture = job;
   updateCaptureButtons();
@@ -287,7 +289,8 @@ async function startCapture(mode) {
       job.turnID = turn.ID;
     }
     job.source = job.context.createMediaStreamSource(job.media);
-    job.node = new AudioWorkletNode(job.context, 'voxtral-pcm');
+    const audioOptions = mode === 'listen' ? {processorOptions: {frameMS: listenFrameMS}} : undefined;
+    job.node = new AudioWorkletNode(job.context, 'voxtral-pcm', audioOptions);
     job.node.port.onmessage = ({data}) => {
       if (capture !== job) return;
       if (data === 'stopped') {
@@ -313,56 +316,32 @@ async function startCapture(mode) {
   }
 }
 
-function speechLike(pcm) {
-  const view = new DataView(pcm);
-  let sum = 0;
-  let count = 0;
-  for (let i = 0; i + 1 < view.byteLength; i += 8) {
-    const sample = view.getInt16(i, true);
-    sum += sample * sample;
-    count++;
-  }
-  // RMS amplitude is only a local prefilter. The recognition model checks the word.
-  return count > 0 && sum / count >= 400 * 400;
-}
-
 function receiveListenFrame(job, frame) {
-  if (job.waiting || playback) return;
+  if (playback) return;
   if (job.cooldown > 0) {
-    job.cooldown--;
+    job.cooldown -= frame.byteLength;
     return;
   }
-  const voiced = speechLike(frame);
-  if (job.overflowing) {
-    job.silence = voiced ? 0 : job.silence + 1;
-    if (job.silence >= silenceFrames) {
-      clearUtterance(job);
-      micStatus.textContent = listeningStatus();
-    }
-    return;
+  const candidate = job.listenAudio.push(frame);
+  if (job.wake && !canFollowWake(job.wake, candidate?.start ?? job.listenAudio.candidateStart)) {
+    job.wake = null;
+    micStatus.textContent = listeningStatus();
   }
-  if (!job.frames.length) {
-    if (!voiced) {
-      job.previous = frame;
-      return;
-    }
-    if (job.previous) job.frames.push(job.previous);
-    job.previous = null;
-  }
-  job.frames.push(frame);
-  job.silence = voiced ? 0 : job.silence + 1;
-  if (job.silence >= silenceFrames) {
-    const pcm = joinFrames(job.frames, job.frames.reduce((bytes, frame) => bytes + frame.byteLength, 0));
-    clearUtterance(job);
-    void checkListenWord(job, pcm);
-  } else if (job.frames.length >= maxListenFrames) {
-    clearUtterance(job);
-    job.overflowing = true;
+  if (candidate?.kind === 'tooLong') {
+    job.wake = null;
     micStatus.textContent = 'Zu lange Aufnahme. Bitte kurz pausieren und den Auftrag erneut sagen.';
+  } else if (candidate?.kind === 'ready') {
+    micStatus.textContent = job.waiting ? 'Prüfe Aktivierungswort…' : listeningStatus();
+  } else if (candidate?.kind === 'clip') {
+    if (job.waiting) job.pending ??= candidate;
+    else void checkListenWord(job, candidate);
   }
 }
 
-async function checkListenWord(job, pcm) {
+async function checkListenWord(job, candidate) {
+  const epoch = job.listenEpoch;
+  const pcm = wakeFollowupPCM(job.wake, candidate);
+  job.wake = null;
   job.waiting = true;
   micStatus.textContent = 'Prüfe Aktivierungswort…';
   try {
@@ -371,15 +350,22 @@ async function checkListenWord(job, pcm) {
     });
     if (capture !== job) return;
     if (outcome.matched && outcome.turn) showTurn(outcome.turn);
-    else if (outcome.matched) micStatus.textContent = 'Bitte Aktivierungswort und Auftrag zusammen sagen.';
+    else if (outcome.matched && pcm === candidate.pcm && !playback && epoch === job.listenEpoch &&
+        canFollowWake(candidate, job.pending?.start ?? job.listenAudio.candidateStart)) {
+      job.wake = candidate;
+      micStatus.textContent = 'Aktivierungswort erkannt. Sag jetzt den Auftrag.';
+    }
   } catch (error) {
     if (capture !== job) return;
     if (error.status === 409) micStatus.textContent = 'Belegt. Bitte gleich erneut sprechen.';
     else stopCapture(job, error.message);
   } finally {
     job.waiting = false;
-    if (capture === job && micStatus.textContent === 'Prüfe Aktivierungswort…') {
-      micStatus.textContent = listeningStatus();
+    if (capture === job && !playback) {
+      const next = job.pending;
+      job.pending = null;
+      if (next) void checkListenWord(job, next);
+      else if (micStatus.textContent === 'Prüfe Aktivierungswort…') micStatus.textContent = listeningStatus();
     }
   }
 }
@@ -395,16 +381,6 @@ function receiveManualFrame(job, frame) {
     job.displaySeconds = seconds;
     micStatus.textContent = `Nehme auf… (${seconds} s)`;
   }
-}
-
-function joinFrames(frames, bytes) {
-  const pcm = new Uint8Array(bytes);
-  let offset = 0;
-  for (const frame of frames) {
-    pcm.set(new Uint8Array(frame), offset);
-    offset += frame.byteLength;
-  }
-  return pcm;
 }
 
 function stopManual(job) {
@@ -472,7 +448,7 @@ requestJSON('/api/capabilities').then(result => {
   else if (!canRecord) micStatus.textContent = 'Dieser Browser unterstützt hier keine Mikrofonaufnahme.';
   else micStatus.textContent = 'Mikrofon aus.';
   if (result.listen_word && result.speech_enabled && canRecord) {
-    listenHelp.textContent = `Sage „${result.listen_word}, …“ und deinen Auftrag in einem Satz. Das Mikrofon bleibt bei sichtbarer Seite an. Kandidaten werden auf dem Hestia-Server geprüft.`;
+    listenHelp.textContent = `Sage „${result.listen_word}“ und deinen Auftrag. Du kannst dazwischen bis zu drei Sekunden pausieren. Bei sichtbarer Seite bleibt das Mikrofon aktiv. Hestia prüft die Sprachabschnitte lokal.`;
     listenHelp.hidden = false;
   }
   const hints = [];

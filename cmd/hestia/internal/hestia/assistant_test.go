@@ -25,7 +25,7 @@ func TestListenEndpointOnlyActsOnLeadingWakePhrase(t *testing.T) {
 		"Ich sage Hallo Computer, schalte die Stehlampe im Wohnzimmer ein.",
 		"Hallo Computerchen, schalte die Stehlampe im Wohnzimmer ein.",
 		"Hallo Computer!",
-		"HALLO COMPUTER, dimme die Stehlampe im Wohnzimmer auf 30 Prozent.",
+		"HALLO COMPUTER. Dimme die Stehlampe im Wohnzimmer auf 30 Prozent.",
 	}
 	app.Speech = &SpeechHost{backend: SpeechPhonon, transcribe: func(_ context.Context, pcm []byte) (string, error) {
 		return transcripts[pcm[0]], nil
@@ -54,6 +54,14 @@ func TestListenEndpointOnlyActsOnLeadingWakePhrase(t *testing.T) {
 	handler.ServeHTTP(w, localRequest(http.MethodPost, path, make([]byte, 8*16000*2+2)))
 	if w.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized listen returned %d", w.Code)
+	}
+}
+
+func TestListenModuleIsServedAsJavaScript(t *testing.T) {
+	w := httptest.NewRecorder()
+	NewHandler(testApp(t)).ServeHTTP(w, localRequest(http.MethodGet, "/listen-audio.mjs", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Content-Type"), "javascript") {
+		t.Fatalf("listen module returned %d with %q", w.Code, w.Header().Get("Content-Type"))
 	}
 }
 

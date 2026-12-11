@@ -23,7 +23,8 @@ jobs:
           node --check server/web_ui/vision.js
           node --check cmd/csv-workbench/web/app.js
           node --check cmd/gopherllm-wasm/demo/app.js
-          node --test server/web_ui/*test.cjs cmd/csv-workbench/frontend.test.cjs cmd/gopherllm-wasm/demo/app.test.cjs
+          node --check cmd/hestia/internal/hestia/web/hestia.js
+          node --test server/web_ui/*test.cjs cmd/csv-workbench/frontend.test.cjs cmd/gopherllm-wasm/demo/app.test.cjs cmd/hestia/frontend.test.cjs
 
   test:
     name: Test (${{ matrix.os }})

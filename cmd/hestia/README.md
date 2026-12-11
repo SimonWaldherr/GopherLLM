@@ -60,9 +60,17 @@ Klicke **Aufnehmen** für einen einzelnen Befehl oder **Zuhören aktivieren**
 für den Aktivierungsmodus. Bei einer manuellen Aufnahme zeigt der Browser
 die Dauer an und sendet den Clip erst mit **Aufnahme abschließen**. Mit
 **Abbrechen** kannst du die Aufnahme verwerfen. Sage im Aktivierungsmodus
-das Wort und den Befehl in einem Satz,
-etwa „Computer, schalte die Stehlampe im Wohnzimmer ein“. Ändere das Wort
-über `-listen-word "Hallo Nova"` oder `listen_word` in der Konfiguration.
+etwa „Computer, schalte die Stehlampe im Wohnzimmer ein“. Der Befehl kann
+auch nach einer Pause von bis zu drei Sekunden beginnen. In diesem Fall
+prüft das lokale Sprachmodell das Aktivierungswort zusammen mit dem Befehl
+erneut. Beide Aufnahmen dürfen zusammen höchstens acht Sekunden dauern,
+einschließlich Vorlauf und Stille am Ende.
+
+Das Aktivierungswort muss am Satzanfang stehen. „Computer-Spiel“ löst
+„Computer“ nicht aus. Bei mehrteiligen Ausdrücken ist ein Komma zwischen
+den Wörtern erlaubt, ein Satzende unterbricht die Erkennung.
+
+Ändere das Wort über `-listen-word "Hallo Nova"` oder `listen_word` in der Konfiguration.
 Ein leerer Wert deaktiviert den Aktivierungsmodus. Die Erkennung hängt vom
 Sprachmodell, der Aussprache und dem Mikrofon ab. Beim Tabwechsel stoppt
 das Zuhören. Die optionale Sprachausgabe nutzt eine als lokal gemeldete
@@ -142,9 +150,10 @@ Assistant. [Home Assistant REST API](https://contributors.home-assistant.io/core
 - Die Weboberfläche und API sind nur über Loopback erreichbar. Die API
   akzeptiert gleichursprüngliche Browserzugriffe und lokale Clients. Sie
   vertraut den Benutzern und Programmen mit Zugriff auf den Rechner.
-- Das Mikrofon ist standardmäßig aus. Der Browser erkennt Sprechpausen und
-  sendet kurze Sprachabschnitte an den lokalen Hestia-Prozess. Das gewählte
-  lokale Sprachmodell prüft das Aktivierungswort. Hestia verarbeitet
+- Das Mikrofon ist standardmäßig aus. Der Browser passt den Pegelfilter an
+  das Hintergrundgeräusch an und hält einen kurzen Vorlauf für den Wortanfang.
+  Nach einer Sprechpause sendet er den Abschnitt an den lokalen Hestia-Prozess.
+  Das lokale Sprachmodell prüft das Aktivierungswort. Hestia verarbeitet
   Rohaufnahmen im Arbeitsspeicher und legt dafür keine Dateien an.
 - Der Befehlsverlauf liegt standardmäßig im RAM. Mit
   `"persist_history": true` wird der Verlauf einschließlich Befehlstext in

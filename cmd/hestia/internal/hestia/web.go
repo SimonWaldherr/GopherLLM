@@ -5,7 +5,7 @@ import (
 	"io/fs"
 )
 
-//go:embed web/index.html web/hestia.css web/hestia.js
+//go:embed web/index.html web/hestia.css web/hestia.js web/listen-audio.mjs
 var webEmbed embed.FS
 
 // webFS is rooted at web/ (not the embed.FS's own root, which still

@@ -206,7 +206,7 @@
     function stopLiveCapture(job) {
       if (!job) return;
       clearTimeout(job.stopTimer);
-      if (job.node) { job.node.disconnect(); job.node.port.onmessage = null; }
+      if (job.node) { job.node.disconnect(); job.node.port.onmessage = null; job.node.port.close(); }
       if (job.source) job.source.disconnect();
       if (job.context) job.context.close().catch(() => {});
       if (job.media) job.media.getTracks().forEach(track => track.stop());
@@ -235,9 +235,17 @@
           // already queued PCM together, without waiting for a larger block.
           let bytes = 0, count = 0;
           while (count < job.queue.length && bytes + job.queue[count].byteLength <= 64000) bytes += job.queue[count++].byteLength;
-          const body = new ArrayBuffer(bytes), view = new Uint8Array(body);
-          let offset = 0;
-          for (const block of job.queue.splice(0, count)) { view.set(new Uint8Array(block), offset); offset += block.byteLength; }
+          const blocks = job.queue.splice(0, count);
+          let body = blocks[0] || new ArrayBuffer(0);
+          if (blocks.length > 1) {
+            body = new ArrayBuffer(bytes);
+            const view = new Uint8Array(body);
+            let offset = 0;
+            for (const block of blocks) {
+              view.set(new Uint8Array(block), offset);
+              offset += block.byteLength;
+            }
+          }
           job.queuedBytes -= body.byteLength;
           const final = job.final && !job.queue.length;
           const response = await options.fetch("/v1/audio/realtime/sessions/" + encodeURIComponent(job.id) + (final ? "?final=1" : ""), {
@@ -301,7 +309,7 @@
         const session = await response.json(); job.id = session.id;
         if (job !== liveSession) { releaseLive(job); return; }
         job.source = job.context.createMediaStreamSource(job.media);
-        job.node = new global.AudioWorkletNode(job.context, "voxtral-pcm");
+        job.node = new global.AudioWorkletNode(job.context, "voxtral-pcm", {processorOptions:{frameMS:session.chunk_ms}});
         job.node.port.onmessage = event => {
           if (job !== liveSession) return;
           if (event.data === "stopped") {

@@ -1,11 +1,18 @@
 /* Microphone PCM capture runs on the audio thread. Preserve resampling phase
    across render quanta, including non-integer rates such as 44.1 kHz. */
+const PCM_RATE = 16000;
+const DEFAULT_FRAME_MS = 200;
+
 class VoxtralPCMProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.ratio = sampleRate / 16000;
+    const frameMS = options?.processorOptions?.frameMS;
+    const duration = Number.isInteger(frameMS) && frameMS >= 20 && frameMS <= DEFAULT_FRAME_MS
+      ? frameMS : DEFAULT_FRAME_MS;
+    this.frameSamples = PCM_RATE * duration / 1000;
+    this.ratio = sampleRate / PCM_RATE;
     this.weight = 0; this.sum = 0;
-    this.buffer = new ArrayBuffer(6400); this.view = new DataView(this.buffer); this.count = 0;
+    this.buffer = new ArrayBuffer(this.frameSamples * 2); this.view = new DataView(this.buffer); this.count = 0;
     this.stopped = false;
     // A silent or near-silent capture (wrong input device, muted mic,
     // aggressive browser noise suppression) correctly transcribes to
@@ -14,9 +21,12 @@ class VoxtralPCMProcessor extends AudioWorkletProcessor {
     // failure mode is visible instead of just "no text ever appears".
     this.peak = 0; this.levelSamples = 0;
     this.port.onmessage = event => {
-      if (event.data === "stop") {
+      if (event.data === "stop" && !this.stopped) {
         this.stopped = true;
-        if (this.count) this.port.postMessage(this.buffer.slice(0, this.count * 2));
+        if (this.count) {
+          const tail = this.buffer.slice(0, this.count * 2);
+          this.port.postMessage(tail, [tail]);
+        }
         this.port.postMessage("stopped");
       }
     };
@@ -41,9 +51,9 @@ class VoxtralPCMProcessor extends AudioWorkletProcessor {
           }
           this.view.setInt16(this.count++ * 2, Math.round(sample * (sample < 0 ? 32768 : 32767)), true);
           this.weight = 0; this.sum = 0;
-          if (this.count === 3200) {
+          if (this.count === this.frameSamples) {
             this.port.postMessage(this.buffer, [this.buffer]);
-            this.buffer = new ArrayBuffer(6400); this.view = new DataView(this.buffer); this.count = 0;
+            this.buffer = new ArrayBuffer(this.frameSamples * 2); this.view = new DataView(this.buffer); this.count = 0;
           }
         }
       }

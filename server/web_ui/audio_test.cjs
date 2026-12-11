@@ -46,8 +46,8 @@ function liveHarness(fetch) {
     createMediaStreamSource() { return {connect(){},disconnect(){}}; }
   };
   h.context.AudioWorkletNode = class {
-    port = {onmessage:null,postMessage:message=>{this.command=message;}};
-    constructor() { h.nodes.push(this); }
+    port = {onmessage:null,postMessage:message=>{this.command=message;},close:()=>{this.closed=true;}};
+    constructor(context, name, options) { this.options = options; h.nodes.push(this); }
     connect() {} disconnect() {}
     emit(data) { this.port.onmessage?.({data}); }
   };
@@ -58,13 +58,16 @@ test('live stop drains an in-flight request and partial PCM before finalizing',a
   let resolveChunk; const requests=[];
   const h=liveHarness(async(url,opts)=>{
     if(url==='/models/audio')return {ok:true,json:async()=>({models:[{id:'v'}]})};
-    if(url==='/v1/audio/realtime/sessions')return {ok:true,json:async()=>({id:'session'})};
+    if(url==='/v1/audio/realtime/sessions')return {ok:true,json:async()=>({id:'session',chunk_ms:100})};
     requests.push({url,opts});
     if(requests.length===1)return new Promise(resolve=>{resolveChunk=resolve;});
     return {ok:true,json:async()=>({text:'Hello world'})};
   });
   h.elements.audioToggle.click();await settle();await h.elements.audioLive.click();
-  const node=h.nodes[0];node.emit(new ArrayBuffer(6400));
+  const node=h.nodes[0];
+  assert.equal(node.options.processorOptions.frameMS,100);
+  const first=new ArrayBuffer(3200);node.emit(first);
+  assert.equal(requests[0].opts.body,first);
   h.elements.audioLive.click();assert.equal(node.command,'stop');
   node.emit(Uint8Array.from([1,2,3,4]).buffer);node.emit(Uint8Array.from([5,6]).buffer);node.emit('stopped');
   assert.equal(requests.length,1);
@@ -72,7 +75,7 @@ test('live stop drains an in-flight request and partial PCM before finalizing',a
   assert.equal(requests[1].url,'/v1/audio/realtime/sessions/session?final=1');
   assert.deepEqual(Array.from(new Uint8Array(requests[1].opts.body)),[1,2,3,4,5,6]);
   assert.equal(h.elements.audioResult.value,'Hello world');
-  assert.equal(h.stopped,1);assert.equal(h.elements.audioCancel.hidden,true);
+  assert.equal(h.stopped,1);assert.equal(node.closed,true);assert.equal(h.elements.audioCancel.hidden,true);
 });
 
 test('live stop with an empty worklet buffer still flushes decoder delay',async()=>{
