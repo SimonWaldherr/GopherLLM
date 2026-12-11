@@ -521,7 +521,7 @@ static bool gllm_qwen4_graph_stats(void* handle, GLLMQwen4GraphStats* out) {
 
 static bool gllm_qwen4_graph_project(id<MTLComputeCommandEncoder> e, const GLLMQwen4GraphLayer* l,
         uint32_t index, id<MTLBuffer> input) {
-    return gllm_ig_project(e, l->matrix[index], l->type[index], input);
+    return gllm_qwen4_project(e, l->matrix[index], l->type[index], input);
 }
 
 static bool gllm_qwen4_graph_attention(id<MTLComputeCommandEncoder> e, GLLMQwen4Graph* g,
@@ -626,11 +626,20 @@ static bool gllm_qwen4_graph_encode(id<MTLComputeCommandEncoder> e, GLLMQwen4Gra
     if (!gllm_qwen4_hc_encode_mix(e, &g->hc, g->residual, g->gamma, 0,
         g->head_down, g->head_up, g->head_down_type, g->head_up_type, g->normalized, g->mixed)) return false;
     bool projected = g->output_type == 14 && gllm_qwen4_encode_head(e, g->output, g->mixed, g->output->out);
-    if (!projected && !gllm_ig_project(e, g->output, g->output_type, g->mixed)) return false;
+    if (!projected && !gllm_qwen4_project(e, g->output, g->output_type, g->mixed)) return false;
     if (select) {
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        gllm_metal_encode_argmax_recent_to(e, g->output, g->output->out, 0, g->argmax, 0,
-            g->recent, 0, recent_count, penalty);
+        // Attention scores are dead after the last layer. Reuse that private
+        // buffer for one winner per 4096 vocabulary entries.
+        uint32_t rows = g->output->rows;
+        if (gllm_qwen4_dense_available && rows >= 16384 &&
+            [g->scores length] >= ((rows + 4095) / 4096) * sizeof(GLLMArgmaxResult)) {
+            gllm_parallel_argmax(e, g->output->out, g->scores, g->argmax, g->recent,
+                rows, recent_count, penalty, true);
+        } else {
+            gllm_metal_encode_argmax_recent_to(e, g->output, g->output->out, 0, g->argmax, 0,
+                g->recent, 0, recent_count, penalty);
+        }
     }
     return true;
 }

@@ -585,3 +585,39 @@ GOPHERLLM_QWEN4_PLE_CACHE_MIB=8 GOPHERLLM_KV_F16=0 \
 
 For comparison with the fixed-input test, use 32 decode forwards for
 a request that emits 33 tokens. Its first token comes from prefill.
+
+### Single-token Metal projections
+
+The resident graph shares each Q4_K or Q6_K block across eight SIMD
+lanes in the residual mixer, attention and shared expert projections.
+The dedicated Q6_K vocabulary kernel still handles the 2,048-wide head.
+Greedy selection reduces groups of 4,096 logits in parallel, reusing
+the attention score buffer for the winners. Ties favor the lowest ID.
+The new matrix projections group FP32 additions differently, so individual
+logits can differ from the earlier graph.
+
+On the 32 GiB M2 Max with Qwen4-35B-A3B Q4_K_M, the two builds each
+ran one warm-up and six timed repetitions. Median warm decode throughput
+rose from **31.21 to 36.90 steps/s** (+18.2%). All 49 greedy predictions
+matched, including the first prediction from prefill. The median GPU time
+for the combined 16 prompt and 48 decode steps fell from 1,652 to 1,334 ms.
+Background CPU load varied. The first prefill including residency took
+19.0 s and 25.6 s respectively, so this mode is most useful for repeated
+requests in the same process.
+
+To reproduce the workload, set `model` to the GGUF path and run
+
+```sh
+ids=$(mktemp)
+seq 2000 2063 > "$ids"
+GOPHERLLM_COMPARE_IDS="$ids" GOPHERLLM_COMPARE_MODEL="$model" \
+GOPHERLLM_COMPARE_PROMPT=16 GOPHERLLM_COMPARE_DECODE=48 GOPHERLLM_COMPARE_CONTEXT=64 \
+GOPHERLLM_COMPARE_THREADS=8 GOPHERLLM_COMPARE_RUNS=7 GOPHERLLM_COMPARE_KV_FORMAT=f32 \
+GOPHERLLM_COMPARE_METAL=1 GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_KV_F16=0 \
+GOPHERLLM_QWEN4_RESIDENT=1 GOPHERLLM_QWEN4_GPU_PREFILL=1 GOPHERLLM_QWEN4_PLE_CACHE_MIB=8 \
+  go test -tags metal ./internal/engine -run '^TestDecoderComparison$' -count=1 -v
+rm -f "$ids"
+```
+
+Divide 48 billion by the median `decode_ns` for repetitions 1 through 6.
+The `qwen4_resident_decode_tokens` field should be 48 in every sample.

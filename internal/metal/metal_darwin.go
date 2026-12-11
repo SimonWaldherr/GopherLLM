@@ -1546,13 +1546,13 @@ static void gllm_metal_release_weight(void* handle) {
 #include "qwen4_ple.h"
 #include "inkling_attention.h"
 #include "inkling_graph.h"
+#include "decode.h"
 #include "qwen4_delta.h"
 #include "qwen4_hc.h"
 #include "qwen4_head.h"
 #include "qwen4_qsa.h"
 #include "qwen4_graph.h"
 #include "qwen4_prefill.h"
-#include "decode.h"
 #include "geglu.h"
 
 static bool gllm_qwen4_residency_available(void) {

@@ -12,6 +12,7 @@ static id<MTLComputePipelineState> gllm_qwen4_hc_mix_pipe;
 static id<MTLComputePipelineState> gllm_qwen4_hc_scatter_pipe;
 static id<MTLComputePipelineState> gllm_qwen4_hc_q4_mix_pipe;
 static id<MTLComputePipelineState> gllm_qwen4_hc_q6_mix_pipe;
+static bool gllm_qwen4_dense_available;
 
 static bool gllm_qwen4_hc_init(const char* source) {
     if (!gllm_metal_init() || source == NULL) return false;
@@ -56,6 +57,7 @@ static bool gllm_qwen4_hc_init(const char* source) {
             gllm_qwen4_hc_scatter_pipe = compiled[3];
             gllm_qwen4_hc_q6_mix_pipe = compiled[4];
             gllm_qwen4_hc_q4_mix_pipe = compiled[5];
+            gllm_qwen4_dense_available = gllm_decode_init();
         }
     });
     return gllm_qwen4_hc_norm_pipe != nil;
@@ -71,6 +73,19 @@ static bool gllm_qwen4_hc_weight(const GLLMMetalWeight* w, uint32_t type, uint32
     }
 }
 
+// For single-token projections, let eight lanes share a K-quant block.
+// Retain the general projection for other formats and unaligned views.
+static bool gllm_qwen4_project(id<MTLComputeCommandEncoder> e, GLLMMetalWeight* w,
+        uint32_t type, id<MTLBuffer> input) {
+    if (gllm_qwen4_dense_available && (type == 12 || type == 14) && !(w->weight_offset & 3)) {
+        uint32_t quant = type == 12 ? 4 : 6;
+        gllm_decode_quantized_with_pipe(e, w, quant, input, w->out, 4,
+            gllm_decode_matvec_pipe(w, quant, true, gllm_dec_q4_words[0] != nil));
+        return true;
+    }
+    return gllm_ig_project(e, w, type, input);
+}
+
 static bool gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
         const GLLMQwen4HCShape* p, id<MTLBuffer> residual, id<MTLBuffer> gamma, NSUInteger gamma_offset,
         GLLMMetalWeight* down, GLLMMetalWeight* up, uint32_t down_type, uint32_t up_type,
@@ -84,7 +99,7 @@ static bool gllm_qwen4_hc_encode_mix(id<MTLComputeCommandEncoder> enc,
     [enc dispatchThreadgroups:MTLSizeMake(p->streams, 1, 1) threadsPerThreadgroup:threads];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-    if (!gllm_ig_project(enc, down, down_type, normalized)) return false;
+    if (!gllm_qwen4_project(enc, down, down_type, normalized)) return false;
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
     [enc setComputePipelineState:gllm_qwen4_hc_silu_pipe];

@@ -91,16 +91,21 @@ func TestQwen4MetalHC(t *testing.T) {
 		name     string
 		down, up GGMLType
 		inject   bool
+		dim      int
 	}{
 		{name: "Q8 down and Q6 up", down: GGMLTypeQ8_0, up: GGMLTypeQ6_K, inject: true},
 		{name: "Q8 mixer", down: GGMLTypeQ8_0, up: GGMLTypeQ8_0},
 		{name: "Q4 attention and FFN", down: GGMLTypeQ4_K, up: GGMLTypeQ4_K, inject: true},
 		{name: "Q4 output mixer", down: GGMLTypeQ4_K, up: GGMLTypeQ4_K},
 		{name: "Q6 down and Q4 up", down: GGMLTypeQ6_K, up: GGMLTypeQ4_K, inject: true},
+		// At model width each SIMD group visits 32 K-quant blocks per row.
+		{name: "Q4 full width", down: GGMLTypeQ4_K, up: GGMLTypeQ4_K, inject: true, dim: 2048},
+		{name: "Q6 full width", down: GGMLTypeQ6_K, up: GGMLTypeQ4_K, inject: true, dim: 2048},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			const dim, streams, rank = 128, 4, 256
+			const streams, rank = 4, 256
+			dim := max(tc.dim, 128)
 			cpu, metal, input, update := qwen4HCMetalFixture(t, dim, tc.down, tc.up, tc.inject)
 			s := qwen4Scratch{residual: slices.Clone(input)}
 			qwen4HCMix(&cpu, Config{Dim: dim, RMSNormEps: 1e-6}, streams, rank, &s)
