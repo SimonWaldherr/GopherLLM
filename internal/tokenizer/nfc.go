@@ -52,6 +52,9 @@ func normalizeNFC(s string) string {
 	return normalizeUnicode(s, false)
 }
 
+// NormalizeNFC returns the canonical composed form of s.
+func NormalizeNFC(s string) string { return normalizeNFC(s) }
+
 func normalizeNFKC(s string) string {
 	return normalizeUnicode(s, true)
 }
