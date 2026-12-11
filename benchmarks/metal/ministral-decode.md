@@ -721,3 +721,37 @@ vocabulary projection. All materialized logits matched bitwise.
 | --- | ---: | ---: |
 | Ministral 3B Instruct | 31.13 → 31.60 | +1.77% |
 | Ministral 14B Reasoning | 10.60 → 10.80 | +1.32% |
+
+## ARM64 Q4_K and Q6_K row reductions
+
+The Q4_K decoder unpacks the eight scales and minima in parallel and
+combines the integer dot products four at a time. Both row kernels now
+broadcast the scalar FMA operand into a fresh vector, avoiding a dependency
+on the previous temporary. FP32 terms still accumulate in the original order.
+
+On M2 Max, prefill reuses a tile of 16 weight rows across tokens for
+3,072- and 5,120-column Q4_K inputs. Other widths keep the four-token
+kernel. The NEON dequantizers share the scale and weight unpacking code
+with the row kernels. Run `TestKQuantDequantARM64BitExact` to compare
+both formats with their scalar implementations.
+
+On a 32 GiB M2 Max, a paired test alternated the old and new row kernels
+at each of 64 decode positions after a 16-token prefix. Both used the same
+mapped Q4_K_M weights, eight CPU threads, Q8 activations and FP32 KV.
+All 131,072 logits matched bitwise at every position on both checkpoints.
+The table gives the reciprocals of the median step times and the median
+of the 64 per-position speed ratios. Background load affected both runs.
+
+| Model | Host load | Before → after, CPU steps/s | Median paired gain | Faster positions |
+| --- | --- | ---: | ---: | ---: |
+| Ministral 3B Instruct | Higher | 8.71 → 9.29 | +3.34% | 40/64 |
+| Ministral 3B Instruct | Lower | 21.72 → 24.51 | +15.32% | 56/64 |
+| Ministral 14B Reasoning | Higher | 2.75 → 2.80 | +3.19% | 38/64 |
+| Ministral 14B Reasoning | Lower | 7.38 → 8.68 | +16.57% | 51/64 |
+
+For isolated kernel timings and bitwise checks on ARM64, run
+
+```sh
+go test ./internal/engine -run '^Test(Q4KDecodeBitExact|Q4KBatch4MatchesSingleToken|Q6KDecodeMatchesBlock)$' \
+  -bench '^Benchmark(Q4KRowDecode|Q6KDecodeRow)$' -benchmem
+```

@@ -180,6 +180,33 @@ func TestAttentionExpWeightsNEONBitExact(t *testing.T) {
 	}
 }
 
+func TestWeightedVSumWithSinkNEONBitExact(t *testing.T) {
+	old := bulkAttentionScoreMode
+	t.Cleanup(func() { bulkAttentionScoreMode = old })
+	const dim, stride, start = 128, 1024, 3
+	rng := rand.New(rand.NewSource(62048))
+	values := randomVec(rng, (start+131)*stride)
+	for _, tc := range []struct {
+		rows          int
+		softcap, sink float32
+		hasSink       bool
+	}{
+		{128, 0, 0, false}, {129, 0, -2, true},
+		{130, 1.5, 0, false}, {131, 1.5, 3, true},
+	} {
+		want, wantOut := randomVec(rng, tc.rows), randomVec(rng, dim)
+		got, gotOut := slices.Clone(want), slices.Clone(wantOut)
+		bulkAttentionScoreMode = "0"
+		weightedVSumWithSink(want, values, stride, dim, start, tc.softcap, tc.sink, tc.hasSink, wantOut)
+		bulkAttentionScoreMode = "1"
+		weightedVSumWithSink(got, values, stride, dim, start, tc.softcap, tc.sink, tc.hasSink, gotOut)
+		sameBits := func(a, b float32) bool { return math.Float32bits(a) == math.Float32bits(b) }
+		if !slices.EqualFunc(got, want, sameBits) || !slices.EqualFunc(gotOut, wantOut, sameBits) {
+			t.Fatalf("rows=%d: NEON changed softmax weights or weighted values", tc.rows)
+		}
+	}
+}
+
 func BenchmarkAttentionExpWeightsNEON(b *testing.B) {
 	old := bulkAttentionScoreMode
 	bulkAttentionScoreMode = "1"

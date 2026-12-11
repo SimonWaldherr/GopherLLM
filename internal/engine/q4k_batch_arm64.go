@@ -2,7 +2,11 @@
 
 package engine
 
-import "math"
+import (
+	"math"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/cpuinfo"
+)
 
 //go:noescape
 func q4kQ8Dots8x4Asm(q *byte, q8 *int8, stride int, out *int32)
@@ -11,6 +15,7 @@ func q4kQ8Dots8x4Asm(q *byte, q8 *int8, stride int, out *int32)
 func q4kRows4Asm(row *byte, q8 *int8, scales, sums, lut *float32, cols, blocks int, out *float32)
 
 var q4kBatchAsmOK = hasDotProd && validateQ4KBatchAsm() && validateQ4KRows4Asm()
+var q4kTiledPrefill = cpuinfo.HostCPUBrand() == "Apple M2 Max"
 
 func validateQ4KBatchAsm() bool {
 	q := q8kSelfCheckBytes(128, 7, 0)
@@ -33,15 +38,25 @@ func validateQ4KBatchAsm() bool {
 	return q8kSelfCheck("Q4_K batch4", got[:], want[:])
 }
 
-// Ministral's Q4_K attention and FFN projections dominate prompt prefill.
-// Unpack each block once for four positions without changing quantization or
-// float accumulation order. Incomplete groups retain the single-token kernel.
+// Most projections share the unpack across four positions. For Ministral's
+// model-width inputs on M2 Max the full-row kernel is faster when a small
+// tile of weights stays hot across tokens. Wider down projections still
+// benefit from the four-token kernel.
 func batchQ4KRows4(w Weight, outs [][]float32, q8 []int8, scales, sums []float32, start, end int) bool {
 	if !q4kBatchAsmOK || !q4kDotAsmOK || w.Type != GGMLTypeQ4_K || len(outs) < 4 {
 		return false
 	}
 	cols, blocks := w.Cols, w.Cols/256
 	rowBytes := blocks * 144
+	if q4kTiledPrefill && q4kDecodeAsmOK && (cols == 3072 || cols == 5120) {
+		for tile := start; tile < end; tile += 16 {
+			last := min(tile+16, end)
+			for token, out := range outs {
+				dotQ4KRowsQ8(w.Raw, q8[token*cols:], scales[token*blocks:], sums[token*blocks*8:], cols, rowBytes, tile, last, out)
+			}
+		}
+		return true
+	}
 	for row := start; row < end; row++ {
 		weights := w.Raw[row*rowBytes : (row+1)*rowBytes]
 		token := 0

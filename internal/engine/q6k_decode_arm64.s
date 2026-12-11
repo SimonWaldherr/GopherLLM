@@ -1,38 +1,20 @@
 //go:build arm64
 #include "textflag.h"
+#include "kquant_arm64.h"
 #define SDOT(D,N,M) WORD $(0x4E809400 | ((M)<<16) | ((N)<<5) | (D))
-#define FMLAS_LANE(D,N,M,L) WORD $(0x5F801000 | ((M)<<16) | ((N)<<5) | (D) | (((L)&1)<<21) | (((L)&2)<<10))
 
 // Q6_K x Q8_K: keep the unpack, signed scales, offset and row sum in
 // registers. The scalar FMAs follow q6kDotQ8KRowBlock exactly.
-// Move the high plane directly into bits 4..5 before masking, avoiding
-// separate field extraction and left shifts for each of the four groups.
-#define ROWQ6LO(Vql, Vqh, SHIFT) \
-	VAND V20.B16, Vql.B16, V16.B16 \
-	VSHL $SHIFT, Vqh.B16, V17.B16 \
-	VAND V21.B16, V17.B16, V17.B16 \
-	VORR V17.B16, V16.B16, V16.B16
-
-#define ROWQ6HI(Vql, Vqh) \
-	VUSHR $4, Vql.B16, V16.B16 \
-	VAND V21.B16, Vqh.B16, V17.B16 \
-	VORR V17.B16, V16.B16, V16.B16
-
-#define ROWQ6HILAST(Vql, Vqh) \
-	VUSHR $4, Vql.B16, V16.B16 \
-	VUSHR $2, Vqh.B16, V17.B16 \
-	VAND V21.B16, V17.B16, V17.B16 \
-	VORR V17.B16, V16.B16, V16.B16
-
 // Pack four exact integer dots per vector; apply signed scales together.
 #define ROWQ6EMIT(ACT, D, DST) \
 	VEOR DST.B16, DST.B16, DST.B16 \
 	SDOT(D, 16, ACT)
 
 // Scalar FMLA reads the sum from a SIMD lane, keeping the offset's original
-// scale-index FMA order. Only nonzero scale lanes need to move to lane zero.
+// scale-index FMA order. VDUP overwrites the entire temporary, avoiding a
+// dependency on the previous lane move while keeping lane zero identical.
 #define OFFSET(SCALES, SUMS, LANE) \
-	VMOV SCALES.S[LANE], V27.S[0] \
+	VDUP SCALES.S[LANE], V27.S4 \
 	FMLAS_LANE(26, 27, SUMS, LANE)
 
 // func q6kRowDecodeAsm(row *byte, q8 *int8, scales, sums, lut *float32, blocks int) float32

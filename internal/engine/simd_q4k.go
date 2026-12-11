@@ -382,6 +382,14 @@ func DequantRowQ4K(row []byte, cols int) []float32 {
 }
 
 func DequantRowQ4KInto(row []byte, cols int, out []float32) {
+	blocks := min(cols/256, len(row)/144)
+	if blocks > 0 && blocks <= len(out)/256 && dequantQ4KSIMD(row, out, blocks) {
+		return
+	}
+	dequantRowQ4KScalar(row, cols, out)
+}
+
+func dequantRowQ4KScalar(row []byte, cols int, out []float32) {
 	for b := range cols / 256 {
 		base := b * 144
 		if base+144 > len(row) {

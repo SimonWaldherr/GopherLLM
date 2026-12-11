@@ -15,11 +15,14 @@ func TestQ4KBatch4MatchesSingleToken(t *testing.T) {
 	if !q4kBatchAsmOK {
 		t.Fatal("batch kernel startup check failed")
 	}
+	old := q4kTiledPrefill
+	q4kTiledPrefill = true
+	t.Cleanup(func() { q4kTiledPrefill = old })
 	rng := rand.New(rand.NewSource(4404))
-	for _, cols := range []int{256, 3072, 9216} {
+	for _, cols := range []int{256, 3072, 5120, 9216} {
 		for _, tokens := range []int{4, 5, 7, 8, 9} {
 			t.Run(fmt.Sprintf("cols=%d/tokens=%d", cols, tokens), func(t *testing.T) {
-				const rows = 19
+				const rows = 23 // A full 16-row tile plus a tail between the guards.
 				blocks := cols / 256
 				raw := make([]byte, 0, rows*blocks*144)
 				for range rows {
@@ -50,7 +53,7 @@ func TestQ4KBatch4MatchesSingleToken(t *testing.T) {
 					for row := range rows {
 						want := float32(-999)
 						if row >= 3 && row < rows-1 {
-							want = q4kDotQ8KRow(raw[row*blocks*144:], q8[token*cols:], scales[token*blocks:], sums[token*blocks*8:], blocks)
+							want = q4kDecodePriorRow(raw[row*blocks*144:], q8[token*cols:], scales[token*blocks:], sums[token*blocks*8:], blocks)
 						}
 						if math.Float32bits(outs[token][row]) != math.Float32bits(want) {
 							t.Fatalf("token %d row %d: got %v (%08x), want %v (%08x)", token, row, outs[token][row], math.Float32bits(outs[token][row]), want, math.Float32bits(want))

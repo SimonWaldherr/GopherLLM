@@ -1,6 +1,9 @@
 //go:build arm64
 
 #include "textflag.h"
+#include "kquant_arm64.h"
+#include "arm64_fp_compat.h"
+#define FADDP4S(D, N, M) WORD $(0x6e20d400 | ((M)<<16) | ((N)<<5) | (D))
 
 // Float32 dot product
 // func dotF32(a, b []float32) float32
@@ -74,18 +77,6 @@ done:
 // QGROUP dot-multiplies one register of 16 quantized byte values (Vq)
 // against 16 sequential floats streamed from R1, accumulating into the
 // float accumulators Va and Vb. Temps: V22-V29.
-#define QGROUP_CONVERT(Vq) \
-	VUXTL  Vq.B8, V22.H8     \
-	VUXTL2 Vq.B16, V23.H8    \
-	VUXTL  V22.H4, V24.S4    \
-	VUXTL2 V22.H8, V25.S4    \
-	VUXTL  V23.H4, V26.S4    \
-	VUXTL2 V23.H8, V27.S4    \
-	WORD   $0x6E21DB18       \ // ucvtf v24.4s, v24.4s
-	WORD   $0x6E21DB39       \ // ucvtf v25.4s, v25.4s
-	WORD   $0x6E21DB5A       \ // ucvtf v26.4s, v26.4s
-	WORD   $0x6E21DB7B          // ucvtf v27.4s, v27.4s
-
 #define QGROUP(Vq, Va, Vb) \
 	QGROUP_CONVERT(Vq) \
 	VLD1.P 32(R1), [V22.S4, V23.S4] \
@@ -133,8 +124,35 @@ q4k_step:
 	CBNZ  R3, q4k_step
 	RET
 
+// A table lookup zero-extends four bytes at once. Out-of-range byte
+// indices zero all but the low byte in each 32-bit lane.
+DATA spreadQuants<>+0(SB)/4, $0xffffff00
+DATA spreadQuants<>+4(SB)/4, $0xffffff01
+DATA spreadQuants<>+8(SB)/4, $0xffffff02
+DATA spreadQuants<>+12(SB)/4, $0xffffff03
+DATA spreadQuants<>+16(SB)/4, $0xffffff04
+DATA spreadQuants<>+20(SB)/4, $0xffffff05
+DATA spreadQuants<>+24(SB)/4, $0xffffff06
+DATA spreadQuants<>+28(SB)/4, $0xffffff07
+DATA spreadQuants<>+32(SB)/4, $0xffffff08
+DATA spreadQuants<>+36(SB)/4, $0xffffff09
+DATA spreadQuants<>+40(SB)/4, $0xffffff0a
+DATA spreadQuants<>+44(SB)/4, $0xffffff0b
+DATA spreadQuants<>+48(SB)/4, $0xffffff0c
+DATA spreadQuants<>+52(SB)/4, $0xffffff0d
+DATA spreadQuants<>+56(SB)/4, $0xffffff0e
+DATA spreadQuants<>+60(SB)/4, $0xffffff0f
+GLOBL spreadQuants<>(SB), RODATA|NOPTR, $64
+
+#define SPREAD_QUANTS(Q, A, B, C, D) \
+	VTBL A.B16, [Q.B16], V24.B16 \
+	VTBL B.B16, [Q.B16], V25.B16 \
+	VTBL C.B16, [Q.B16], V26.B16 \
+	VTBL D.B16, [Q.B16], V27.B16 \
+	QGROUP_FLOAT()
+
 #define Q4_PAIR_MUL(Vq, Va, Vb) \
-	QGROUP_CONVERT(Vq) \
+	SPREAD_QUANTS(Vq, V20, V21, V22, V23) \
 	VFMLA V4.S4, V24.S4, Va.S4 \
 	VFMLA V5.S4, V25.S4, Vb.S4 \
 	VFMLA V6.S4, V26.S4, Va.S4 \
@@ -150,6 +168,8 @@ TEXT ·q4kQDots8Pair(SB), NOSPLIT|NOFRAME, $0-40
 	MOVD db+32(FP), R4
 	MOVD $4, R5
 	VMOVI $15, V31.B16
+	MOVD $spreadQuants<>(SB), R8
+	VLD1 (R8), [V20.B16, V21.B16, V22.B16, V23.B16]
 q4_pair_step:
 	VLD1.P 32(R0), [V12.B16, V13.B16]
 	VLD1.P 32(R1), [V16.B16, V17.B16]
@@ -317,110 +337,65 @@ q4kprep_done:
 	FMOVS F30, ret+48(FP)
 	RET
 
+// Each Q6_K scale covers 16 activations. Use the same two independent
+// four-lane accumulators as QGROUP, then reduce four sub-blocks together.
+#define Q6_DOT(A, B) \
+	SPREAD_QUANTS(V16, V6, V7, V18, V19) \
+	VLD1.P 64(R1), [V28.S4, V29.S4, V30.S4, V31.S4] \
+	VEOR A.B16, A.B16, A.B16 \
+	VEOR B.B16, B.B16, B.B16 \
+	VFMLA V28.S4, V24.S4, A.S4 \
+	VFMLA V29.S4, V25.S4, B.S4 \
+	VFMLA V30.S4, V26.S4, A.S4 \
+	VFMLA V31.S4, V27.S4, B.S4
+
+#define Q6_REDUCE() \
+	FADD4S(8, 8, 9) \
+	FADD4S(10, 10, 11) \
+	FADD4S(12, 12, 13) \
+	FADD4S(14, 14, 15) \
+	FADDP4S(8, 8, 10) \
+	FADDP4S(12, 12, 14) \
+	FADDP4S(8, 8, 12) \
+	VST1.P [V8.S4], 16(R2)
+
 // func q6kQDots16(ql *byte, qh *byte, x *float32, qdots *float32)
-//
-// ql points at the 128 low-nibble bytes of one Q6_K block, qh at the 64
-// high-bit bytes, x at the 256 matching activations. Writes 16 sub-block dot
-// products (sum of q*x over 16 elements, q unsigned 0..63 before the -32
-// offset) to qdots, in scale order sc[0..15].
+// Return unsigned dots in scale order. The caller applies the -32 offset.
 TEXT ·q6kQDots16(SB), NOSPLIT|NOFRAME, $0-32
-	MOVD  ql+0(FP), R0
-	MOVD  qh+8(FP), R4
-	MOVD  x+16(FP), R1
-	MOVD  qdots+24(FP), R2
-	VMOVI $15, V31.B16
-	VMOVI $48, V30.B16
-	MOVD  $2, R3
+	MOVD ql+0(FP), R0
+	MOVD qh+8(FP), R4
+	MOVD x+16(FP), R1
+	MOVD qdots+24(FP), R2
+	VMOVI $15, V20.B16
+	VMOVI $48, V21.B16
+	MOVD $2, R3
 
+	MOVD $spreadQuants<>(SB), R8
+	VLD1.P 32(R8), [V6.B16, V7.B16]
+	VLD1 (R8), [V18.B16, V19.B16]
 q6k_step:
-	VLD1.P 64(R0), [V16.B16, V17.B16, V18.B16, V19.B16]
-	VLD1.P 32(R4), [V20.B16, V21.B16]
-	VEOR   V0.B16, V0.B16, V0.B16
-	VEOR   V1.B16, V1.B16, V1.B16
-	VEOR   V2.B16, V2.B16, V2.B16
-	VEOR   V3.B16, V3.B16, V3.B16
-	VEOR   V4.B16, V4.B16, V4.B16
-	VEOR   V5.B16, V5.B16, V5.B16
-	VEOR   V6.B16, V6.B16, V6.B16
-	VEOR   V7.B16, V7.B16, V7.B16
-	VEOR   V8.B16, V8.B16, V8.B16
-	VEOR   V9.B16, V9.B16, V9.B16
-	VEOR   V10.B16, V10.B16, V10.B16
-	VEOR   V11.B16, V11.B16, V11.B16
-	VEOR   V12.B16, V12.B16, V12.B16
-	VEOR   V13.B16, V13.B16, V13.B16
-	VEOR   V14.B16, V14.B16, V14.B16
-	VEOR   V15.B16, V15.B16, V15.B16
-
-	// q1 = (ql[0:32]&0x0f) | ((qh<<4)&0x30), x[0:32], sc 0/1
-	VSHL $4, V20.B16, V28.B16
-	VAND V30.B16, V28.B16, V28.B16
-	VAND V31.B16, V16.B16, V29.B16
-	VORR V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V0, V1)
-	VSHL $4, V21.B16, V28.B16
-	VAND V30.B16, V28.B16, V28.B16
-	VAND V31.B16, V17.B16, V29.B16
-	VORR V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V2, V3)
-
-	// q2 = (ql[32:64]&0x0f) | ((qh<<2)&0x30), x[32:64], sc 2/3
-	VSHL $2, V20.B16, V28.B16
-	VAND V30.B16, V28.B16, V28.B16
-	VAND V31.B16, V18.B16, V29.B16
-	VORR V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V4, V5)
-	VSHL $2, V21.B16, V28.B16
-	VAND V30.B16, V28.B16, V28.B16
-	VAND V31.B16, V19.B16, V29.B16
-	VORR V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V6, V7)
-
-	// q3 = (ql[0:32]>>4) | (qh&0x30), x[64:96], sc 4/5
-	VAND  V30.B16, V20.B16, V28.B16
-	VUSHR $4, V16.B16, V29.B16
-	VORR  V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V8, V9)
-	VAND  V30.B16, V21.B16, V28.B16
-	VUSHR $4, V17.B16, V29.B16
-	VORR  V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V10, V11)
-
-	// q4 = (ql[32:64]>>4) | ((qh>>2)&0x30), x[96:128], sc 6/7
-	VUSHR $2, V20.B16, V28.B16
-	VAND  V30.B16, V28.B16, V28.B16
-	VUSHR $4, V18.B16, V29.B16
-	VORR  V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V12, V13)
-	VUSHR $2, V21.B16, V28.B16
-	VAND  V30.B16, V28.B16, V28.B16
-	VUSHR $4, V19.B16, V29.B16
-	VORR  V29.B16, V28.B16, V29.B16
-	QGROUP(V29, V14, V15)
-
-	WORD  $0x4E21D400 // fadd  v0.4s, v0.4s, v1.4s
-	WORD  $0x4E23D442 // fadd  v2.4s, v2.4s, v3.4s
-	WORD  $0x6E22D400 // faddp v0.4s, v0.4s, v2.4s
-	WORD  $0x6E20D400 // faddp v0.4s, v0.4s, v0.4s
-	FMOVD F0, (R2)
-	WORD  $0x4E25D484 // fadd  v4.4s, v4.4s, v5.4s
-	WORD  $0x4E27D4C6 // fadd  v6.4s, v6.4s, v7.4s
-	WORD  $0x6E26D484 // faddp v4.4s, v4.4s, v6.4s
-	WORD  $0x6E24D484 // faddp v4.4s, v4.4s, v4.4s
-	FMOVD F4, 8(R2)
-	WORD  $0x4E29D508 // fadd  v8.4s, v8.4s, v9.4s
-	WORD  $0x4E2BD54A // fadd  v10.4s, v10.4s, v11.4s
-	WORD  $0x6E2AD508 // faddp v8.4s, v8.4s, v10.4s
-	WORD  $0x6E28D508 // faddp v8.4s, v8.4s, v8.4s
-	FMOVD F8, 16(R2)
-	WORD  $0x4E2DD58C // fadd  v12.4s, v12.4s, v13.4s
-	WORD  $0x4E2FD5CE // fadd  v14.4s, v14.4s, v15.4s
-	WORD  $0x6E2ED58C // faddp v12.4s, v12.4s, v14.4s
-	WORD  $0x6E2CD58C // faddp v12.4s, v12.4s, v12.4s
-	FMOVD F12, 24(R2)
-	ADD   $32, R2
-	SUB   $1, R3, R3
-	CBNZ  R3, q6k_step
+	VLD1.P 64(R0), [V0.B16, V1.B16, V2.B16, V3.B16]
+	VLD1.P 32(R4), [V4.B16, V5.B16]
+	ROWQ6LO(V0, V4, 4)
+	Q6_DOT(V8, V9)
+	ROWQ6LO(V1, V5, 4)
+	Q6_DOT(V10, V11)
+	ROWQ6LO(V2, V4, 2)
+	Q6_DOT(V12, V13)
+	ROWQ6LO(V3, V5, 2)
+	Q6_DOT(V14, V15)
+	Q6_REDUCE()
+	ROWQ6HI(V0, V4)
+	Q6_DOT(V8, V9)
+	ROWQ6HI(V1, V5)
+	Q6_DOT(V10, V11)
+	ROWQ6HILAST(V2, V4)
+	Q6_DOT(V12, V13)
+	ROWQ6HILAST(V3, V5)
+	Q6_DOT(V14, V15)
+	Q6_REDUCE()
+	SUB $1, R3
+	CBNZ R3, q6k_step
 	RET
 
 // func sumF32Groups32(x *float32, out *float32, groups int)

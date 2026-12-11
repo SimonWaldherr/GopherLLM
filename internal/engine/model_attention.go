@@ -515,12 +515,7 @@ func weightedVSumEitherWithSink(scores []float32, values []float32, values16 []u
 	if hasSink && sink > maxScore {
 		maxScore = sink
 	}
-	var denom float32
-	for i, s := range scores {
-		w := fastExpF32(s - maxScore)
-		scores[i] = w
-		denom += w
-	}
+	denom := attentionWeightsFromMax(scores, maxScore)
 	if hasSink {
 		denom += fastExpF32(sink - maxScore)
 	}
