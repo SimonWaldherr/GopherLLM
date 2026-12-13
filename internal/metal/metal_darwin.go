@@ -3079,24 +3079,29 @@ func ArgmaxBF16Head(w *Weight, x []float32, recent []uint32, penalty float32) (u
 // PrepareQ4_1 prepares a packed affine matrix. Borrowed data must stay mapped
 // until Release and is used directly as the Metal weight buffer.
 func PrepareQ4_1(data []byte, rows, cols int, borrow bool) *Weight {
-	return preparePacked(data, rows, cols, borrow, false)
+	return preparePacked(data, rows, cols, borrow, 4)
 }
 
 // PrepareQ2_0 prepares 64-value blocks with a FP16 scale and 16 packed bytes.
 func PrepareQ2_0(data []byte, rows, cols int, borrow bool) *Weight {
-	return preparePacked(data, rows, cols, borrow, true)
+	return preparePacked(data, rows, cols, borrow, 2)
 }
 
-func preparePacked(data []byte, rows, cols int, borrow, q2 bool) *Weight {
+func PrepareMLX8(data []byte, rows, cols int, borrow bool) *Weight {
+	return preparePacked(data, rows, cols, borrow, 8)
+}
+func preparePacked(data []byte, rows, cols int, borrow bool, bits int) *Weight {
 	blockCols, blockBytes := 32, 20
-	if q2 {
+	if bits == 8 {
+		blockBytes = 40
+	} else if bits == 2 {
 		blockCols, blockBytes = 64, 18
 	}
 	data = quantizedWeightData(data, rows, cols, blockCols, blockBytes)
 	if len(data) == 0 {
 		return nil
 	}
-	ptr := C.gllm_metal_new_packed(unsafe.Pointer(&data[0]), C.long(len(data)), C.int(rows), C.int(cols), C.bool(borrow), C.bool(q2))
+	ptr := C.gllm_metal_new_packed(unsafe.Pointer(&data[0]), C.long(len(data)), C.int(rows), C.int(cols), C.bool(borrow), C.uint32_t(bits))
 	if ptr == nil {
 		return nil
 	}
@@ -3109,7 +3114,7 @@ func packedProjectionFits(w *Weight, x []float32, batch int) bool {
 	return w != nil && w.ptr != nil && w.rows > 0 && w.cols > 0 && batch > 0 && batch <= 256 && batch <= len(x)/w.cols
 }
 
-// MatvecPacked projects a contiguous slab with Q4_1 or Q2_0 weights.
+// MatvecPacked projects a contiguous slab with packed affine or Q2_0 weights.
 func MatvecPacked(w *Weight, x, out []float32, batch int) bool {
 	if !packedProjectionFits(w, x, batch) || batch > len(out)/w.rows {
 		return false
@@ -3156,9 +3161,9 @@ func ArgmaxPackedPenalized(w *Weight, x []float32, recent []uint32, penalty floa
 	return uint32(token), bool(ok)
 }
 
-// MatvecQ4_1SwiGLU keeps the two expanding projections, activation and
+// MatvecAffineSwiGLU keeps the two expanding projections, activation and
 // contracting projection in one command buffer.
-func MatvecQ4_1SwiGLU(gate, up, down *Weight, x, out []float32, batch int) bool {
+func MatvecAffineSwiGLU(gate, up, down *Weight, x, out []float32, batch int) bool {
 	return matvecPackedSwiGLU(gate, up, down, nil, nil, x, out, batch)
 }
 

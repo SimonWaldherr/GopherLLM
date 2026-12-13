@@ -55,17 +55,25 @@ func PackQ4_1(dst, weights, scales, biases []byte, cols, group int, coeffType sa
 		for range group / q4BlockCols {
 			binary.LittleEndian.PutUint16(dst, scale)
 			binary.LittleEndian.PutUint16(dst[2:], bias)
-			// GGML groups the first 16 codes into low nibbles and the
-			// second 16 into high nibbles. MLX pairs adjacent columns.
-			for i := range q4BlockCols / 4 {
-				first, second := weights[i], weights[i+q4BlockCols/4]
-				dst[4+2*i] = first&15 | second<<4
-				dst[5+2*i] = first>>4 | second&0xf0
-			}
+			// GGML pairs columns 16 apart. Merge two MLX words at a time.
+			lo := expandNibbles(binary.LittleEndian.Uint32(weights))
+			hi := expandNibbles(binary.LittleEndian.Uint32(weights[8:]))
+			binary.LittleEndian.PutUint64(dst[4:], lo|hi<<4)
+			lo = expandNibbles(binary.LittleEndian.Uint32(weights[4:]))
+			hi = expandNibbles(binary.LittleEndian.Uint32(weights[12:]))
+			binary.LittleEndian.PutUint64(dst[12:], lo|hi<<4)
 			weights, dst = weights[q4BlockCols/2:], dst[q4BlockBytes:]
 		}
 	}
 	return nil
+}
+
+// Spread eight consecutive 4-bit codes into the low nibble of each byte.
+func expandNibbles(word uint32) uint64 {
+	x := uint64(word)
+	x = (x | x<<16) & 0x0000ffff0000ffff
+	x = (x | x<<8) & 0x00ff00ff00ff00ff
+	return (x | x<<4) & 0x0f0f0f0f0f0f0f0f
 }
 
 func coefficientHalf(src []byte, dtype safetensors.DType) (uint16, bool) {

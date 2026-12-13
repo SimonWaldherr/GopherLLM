@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/phonon"
+	"github.com/SimonWaldherr/GopherLLM/internal/mlximport"
 )
 
 const (
@@ -247,10 +248,9 @@ func modelSortKey(m ModelEntry) string {
 	return supported + "\x00" + strings.ToLower(name) + "\x00" + strings.ToLower(m.ID) + "\x00" + m.ID
 }
 
-// ResolveModelPath turns the CLI's model selector into a concrete .gguf path.
-// A selector that is an existing file wins outright; an existing directory
-// (or a nil selector) opens the interactive picker over that directory;
-// anything else is matched against the discovered models by SelectModel.
+// ResolveModelPath accepts an explicit model file or MLX checkpoint directory.
+// Other directories open the interactive picker. SelectModel handles names
+// from the discovered GGUF catalog.
 func ResolveModelPath(selection *string, modelDir string) (string, error) {
 	if selection != nil {
 		selected := *selection
@@ -259,6 +259,9 @@ func ResolveModelPath(selection *string, modelDir string) (string, error) {
 				return selected, nil
 			}
 			if st.IsDir() {
+				if mlximport.IsCheckpoint(selected) {
+					return selected, nil
+				}
 				return chooseFromDirectory(selected, nil, os.Stdin, os.Stderr)
 			}
 			return "", fmt.Errorf("model path is neither a file nor a directory: %s", selected)

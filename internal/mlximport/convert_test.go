@@ -1,7 +1,7 @@
-package main
+package mlximport_test
 
 import (
-	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"io"
@@ -15,6 +15,7 @@ import (
 	"github.com/SimonWaldherr/GopherLLM/internal/engine"
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/gguf"
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/safetensors"
+	"github.com/SimonWaldherr/GopherLLM/internal/mlximport"
 )
 
 func TestConvertMLXQwen3(t *testing.T) {
@@ -23,14 +24,14 @@ func TestConvertMLXQwen3(t *testing.T) {
 	writeQwenConfig(t, dir)
 	writeShardedFixture(t, dir, packed)
 	quantized := filepath.Join(dir, "quantized.gguf")
-	if err := convert(dir, quantized); err != nil {
+	if err := mlximport.Convert(dir, quantized); err != nil {
 		t.Fatal(err)
 	}
 	dir = t.TempDir()
 	writeQwenConfig(t, dir)
 	writeSafetensorsFixture(t, dir, "model.safetensors", float)
 	reference := filepath.Join(dir, "reference.gguf")
-	if err := convert(dir, reference); err != nil {
+	if err := mlximport.Convert(dir, reference); err != nil {
 		t.Fatal(err)
 	}
 
@@ -94,44 +95,13 @@ func TestConvertRejectsInvalidMLX(t *testing.T) {
 			test.change(weights)
 			writeSafetensorsFixture(t, dir, "model.safetensors", weights)
 			output := filepath.Join(dir, "model.gguf")
-			if err := convert(dir, output); err == nil || !strings.Contains(err.Error(), test.diagnostic) {
+			if err := mlximport.Convert(dir, output); err == nil || !strings.Contains(err.Error(), test.diagnostic) {
 				t.Fatalf("convert = %v, want diagnostic %q", err, test.diagnostic)
 			}
 			if _, err := os.Stat(output); !os.IsNotExist(err) {
 				t.Fatalf("failed conversion left output: %v", err)
 			}
 		})
-	}
-}
-
-func TestInterleaveLlamaPackedRows(t *testing.T) {
-	tensor := exportTensor{
-		PlannedTensor:  gguf.PlannedTensor{Dims: []uint64{32, 4}, DType: gguf.GGMLTypeQ4_1},
-		weights:        make([]byte, 4*16),
-		scales:         make([]byte, 4*2),
-		biases:         make([]byte, 4*2),
-		sourceType:     safetensors.F16,
-		group:          32,
-		interleaveHead: 4,
-	}
-	for row := range 4 {
-		for i := range 16 {
-			tensor.weights[row*16+i] = byte(row) * 0x11
-		}
-		binary.LittleEndian.PutUint16(tensor.scales[row*2:], 0x3c00+uint16(row))
-		binary.LittleEndian.PutUint16(tensor.biases[row*2:], 0xbc00+uint16(row))
-	}
-	var dst bytes.Buffer
-	if err := tensor.write(&dst); err != nil {
-		t.Fatal(err)
-	}
-	for output, source := range []uint16{0, 2, 1, 3} {
-		block := dst.Bytes()[output*20 : (output+1)*20]
-		if binary.LittleEndian.Uint16(block) != 0x3c00+source ||
-			binary.LittleEndian.Uint16(block[2:]) != 0xbc00+source ||
-			!bytes.Equal(block[4:], bytes.Repeat([]byte{byte(source) * 0x11}, 16)) {
-			t.Fatalf("row %d does not contain source row %d: %x", output, source, block)
-		}
 	}
 }
 
@@ -145,6 +115,11 @@ func fixtureLogits(t *testing.T, path string) [][]float32 {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return tensorLogits(t, raw, file)
+}
+
+func tensorLogits(t *testing.T, raw []byte, file *gguf.GGUFFile) [][]float32 {
+	t.Helper()
 	cfg, weights, err := engine.LoadModel(raw, file, true, false, false, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -267,4 +242,155 @@ func writeSafetensorsFixture(t *testing.T, dir, file string, tensors map[string]
 	if err := os.WriteFile(filepath.Join(dir, file), append(data, raw...), 0600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestDirectAffine(t *testing.T) {
+	for _, tc := range []struct {
+		arch string
+		bits int
+		typ  gguf.GGMLType
+	}{
+		{"qwen3", 4, gguf.GGMLTypeQ4_1}, {"qwen2", 8, gguf.MLXAffine8},
+	} {
+		t.Run(tc.arch, func(t *testing.T) {
+			dir := t.TempDir()
+			writeQwenConfig(t, dir)
+			path := filepath.Join(dir, "config.json")
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := strings.Replace(string(raw), "qwen3", tc.arch, 1)
+			packed, dense := qwenFixture()
+			if tc.arch == "qwen2" {
+				const prefix = "model.layers.0.self_attn."
+				for _, m := range []map[string]safetensors.Tensor{packed, dense} {
+					delete(m, prefix+"q_norm.weight")
+					delete(m, prefix+"k_norm.weight")
+					for proj, width := range map[string]int{"q": 64, "k": 32, "v": 32} {
+						raw := make([]byte, 2*width)
+						for i := range width {
+							binary.LittleEndian.PutUint16(raw[2*i:], uint16(0x3900+i))
+						}
+						m[prefix+proj+"_proj.bias"] = safetensors.Tensor{DType: safetensors.BF16, Shape: []int{width}, Raw: raw}
+					}
+				}
+			}
+			if tc.bits == 8 {
+				cfg = strings.Replace(cfg, `"bits":4`, `"bits":8`, 1)
+				// q8=16*q4, scale8=scale4/16. Exercise unsigned codes above 127.
+				for key, v := range packed {
+					if v.DType == safetensors.U32 {
+						codes := make([]byte, 2*len(v.Raw))
+						for i, x := range v.Raw {
+							codes[2*i], codes[2*i+1] = x<<4, x&0xf0
+						}
+						v.Raw = codes
+						v.Shape[1] *= 2
+						packed[key] = v
+					} else if strings.HasSuffix(key, ".scales") {
+						for i := 0; i < len(v.Raw); i += 2 {
+							binary.LittleEndian.PutUint16(v.Raw[i:], 0x1400)
+						}
+					}
+				}
+			}
+			if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeShardedFixture(t, dir, packed)
+			storage, header, err := mlximport.Load(dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer storage.Close()
+			if header.Tensors[0].DType != tc.typ {
+				t.Fatalf("embedding type %v", header.Tensors[0].DType)
+			}
+			got := tensorLogits(t, storage.Bytes(), header)
+			model, _, err := engine.RunnerFromPath(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if model.Architecture() != tc.arch {
+				t.Fatal(model.Architecture())
+			}
+			model.Close()
+			if files, err := filepath.Glob(filepath.Join(dir, "*.gguf")); err != nil || len(files) != 0 {
+				t.Fatalf("unexpected GGUF after load: %v, %v", files, err)
+			}
+			ref := t.TempDir()
+			writeQwenConfig(t, ref)
+			if err := os.WriteFile(filepath.Join(ref, "config.json"), []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeSafetensorsFixture(t, ref, "model.safetensors", dense)
+			for _, src := range []string{ref, dir} {
+				out := filepath.Join(src, "export.gguf")
+				if err := mlximport.Convert(src, out); err != nil {
+					t.Fatal(err)
+				}
+				want := fixtureLogits(t, out)
+				for i := range want {
+					for j, val := range want[i] {
+						if !(math.Abs(float64(val-got[i][j])) < 2e-5) {
+							t.Fatalf("logit[%d,%d]=%g want %g", i, j, got[i][j], val)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestDirectDistillLlama(t *testing.T) {
+	dir := t.TempDir()
+	writeQwenConfig(t, dir)
+	weights, _ := qwenFixture()
+	delete(weights, "model.layers.0.self_attn.q_norm.weight")
+	delete(weights, "model.layers.0.self_attn.k_norm.weight")
+	for _, suffix := range []string{".weight", ".scales", ".biases"} {
+		weights["lm_head"+suffix] = weights["model.embed_tokens"+suffix]
+	}
+	writeShardedFixture(t, dir, weights)
+	path := filepath.Join(dir, "tokenizer.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.Replace(string(b), `\\p{N}| ?`, `\\p{N}{1,3}| ?`, 1)
+	if err := os.WriteFile(path, []byte(tok), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const config = `{"model_type":"llama","hidden_size":32,"intermediate_size":64,
+ "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
+ "head_dim":32,"vocab_size":4,"max_position_embeddings":32,"rms_norm_eps":0.00001,
+ "rope_theta":500000,"quantization":{"bits":4,"group_size":32},
+ "rope_scaling":{"factor":8,"low_freq_factor":1,"high_freq_factor":4,
+ "original_max_position_embeddings":8,"rope_type":"llama3"},
+ "bos_token_id":2,"eos_token_id":3}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path, err = engine.ResolveModelPath(&dir, "")
+	if err != nil || path != dir {
+		t.Fatalf("resolve checkpoint: %q, %v", path, err)
+	}
+	if _, err := engine.Open(context.Background(), path, engine.WithOutOfCore(true)); err == nil {
+		t.Fatal("accepted out-of-core MLX")
+	}
+	model, err := engine.Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer model.Close()
+	if model.GGUF().Metadata["tokenizer.ggml.pre"].Value != "llama-bpe" {
+		t.Fatal("missing Llama 3 tokenizer")
+	}
+	for _, tensor := range model.GGUF().Tensors {
+		if tensor.Name == "rope_freqs.weight" {
+			return
+		}
+	}
+	t.Fatal("missing Llama 3 frequency factors")
 }

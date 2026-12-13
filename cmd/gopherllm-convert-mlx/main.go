@@ -5,6 +5,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/mlximport"
 )
 
 func main() {
@@ -15,7 +17,7 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := convert(*in, *out); err != nil {
+	if err := mlximport.Convert(*in, *out); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

@@ -62,14 +62,20 @@ func metalDenseTuningReady(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer
 }
 
 func prepareMetalWeight(data []byte, typ GGMLType, rows, cols int, borrow bool) *MetalWeight {
-	if typ == GGMLTypeQ4_1 || typ == GGMLTypeQ2_0 {
+	if typ == mlxAffine8 || typ == GGMLTypeQ4_1 || typ == GGMLTypeQ2_0 {
 		// Small projections do not amortize a separate GPU submission.
-		if rows < 1024 || cols < 1024 || cols%32 != 0 {
+		minWidth := 1024
+		if typ == mlxAffine8 {
+			minWidth = 768
+		} // Larger blocks and a scalar CPU fallback.
+		if rows < minWidth || cols < minWidth || cols%32 != 0 {
 			return nil
 		}
 		var packed *metalbackend.Weight
 		if typ == GGMLTypeQ2_0 {
 			packed = metalbackend.PrepareQ2_0(data, rows, cols, borrow)
+		} else if typ == mlxAffine8 {
+			packed = metalbackend.PrepareMLX8(data, rows, cols, borrow)
 		} else {
 			packed = metalbackend.PrepareQ4_1(data, rows, cols, borrow)
 		}
@@ -267,8 +273,8 @@ func matvecMetalQ4K2Q6KInto(qWeight, kWeight, vWeight *MetalWeight, x []float32,
 }
 
 func matvecMetalSwiGLUInto(gate, up, down *MetalWeight, x []float32, out *[]float32) bool {
-	if metalFusedFFNEnabled && metalQ4_1SwiGLUWeightsReady(gate, up, down) {
-		return matvecMetalQ4_1SwiGLUInto(gate, up, down, x, 1, out)
+	if metalFusedFFNEnabled && metalAffineSwiGLUWeightsReady(gate, up, down) {
+		return matvecMetalAffineSwiGLUInto(gate, up, down, x, 1, out)
 	}
 	if metalFusedFFNEnabled && metalQ4DownSwiGLUWeightsReady(gate, up, down) {
 		if len(x) < gate.cols {
@@ -315,8 +321,8 @@ func matvecMetalSwiGLUBatchModeInto(gate, up, down *MetalWeight, x []float32, ba
 	if decodeOrder {
 		minBatch = 1
 	}
-	if metalFusedFFNEnabled && batch >= minBatch && metalQ4_1SwiGLUWeightsReady(gate, up, down) {
-		return matvecMetalQ4_1SwiGLUInto(gate, up, down, x, batch, out)
+	if metalFusedFFNEnabled && batch >= minBatch && metalAffineSwiGLUWeightsReady(gate, up, down) {
+		return matvecMetalAffineSwiGLUInto(gate, up, down, x, batch, out)
 	}
 	if metalFusedFFNEnabled && metalQ4DownSwiGLUWeightsReady(gate, up, down) {
 		if batch < minBatch || batch > metalBatchFFNMaxTokens || batch > len(x)/gate.cols || batch > int(^uint(0)>>1)/down.rows {
@@ -393,25 +399,25 @@ func (r *Runner) metalBatchFFNPrefillChunk() int {
 // this is a load-time/default decision, while the dispatcher keeps validating
 // every call before submitting work to Metal.
 func metalSwiGLUBatchWeightsReady(gate, up, down *MetalWeight) bool {
-	return metalQ4_1SwiGLUWeightsReady(gate, up, down) ||
+	return metalAffineSwiGLUWeightsReady(gate, up, down) ||
 		metalQ8SwiGLUWeightsReady(gate, up, down) || metalQ4DownSwiGLUWeightsReady(gate, up, down) ||
 		metalQ6DownSwiGLUWeightsReady(gate, up, down)
 }
 
-func metalQ4_1SwiGLUWeightsReady(gate, up, down *MetalWeight) bool {
+func metalAffineSwiGLUWeightsReady(gate, up, down *MetalWeight) bool {
 	return gate != nil && up != nil && down != nil &&
-		gate.typ == GGMLTypeQ4_1 && up.typ == GGMLTypeQ4_1 && down.typ == GGMLTypeQ4_1 &&
+		(gate.typ == GGMLTypeQ4_1 || gate.typ == mlxAffine8) && up.typ == gate.typ && down.typ == gate.typ &&
 		gate.packed != nil && up.packed != nil && down.packed != nil &&
 		gate.cols > 0 && gate.rows > 0 && down.rows > 0 &&
 		gate.cols == up.cols && gate.rows == up.rows && down.cols == gate.rows
 }
 
-func matvecMetalQ4_1SwiGLUInto(gate, up, down *MetalWeight, x []float32, batch int, out *[]float32) bool {
+func matvecMetalAffineSwiGLUInto(gate, up, down *MetalWeight, x []float32, batch int, out *[]float32) bool {
 	if batch <= 0 || batch > metalBatchFFNMaxTokens || batch > len(x)/gate.cols || batch > int(^uint(0)>>1)/down.rows {
 		return false
 	}
 	ensureLenNoClear(out, batch*down.rows)
-	return metalbackend.MatvecQ4_1SwiGLU(gate.packed, up.packed, down.packed, x, *out, batch)
+	return metalbackend.MatvecAffineSwiGLU(gate.packed, up.packed, down.packed, x, *out, batch)
 }
 
 // Contracting Q6_K weights below the standalone crossover are usable only

@@ -5,6 +5,7 @@ static const char* gllm_packed_source =
 "using namespace metal;\n"
 "constant uint tokens [[function_constant(0)]];\n"
 "constant bool q2 [[function_constant(1)]];\n"
+"constant bool affine8 [[function_constant(2)]];\n"
 "struct Params { uint rows, cols, row_bytes, batch; };\n"
 "inline float coefficient(const device uchar* p) {\n"
 " return float(as_type<half>(ushort(ushort(p[0]) | (ushort(p[1]) << 8))));\n"
@@ -15,7 +16,7 @@ static const char* gllm_packed_source =
 " uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\n"
 " uint row=group.x*4+sg, token=group.y*tokens;\n"
 " if(row>=p.rows)return;\n"
-" uint cols_per_block=q2?64:32, block_bytes=q2?18:20;\n"
+" uint cols_per_block=q2?64:32, block_bytes=q2?18:(affine8?40:20);\n"
 " uint lanes_per_block=cols_per_block/8, sub=lane%lanes_per_block;\n"
 " float4 sum=0;\n"
 " const device uchar* weights=data+ulong(row)*p.row_bytes;\n"
@@ -23,7 +24,11 @@ static const char* gllm_packed_source =
 "  const device uchar* block=weights+b*block_bytes;\n"
 "  float d=coefficient(block);\n"
 "  float4 lo,hi;\n"
-"  if(q2){\n"
+"  if(affine8){\n"
+"   float2 dm=*((const device packed_float2*)block);\n"
+"   lo=dm.x*float4(*((const device packed_uchar4*)(block+8+sub*4)))+dm.y;\n"
+"   hi=dm.x*float4(*((const device packed_uchar4*)(block+24+sub*4)))+dm.y;\n"
+"  }else if(q2){\n"
 "   uchar4 shifts=uchar4(0,2,4,6);\n"
 "   lo=d*(float4((uchar4(block[2+sub*2])>>shifts)&uchar4(3))-1.0f);\n"
 "   hi=d*(float4((uchar4(block[3+sub*2])>>shifts)&uchar4(3))-1.0f);\n"
@@ -48,15 +53,18 @@ static const char* gllm_packed_source =
 "}\n";
 
 // Each row holds the scalar and batched pipeline of one block format.
-static id<MTLComputePipelineState> gllm_packed_pipes[2][2]={{nil}};
+static id<MTLComputePipelineState> gllm_packed_pipes[3][2]={{nil}};
 
-static bool gllm_metal_init_packed(bool q2) {
+static bool gllm_metal_init_packed(uint32_t bits) {
+ if(bits!=2 && bits!=4 && bits!=8)return false;
+ bool q2=bits==2, affine8=bits==8;
+ uint32_t index=bits/4;
  if(!gllm_metal_init())return false;
  @synchronized(gllm_queue) {
-  static bool attempted[2]={false};
-  id<MTLComputePipelineState>* pipes=gllm_packed_pipes[q2];
-  if(attempted[q2])return pipes[0]!=nil && pipes[1]!=nil;
-  attempted[q2]=true;
+  static bool attempted[3]={false};
+  id<MTLComputePipelineState>* pipes=gllm_packed_pipes[index];
+  if(attempted[index])return pipes[0]!=nil && pipes[1]!=nil;
+  attempted[index]=true;
   NSError* error=nil;
   id<MTLLibrary> lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_packed_source] options:nil error:&error];
   if(lib==nil){gllm_set_error(@"failed to compile packed projection",error);return false;}
@@ -66,6 +74,7 @@ static bool gllm_metal_init_packed(bool q2) {
    MTLFunctionConstantValues* values=[MTLFunctionConstantValues new];
    [values setConstantValue:&tokens type:MTLDataTypeUInt atIndex:0];
    [values setConstantValue:&q2 type:MTLDataTypeBool atIndex:1];
+   [values setConstantValue:&affine8 type:MTLDataTypeBool atIndex:2];
    id<MTLFunction> fn=[lib newFunctionWithName:@"gllm_packed_project" constantValues:values error:&error];
    id<MTLComputePipelineState> pipe=fn!=nil?[gllm_device newComputePipelineStateWithFunction:fn error:&error]:nil;
    [values release];[fn release];
@@ -82,14 +91,15 @@ static bool gllm_metal_init_packed(bool q2) {
  return false;
 }
 
-static void* gllm_metal_new_packed(const void* data,long len,int rows,int cols,bool borrow,bool q2) {
+static void* gllm_metal_new_packed(const void* data,long len,int rows,int cols,bool borrow,uint32_t bits) {
+ bool q2=bits==2, affine8=bits==8;
  @autoreleasepool {
-  int cols_per_block=q2?64:32, block_bytes=q2?18:20;
-  if(data==NULL || len<=0 || rows<=0 || cols<=0 || cols%cols_per_block!=0 || !gllm_metal_init_packed(q2))return NULL;
+  int cols_per_block=q2?64:32, block_bytes=q2?18:(affine8?40:20);
+  if(data==NULL || len<=0 || rows<=0 || cols<=0 || cols%cols_per_block!=0 || !gllm_metal_init_packed(bits))return NULL;
   GLLMMetalWeight* w=calloc(1,sizeof(GLLMMetalWeight));
   if(w==NULL)return NULL;
   w->rows=rows;w->cols=cols;w->row_bytes=cols/cols_per_block*block_bytes;
-  w->packed_bits=q2?2:4;
+  w->packed_bits=bits;
   w->weights=gllm_metal_new_weight_buffer(data,len,borrow,&w->weight_offset);
   if(w->weights==nil){free(w);return NULL;}
   return w;
@@ -97,12 +107,12 @@ static void* gllm_metal_new_packed(const void* data,long len,int rows,int cols,b
 }
 
 static bool gllm_metal_packed_weight(GLLMMetalWeight* w) {
- return w!=NULL && w->weights!=nil && w->rows>0 && w->cols>0 && (w->packed_bits==2 || w->packed_bits==4);
+ return w!=NULL && w->weights!=nil && w->rows>0 && w->cols>0 && (w->packed_bits==2 || w->packed_bits==4 || w->packed_bits==8);
 }
 
 static void gllm_metal_encode_packed(id<MTLComputeCommandEncoder> e,GLLMMetalWeight* w,id<MTLBuffer> x,id<MTLBuffer> out,int batch) {
  int tokens=batch==1?1:4;
- [e setComputePipelineState:gllm_packed_pipes[w->packed_bits==2][batch>1]];
+ [e setComputePipelineState:gllm_packed_pipes[w->packed_bits/4][batch>1]];
  [e setBuffer:w->weights offset:w->weight_offset atIndex:0];
  [e setBuffer:x offset:0 atIndex:1];[e setBuffer:out offset:0 atIndex:2];
  uint32_t p[4]={w->rows,w->cols,w->row_bytes,batch};
@@ -116,7 +126,7 @@ static bool gllm_metal_run_packed(void* handle,const float* x,float* out,int bat
  @autoreleasepool {
   GLLMMetalWeight* w=handle;
   if(!gllm_metal_packed_weight(w) || x==NULL || batch<=0 || batch>GLLM_BATCH_FFN_MAX_TOKENS ||
-     (out==NULL && token==NULL) || !gllm_metal_init_packed(w->packed_bits==2))return false;
+     (out==NULL && token==NULL) || !gllm_metal_init_packed(w->packed_bits))return false;
   if(token!=NULL && (batch!=1 || recent_count>GLLM_REPEAT_WINDOW || (recent_count!=0 && recent==NULL) ||
      !isfinite(penalty) || penalty<=0 || !gllm_metal_init_q6k()))return false;
   @synchronized(gllm_queue) {
@@ -154,7 +164,7 @@ static bool gllm_metal_run_packed_group(void* a,void* b,void* c,const float* x,f
   for(int i=0;i<count;i++){
    GLLMMetalWeight* w=weight[i];
    if(!gllm_metal_packed_weight(w) || w->cols!=weight[0]->cols || out[i]==NULL ||
-      !gllm_metal_init_packed(w->packed_bits==2))return false;
+      !gllm_metal_init_packed(w->packed_bits))return false;
   }
   @synchronized(gllm_queue) {
    GLLMMetalBatchWorkspace* ws=&gllm_batch_workspace;
@@ -187,11 +197,11 @@ static bool gllm_metal_packed_swiglu(void* gate_handle,void* up_handle,void* dow
   GLLMMetalWeight* gate=gate_handle;GLLMMetalWeight* up=up_handle;GLLMMetalWeight* down=down_handle;
   GLLMHadamardSigns* input=input_signs;GLLMHadamardSigns* hidden=hidden_signs;
   bool rotate=input!=NULL;
-  uint32_t bits=rotate?2:4;
+  uint32_t bits=rotate?2:(gate && gate->packed_bits==8?8:4);
   if(!gllm_metal_packed_weight(gate) || !gllm_metal_packed_weight(up) || !gllm_metal_packed_weight(down) ||
      gate->packed_bits!=bits || up->packed_bits!=bits || down->packed_bits!=bits ||
      gate->rows!=up->rows || gate->cols!=up->cols || down->cols!=gate->rows ||
-     x==NULL || out==NULL || rotate!=(hidden!=NULL) || !gllm_metal_init_packed(rotate) || !gllm_metal_init_q4k())return false;
+     x==NULL || out==NULL || rotate!=(hidden!=NULL) || !gllm_metal_init_packed(bits) || !gllm_metal_init_q4k())return false;
   if(rotate && (input->width!=(uint32_t)gate->cols || hidden->width!=(uint32_t)gate->rows || !gllm_metal_init_hadamard()))return false;
   @synchronized(gllm_queue) {
    if(!gllm_metal_ensure_batch_ffn_buffers(gate,up,down,batch,true))return false;

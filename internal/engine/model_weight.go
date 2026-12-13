@@ -82,6 +82,10 @@ func (w Weight) MatvecInto(x []float32, out *[]float32) {
 		matvecQ8_0Into(w.Raw, x, w.Rows, w.Cols, out, !w.fp32Input)
 	case GGMLTypeQ4_0:
 		MatvecQ4_0Into(w.Raw, x, w.Rows, w.Cols, out)
+	case mlxAffine8:
+		if !matvecMetalPackedInto(w.Metal, x, w.Rows, w.Cols, out) {
+			matvecScalarRows(w.Cols/32*40, dotMLX8)(w.Raw, x, w.Rows, w.Cols, out)
+		}
 	case GGMLTypeQ4_1:
 		if matvecMetalPackedInto(w.Metal, x, w.Rows, w.Cols, out) {
 			return
@@ -569,6 +573,9 @@ func (w Weight) RowInto(row, cols int, out *[]float32) {
 	case GGMLTypeQ4_0:
 		rowBytes := (cols / 32) * 18
 		DequantRowQ4_0Into(w.Raw[row*rowBytes:min((row+1)*rowBytes, len(w.Raw))], cols, *out)
+	case mlxAffine8:
+		rowBytes := cols / 32 * 40
+		dequantMLX8(w.Raw[row*rowBytes:(row+1)*rowBytes], cols, *out)
 	case GGMLTypeQ4_1:
 		rowBytes := (cols / 32) * 20
 		DequantRowQ4_1Into(w.Raw[row*rowBytes:min((row+1)*rowBytes, len(w.Raw))], cols, *out)

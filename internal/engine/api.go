@@ -99,9 +99,9 @@ func WithVisionProjector(path string) Option {
 	return func(s *loadSettings) { s.visionProjectorPath = path }
 }
 
-// Open memory-maps and loads a GGUF model file. The returned Model borrows
-// quantized weights from the mapping zero-copy; Close releases it. ctx only
-// gates the start of the load (weight loading itself is not interruptible).
+// Open loads a GGUF file or a local MLX checkpoint directory. GGUF weights
+// can be borrowed directly from disk. MLX weights are repacked in memory.
+// Close releases the mapping. ctx only gates the start of the load.
 func Open(ctx context.Context, path string, opts ...Option) (*Model, error) {
 	settings := applyLoadOptions(opts)
 	if err := ctx.Err(); err != nil {

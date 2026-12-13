@@ -131,7 +131,7 @@ func AddMetadata(dir string, cfg Config, meta map[string]gguf.MetaValue) error {
 	// Use the original SentencePiece scores when tokenizer.model is present.
 	// Transformers Llama 3 and Qwen3 save byte-level BPE as tokenizer.json.
 	useByteBPE := jsonTok.Decoder.Type == "ByteLevel"
-	isQwen := cfg.ModelType == "qwen3" || cfg.ModelType == "qwen35"
+	isQwen := cfg.ModelType == "qwen2" || cfg.ModelType == "qwen3" || cfg.ModelType == "qwen35"
 	if isQwen && !useByteBPE {
 		return fmt.Errorf("%s requires a byte-level BPE tokenizer.json", cfg.ModelType)
 	}
@@ -303,6 +303,7 @@ func metaU32Array(values []uint32) []gguf.MetaValue {
 }
 
 func (t tokenizerJSON) byteBPEPre(arch string) (string, error) {
+	const tekken = `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 	// This is the common Llama 3 / Qwen split expression. The digit
 	// alternative is the models' only difference in pre-tokenization.
 	const front = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}`
@@ -317,7 +318,9 @@ func (t tokenizerJSON) byteBPEPre(arch string) (string, error) {
 		return "", fmt.Errorf("unsupported byte-BPE tokenizer split stages")
 	}
 	switch {
-	case arch == "qwen3" && a.Pattern.Regex == front+back:
+	case arch == "mistral3" && a.Pattern.Regex == tekken:
+		return "tekken", nil
+	case (arch == "qwen3" || arch == "qwen2") && a.Pattern.Regex == front+back:
 		return "qwen3", nil
 	case arch == "qwen35" && a.Pattern.Regex == qwen35:
 		return "qwen35", nil

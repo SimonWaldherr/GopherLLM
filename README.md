@@ -1115,11 +1115,12 @@ The same features are available in the library as `AnalyzeGGUF`,
 
 ## Model Compression
 
-To import a local MLX-LM checkpoint, use the Go
-[`gopherllm-convert-mlx` importer](docs/mlx.md). It repacks supported
-affine 4-bit Qwen3 and Llama models into GGUF `Q4_1` and imports the text
-decoder of Ternary Bonsai 2.5 27B as rotated `Q2_0`. Both formats support
-packed Metal projections on Apple Silicon.
+Pass a local [MLX checkpoint directory](docs/mlx.md) directly to the CLI
+or `gopherllm.Open`. The loader supports affine 4-bit and 8-bit Llama,
+Qwen2.5, Qwen3, dense Qwen3.5 and Qwen3.6, compatible DeepSeek-R1
+distills, Mistral 7B and Devstral Small 2 text models. It also reads
+Prism's 2-bit Ternary Bonsai 2.5 27B text decoder. Use
+`gopherllm-convert-mlx` for a persistent GGUF export.
 
 Quantize a local GGUF with positional arguments, like `llama-quantize`:
 

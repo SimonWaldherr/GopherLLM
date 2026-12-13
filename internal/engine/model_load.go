@@ -774,7 +774,7 @@ func loadWeight(data []byte, dataOffset int, name string, tensors map[string]Ten
 			f[i] = math.Float32frombits(uint32(binary.LittleEndian.Uint16(raw[i*2:])) << 16)
 		}
 		return Weight{F32: f}, nil
-	case GGMLTypeQ8_0, GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_1, GGMLTypeQ8_K,
+	case mlxAffine8, GGMLTypeQ8_0, GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_1, GGMLTypeQ8_K,
 		GGMLTypeQ2_K, GGMLTypeQ3_K, GGMLTypeQ4_K, GGMLTypeQ5_K, GGMLTypeQ6_K, GGMLTypeTQ1_0, GGMLTypeTQ2_0,
 		GGMLTypeMXFP4, GGMLTypeQ1_0, GGMLTypeQ2_0, GGMLTypeNVFP4, GGMLTypeIQ4_NL,
 		GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
@@ -822,6 +822,10 @@ func dequantTensor(t GGMLType, raw []byte, numel int) ([]float32, bool) {
 		return DequantRowQ8_0(raw, numel), true
 	case GGMLTypeQ4_0:
 		return DequantRowQ4_0(raw, numel), true
+	case mlxAffine8:
+		f := make([]float32, numel)
+		dequantMLX8(raw, numel, f)
+		return f, true
 	case GGMLTypeQ4_1:
 		return DequantRowQ4_1(raw, numel), true
 	case GGMLTypeIQ4_NL:

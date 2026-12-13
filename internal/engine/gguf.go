@@ -13,6 +13,7 @@ const (
 	GGMLTypeF32     = ggufformat.GGMLTypeF32
 	GGMLTypeF16     = ggufformat.GGMLTypeF16
 	GGMLTypeQ4_0    = ggufformat.GGMLTypeQ4_0
+	mlxAffine8      = ggufformat.MLXAffine8
 	GGMLTypeQ4_1    = ggufformat.GGMLTypeQ4_1
 	GGMLTypeQ5_0    = ggufformat.GGMLTypeQ5_0
 	GGMLTypeQ5_1    = ggufformat.GGMLTypeQ5_1

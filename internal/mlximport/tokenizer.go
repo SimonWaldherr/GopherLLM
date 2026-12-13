@@ -1,4 +1,4 @@
-package main
+package mlximport
 
 import (
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/gguf"
@@ -13,7 +13,7 @@ func writeTokenizer(dir string, vocabSize int, bos *uint32, eos []uint32, pad *u
 		return err
 	}
 	// Ordinary Qwen3 GGUFs use the qwen2 label for this byte-level grammar.
-	if arch == "qwen3" {
+	if arch == "qwen3" || arch == "qwen2" {
 		meta["tokenizer.ggml.pre"] = gguf.MetaValue{Kind: "str", Value: "qwen2"}
 	}
 	return nil

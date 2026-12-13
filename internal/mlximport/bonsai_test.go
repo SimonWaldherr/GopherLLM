@@ -1,4 +1,4 @@
-package main
+package mlximport_test
 
 import (
 	"bytes"
@@ -10,59 +10,33 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 	"testing"
 
 	"github.com/SimonWaldherr/GopherLLM/internal/engine"
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/gguf"
 	"github.com/SimonWaldherr/GopherLLM/internal/formats/safetensors"
+	"github.com/SimonWaldherr/GopherLLM/internal/mlximport"
 )
-
-func TestPackBonsaiRow(t *testing.T) {
-	packed := make([]byte, 64)
-	for i := range packed {
-		packed[i] = byte(i * 7)
-	}
-	scales := []byte{0, 0x38, 0, 0x3c} // 0.5, 1.0
-	biases := []byte{0, 0xb8, 0, 0xbc}
-	dst := make([]byte, 72)
-	if err := packBonsaiRow(dst, packed, scales, biases); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 4 {
-		if !bytes.Equal(dst[18*i:18*i+2], scales[2*(i/2):2*(i/2)+2]) ||
-			!bytes.Equal(dst[18*i+2:18*i+18], packed[16*i:16*i+16]) {
-			t.Fatalf("Q2_0 block %d did not preserve the scale and packed codes", i)
-		}
-	}
-	biases[1] = 0x38
-	if err := packBonsaiRow(dst, packed, scales, biases); err == nil {
-		t.Fatal("accepted an asymmetric affine group")
-	}
-	scales[1], biases[1] = 0x7c, 0xfc
-	if err := packBonsaiRow(dst, packed, scales, biases); err == nil {
-		t.Fatal("accepted a nonfinite scale")
-	}
-}
 
 func TestConvertBonsaiText(t *testing.T) {
 	const width, head, conv, vocab, column = 512, 128, 4, 5, 7
 	const epsilon = 1e-6
 	dir := t.TempDir()
-	var cfg bonsaiConfig
+	var cfg mlximport.TestBonsaiConfig
 	cfg.Version, cfg.Base, cfg.Namespace, cfg.Layout, cfg.Hadamard = 2, "qwen3_5", "mlx-vlm-qwen3_5", "grouped", "hadamard.json"
 	cfg.Components.Text, cfg.Components.Vision = true, true
 	cfg.Quant.Bits, cfg.Quant.Group, cfg.Quant.Mode = 2, 128, "affine"
-	cfg.Text = bonsaiTextConfig{
-		modelConfig: modelConfig{ModelType: "qwen3_5_text", Hidden: width, Intermediate: width, Layers: 2,
-			Heads: 4, KVHeads: 2, HeadDim: head, Vocab: vocab, Context: 32, Epsilon: epsilon,
-			PartialRoPE: 0.25, HiddenAct: "silu", EOS: []uint32{4}},
+	cfg.Text = mlximport.TestBonsaiTextConfig{
 		AttentionGate: true, Interval: 2, LayerTypes: []string{"linear_attention", "full_attention"},
 		Conv: conv, KeyWidth: head, KeyHeads: 2, ValueWidth: head, ValueHeads: 4,
 	}
+	cfg.Text.SetBase(mlximport.TestModelConfig{ModelType: "qwen3_5_text", Hidden: width, Intermediate: width, Layers: 2,
+		Heads: 4, KVHeads: 2, HeadDim: head, Vocab: vocab, Context: 32, Epsilon: epsilon,
+		PartialRoPE: 0.25, HiddenAct: "silu", EOS: []uint32{4}})
 	cfg.Text.Rope.Type, cfg.Text.Rope.Theta, cfg.Text.Rope.Fraction = "default", 1e4, 0.25
 	cfg.Text.Rope.Sections = []int32{5, 5, 6}
-	manifest := bonsaiManifest{Version: 1, Block: width, Transform: "normalized-sylvester-walsh-hadamard",
+	manifest := mlximport.TestBonsaiManifest{Version: 1, Block: width, Transform: "normalized-sylvester-walsh-hadamard",
 		Axis: "input-last-dimension", SignMode: "explicit", Widths: []uint32{width}, Grouped: true}
 	var signBytes []byte
 	for i := range width {
@@ -75,7 +49,7 @@ func TestConvertBonsaiText(t *testing.T) {
 	}
 	tensors := make(map[string]safetensors.Tensor)
 	packed := func(name string, rows, nonzeroRows int) {
-		cfg.Modules = append(cfg.Modules, bonsaiModule{Path: name, Block: width, Embedding: name == "model.embed_tokens", DType: "float16"})
+		cfg.Modules = append(cfg.Modules, mlximport.TestBonsaiModule{Path: name, Block: width, Embedding: name == "model.embed_tokens", DType: "float16"})
 		name = "language_model." + name
 		if name == "language_model.model.embed_tokens" {
 			manifest.Inverse = append(manifest.Inverse, name+".weight")
@@ -132,15 +106,18 @@ func TestConvertBonsaiText(t *testing.T) {
 	floats(attention+"q_norm.weight", 1, head)
 	floats(attention+"k_norm.weight", 1, head)
 	tensors["vision_tower.fixture.weight"] = safetensors.Tensor{DType: safetensors.F16, Shape: []int{1}, Raw: []byte{0, 0x3c}}
+	for _, kind := range []string{"qwen3_5", "qwen3_6"} {
+		t.Run(kind, func(t *testing.T) { checkHybridText(t, cfg.Text, tensors, kind) })
+	}
 	writeSafetensorsFixture(t, dir, "model.safetensors", tensors)
 	writeBonsaiFixtureJSON(t, dir, "config.json", struct {
 		ModelType string `json:"model_type"`
-		bonsaiConfig
+		mlximport.TestBonsaiConfig
 	}{"prism_hadamard_qwen35", cfg})
 	writeBonsaiFixtureJSON(t, dir, "hadamard.json", manifest)
 	writeBonsaiFixtureTokenizer(t, dir)
 	path := filepath.Join(dir, "bonsai.gguf")
-	if err := convert(dir, path); err != nil {
+	if err := mlximport.Convert(dir, path); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(path)
@@ -237,33 +214,51 @@ func writeBonsaiFixtureTokenizer(t *testing.T, dir string) {
 	}
 }
 
-func TestBonsaiGroupedGDNRoundTrip(t *testing.T) {
-	const rows, columns = 14, 128
-	tensor := exportTensor{
-		PlannedTensor: gguf.PlannedTensor{Dims: []uint64{columns, rows}, DType: gguf.GGMLTypeQ2_0},
-		weights:       make([]byte, rows*32), scales: make([]byte, rows*2), biases: make([]byte, rows*2), group: 128,
-		gdnOrder: bonsaiRowOrder{start: 2, groups: 2, repetitions: 3, unit: 2},
+// Reuse the hybrid geometry without the Prism rotation or manifest.
+func checkHybridText(t *testing.T, c mlximport.TestBonsaiTextConfig, source map[string]safetensors.Tensor, kind string) {
+	dir := t.TempDir()
+	c.ModelType = kind + "_text"
+	c.PartialRoPE = 0
+	c.MTP = 1
+	c.TieEmbeddings = kind == "qwen3_5"
+	tensors := make(map[string]safetensors.Tensor)
+	for name, v := range source {
+		if strings.HasSuffix(name, ".signs") || (c.TieEmbeddings && strings.HasPrefix(name, "language_model.lm_head.")) {
+			continue
+		}
+		if v.DType == safetensors.U32 {
+			// The fixture uses 1 for zero and 2 for a one-hot entry.
+			expanded := make([]byte, len(v.Raw)*2)
+			for i, b := range v.Raw {
+				expanded[i*2] = (b & 3) | ((b & 12) << 2)
+				expanded[i*2+1] = ((b >> 4) & 3) | ((b >> 2) & 48)
+			}
+			v.Raw = expanded
+			v.Shape = []int{v.Shape[0], v.Shape[1] * 2}
+		}
+		if kind == "qwen3_6" {
+			name = strings.TrimPrefix(name, "language_model.")
+		}
+		tensors[name] = v
 	}
-	for row := range rows {
-		binary.LittleEndian.PutUint16(tensor.scales[2*row:], uint16(row)+0x3800)
-		binary.LittleEndian.PutUint16(tensor.biases[2*row:], uint16(row)+0xb800)
-		tensor.weights[32*row] = byte(row)
-	}
-	var out bytes.Buffer
-	if err := tensor.write(&out); err != nil {
+	writeBonsaiFixtureJSON(t, dir, "config.json", map[string]any{"model_type": kind, "text_config": c, "quantization": map[string]int{"bits": 4, "group_size": 128}})
+	writeBonsaiFixtureTokenizer(t, dir)
+	writeSafetensorsFixture(t, dir, "model.safetensors", tensors)
+	runner, _, err := engine.RunnerFromPath(dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var got []byte
-	for row := range rows {
-		block := out.Bytes()[36*row:]
-		source := block[2]
-		got = append(got, source)
-		if binary.LittleEndian.Uint16(block[:2]) != uint16(source)+0x3800 || !bytes.Equal(block[:2], block[18:20]) {
-			t.Fatalf("row %d does not carry its source group's scale", row)
-		}
+	defer runner.Close()
+	if runner.Architecture() != "qwen35" {
+		t.Fatal(runner.Architecture())
 	}
-	want := []byte{0, 1, 2, 3, 8, 9, 4, 5, 10, 11, 6, 7, 12, 13}
-	if !slices.Equal(got, want) {
-		t.Fatalf("tiled rows %v, want %v", got, want)
+	if _, ok := runner.GGUF().Metadata["prism.hadamard.version"]; ok {
+		t.Fatal("unexpected Prism metadata")
+	}
+	opts := engine.DefaultGenerationOptions()
+	opts.MaxTokens, opts.Sampler.Temperature, opts.Sampler.RepeatPenalty = 2, 0, 1
+	result, err := runner.Generate("a", opts)
+	if err != nil || result.Text != "aa" {
+		t.Fatalf("generation = %+v, %v", result, err)
 	}
 }

@@ -266,9 +266,9 @@ func WithVisionProjector(path string) Option {
 	return engineimpl.WithVisionProjector(path)
 }
 
-// Open memory-maps and loads a GGUF model file. The returned Model borrows
-// quantized weights from the mapping zero-copy; Close releases it. ctx only
-// gates the start of the load (weight loading itself is not interruptible).
+// Open loads a GGUF file or a local MLX checkpoint directory. GGUF weights
+// can be borrowed directly from disk. MLX weights are repacked in memory.
+// Close releases the mapping. ctx only gates the start of the load.
 func Open(ctx context.Context, path string, opts ...Option) (*Model, error) {
 	return engineimpl.Open(ctx, path, opts...)
 }
@@ -642,10 +642,9 @@ func PairedVisionProjectorPath(modelPath string) (string, error) {
 	return engineimpl.PairedVisionProjectorPath(modelPath)
 }
 
-// ResolveModelPath turns the CLI's model selector into a concrete .gguf path.
-// A selector that is an existing file wins outright; an existing directory
-// (or a nil selector) opens the interactive picker over that directory;
-// anything else is matched against the discovered models by SelectModel.
+// ResolveModelPath accepts an explicit model file or MLX checkpoint directory.
+// Other directories open the interactive picker. SelectModel handles names
+// from the discovered GGUF catalog.
 func ResolveModelPath(selection *string, modelDir string) (string, error) {
 	return engineimpl.ResolveModelPath(selection, modelDir)
 }
@@ -1613,8 +1612,8 @@ func ParakeetArchitectureSupported(arch string) bool {
 // complete clip, so there is no session lifecycle to manage here. Safe for
 // concurrent use; TranscribeOffline calls do not overlap each other, since
 // ParakeetGreedyDecodeTDT's LSTM state is call-local, but callers wanting
-// real concurrent transcription throughput should use separate ParakeetModel
-// instances (each maps its own weights) rather than share one.
+// concurrent transcription throughput should use separate ParakeetModel
+// instances.
 type ParakeetModel = engineimpl.ParakeetModel
 
 // OpenParakeet loads a local Parakeet-TDT GGUF or an unpacked Phonon
@@ -1630,21 +1629,10 @@ func ParakeetEncode(cfg ParakeetConfig, w ParakeetWeights, samples []float32) ([
 	return engineimpl.ParakeetEncode(cfg, w, samples)
 }
 
-// LoadParakeetModel loads a Parakeet-TDT GGUF's config and weights -- see
-// parakeet.go's doc comment for the architecture and tensor-family
-// overview. Every 2D linear weight loads as F32 the same way voxtral's
-// loaders already do (loadF32Vec/loadWeight's F32 branch is dtype-agnostic
-// up to the quantized-kernel dispatch this doesn't need, since
-// Weight.MatvecInto infers rows/cols from the caller's input length for
-// F32 weights regardless of quantization). No axis permutation is needed
-// for any tensor here: every multi-dimensional tensor inspected (the
-// subsampling Conv2d weights, the per-head pos_bias_u/v vectors, the
-// per-channel depthwise_conv kernel) has GGUF-native dims already ordered
-// so that a plain sequential byte copy reproduces PyTorch's own row-major
-// layout -- verified per-tensor against the shapes reported by
-// --list-tensors, the same way voxtral_official.go's safetensors path
-// needed none either, unlike GGUF's "voxtral.*" convention's transposed
-// mel filterbank.
+// LoadParakeetModel loads a Parakeet-TDT GGUF's config and owned F32 weights.
+// The stored value order matches the runtime layout for the linear layers,
+// subsampling kernels, position biases and depthwise kernels, so these
+// tensors can be expanded sequentially.
 func LoadParakeetModel(data []byte, gguf *GGUFFile, logw io.Writer) (ParakeetConfig, ParakeetWeights, error) {
 	return engineimpl.LoadParakeetModel(data, gguf, logw)
 }
@@ -2258,9 +2246,8 @@ func RunnerFromGGUFBytesWithVision(textData, visionData []byte, options LoadOpti
 	return engineimpl.RunnerFromGGUFBytesWithVision(textData, visionData, options)
 }
 
-// RunnerFromPath memory-maps a GGUF file and loads it with zero-copy borrowed
-// quantized weights. Silent; prefer Open, which adds context support,
-// configurable logging, and a higher-level Model wrapper.
+// RunnerFromPath opens a GGUF file or a local MLX checkpoint directory.
+// Prefer Open for context support, logging and a higher-level Model wrapper.
 func RunnerFromPath(path string) (*Runner, LoadInfo, error) {
 	return engineimpl.RunnerFromPath(path)
 }

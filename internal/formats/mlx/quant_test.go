@@ -122,3 +122,22 @@ func TestPackQ4_1RejectsMalformedRows(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkPackQ4_1(b *testing.B) {
+	const group = 64
+	for _, cols := range []int{4096, 5120, 14336, 32768} {
+		b.Run(fmt.Sprint(cols), func(b *testing.B) {
+			weights := make([]byte, cols/2)
+			rand.New(rand.NewSource(42)).Read(weights)
+			scales := bytes.Repeat([]byte{0x80, 0x3c}, cols/group)
+			biases := bytes.Repeat([]byte{0x00, 0xbe}, cols/group)
+			dst := make([]byte, cols/q4BlockCols*q4BlockBytes)
+			b.SetBytes(int64(len(dst)))
+			for b.Loop() {
+				if err := PackQ4_1(dst, weights, scales, biases, cols, group, safetensors.BF16); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

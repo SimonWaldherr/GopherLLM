@@ -435,7 +435,7 @@ func matvecBatchDispatch(w Weight, xs, outs [][]float32, useQ8 bool, input, outp
 const q8FusedPrefillMinRows = 32
 
 func usesMetalPacked(w Weight) bool {
-	return (w.Type == GGMLTypeQ4_1 || w.Type == GGMLTypeQ2_0) &&
+	return (w.Type == mlxAffine8 || w.Type == GGMLTypeQ4_1 || w.Type == GGMLTypeQ2_0) &&
 		w.F32 == nil && w.hadamard == nil && metalWeightUsesDirect(w.Metal)
 }
 
@@ -493,6 +493,10 @@ func dequantRowInto(w Weight, cols int) func(row []byte, cols int, out []float32
 	case GGMLTypeQ4_0:
 		if cols%32 == 0 {
 			return DequantRowQ4_0Into
+		}
+	case mlxAffine8:
+		if cols%32 == 0 {
+			return dequantMLX8
 		}
 	case GGMLTypeQ4_1:
 		if cols%32 == 0 {

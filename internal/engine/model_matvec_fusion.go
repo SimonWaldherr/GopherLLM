@@ -74,12 +74,12 @@ func tryMatvec3Into(wq, wk, wv Weight, x []float32, q4kXSums *[]float32, q, k, v
 		)
 	case GGMLTypeQ6_K:
 		return MatvecQ6K3Into(wq.Raw, wq.Rows, wq.Cols, wk.Raw, wk.Rows, wk.Cols, wv.Raw, wv.Rows, wv.Cols, x, q, k, v)
-	case GGMLTypeQ4_1, GGMLTypeQ2_0:
+	case mlxAffine8, GGMLTypeQ4_1, GGMLTypeQ2_0:
 		if matvecMetalPackedGroup(wq.Metal, wk.Metal, wv.Metal, x, q, k, v) {
 			return true
 		}
 		if usesMetalPacked(wq) || usesMetalPacked(wk) || usesMetalPacked(wv) {
-			if wq.Type == GGMLTypeQ4_1 {
+			if wq.Type != GGMLTypeQ2_0 {
 				return false
 			}
 			// A shared Hadamard transform, when present, has already run.
@@ -182,12 +182,12 @@ func tryMatvec2Into(a, b Weight, x []float32, q4kXSums *[]float32, aOut, bOut *[
 		return MatvecQ4K2IntoWithXSums(a.Raw, a.Rows, a.Cols, b.Raw, b.Rows, b.Cols, x, q4kXSums, aOut, bOut)
 	case GGMLTypeQ6_K:
 		return MatvecQ6K2Into(a.Raw, a.Rows, a.Cols, b.Raw, b.Rows, b.Cols, x, aOut, bOut)
-	case GGMLTypeQ4_1, GGMLTypeQ2_0:
+	case mlxAffine8, GGMLTypeQ4_1, GGMLTypeQ2_0:
 		if matvecMetalPackedGroup(a.Metal, b.Metal, nil, x, aOut, bOut, nil) {
 			return true
 		}
 		if usesMetalPacked(a) || usesMetalPacked(b) {
-			if a.Type == GGMLTypeQ4_1 {
+			if a.Type != GGMLTypeQ2_0 {
 				return false
 			}
 			a.MatvecInto(x, aOut)
@@ -272,6 +272,8 @@ func sameTypeQuantDot(a, b Weight, x []float32) (quantRowDot, int, bool) {
 		dot = DotQ8_0F32
 	case GGMLTypeQ4_0:
 		dot = DotQ4_0F32
+	case mlxAffine8:
+		dot = dotMLX8
 	case GGMLTypeQ4_1:
 		dot = DotQ4_1F32
 	case GGMLTypeQ5_0:

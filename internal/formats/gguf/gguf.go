@@ -26,6 +26,10 @@ import (
 // matvec kernels in simd.go rely on.
 type GGMLType uint32
 
+// MLXAffine8 is a runtime-only layout. It has no GGUF type ID and is
+// deliberately excluded from the on-disk type decoder.
+const MLXAffine8 GGMLType = 0xfffffffe
+
 const (
 	GGMLTypeF32     GGMLType = 0
 	GGMLTypeF16     GGMLType = 1
@@ -88,6 +92,8 @@ func (t GGMLType) String() string {
 		return "F16"
 	case GGMLTypeQ4_0:
 		return "Q4_0"
+	case MLXAffine8:
+		return "MLX_AFFINE8"
 	case GGMLTypeQ4_1:
 		return "Q4_1"
 	case GGMLTypeQ5_0:
@@ -186,6 +192,8 @@ func (t GGMLType) BlockBytes() (int, bool) {
 		return 2, true
 	case GGMLTypeQ4_0:
 		return 18, true
+	case MLXAffine8:
+		return 40, true
 	case GGMLTypeQ4_1:
 		return 20, true
 	case GGMLTypeQ5_0:
@@ -260,7 +268,7 @@ func (t GGMLType) DataSize(n int) (int, bool) {
 		return n * 8, true
 	case GGMLTypeF16, GGMLTypeBF16:
 		return n * 2, true
-	case GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_0, GGMLTypeQ8_1, GGMLTypeIQ4_NL:
+	case MLXAffine8, GGMLTypeQ4_0, GGMLTypeQ4_1, GGMLTypeQ5_0, GGMLTypeQ5_1, GGMLTypeQ8_0, GGMLTypeQ8_1, GGMLTypeIQ4_NL:
 		b, _ := t.BlockBytes()
 		return (n / t.BlockSize()) * b, true
 	case GGMLTypeQ2_K:

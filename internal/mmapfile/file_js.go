@@ -30,3 +30,5 @@ func (m *File) Close() error   { return nil }
 func (m *File) mappedInfo() os.FileInfo {
 	return nil
 }
+
+func Anonymous(size int) (*File, error) { return open("", false) }

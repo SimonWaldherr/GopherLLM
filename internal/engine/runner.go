@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/mlximport"
 )
 
 // ErrRunnerClosed is returned when an operation begins after Runner.Close.
@@ -378,7 +380,11 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 	if logw == nil {
 		logw = io.Discard
 	}
-	fmt.Fprintf(logw, "GGUF v%d - %d tensors, %d metadata entries\n", gguf.Version, len(gguf.Tensors), len(gguf.Metadata))
+	format := fmt.Sprintf("GGUF v%d", gguf.Version)
+	if gguf.Version == 0 {
+		format = "MLX Safetensors"
+	}
+	fmt.Fprintf(logw, "%s - %d tensors, %d metadata entries\n", format, len(gguf.Tensors), len(gguf.Metadata))
 	declaredArch, _ := gguf.GetString("general.architecture")
 	declaredArch = strings.TrimSpace(declaredArch)
 	arch, hparamNS := ResolveArchitecture(gguf)
@@ -574,9 +580,8 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 	return r, nil
 }
 
-// RunnerFromPath memory-maps a GGUF file and loads it with zero-copy borrowed
-// quantized weights. Silent; prefer Open, which adds context support,
-// configurable logging, and a higher-level Model wrapper.
+// RunnerFromPath opens a GGUF file or a local MLX checkpoint directory.
+// Prefer Open for context support, logging and a higher-level Model wrapper.
 func RunnerFromPath(path string) (*Runner, LoadInfo, error) {
 	return RunnerFromPathWithOptions(path, LoadOptions{})
 }
@@ -587,6 +592,28 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 	}
 	t0 := time.Now()
 	capacity := hostModelMemory()
+	if mlximport.IsCheckpoint(path) {
+		if options.OutOfCore {
+			return nil, LoadInfo{}, fmt.Errorf("direct MLX loading needs resident weights, use a GGUF file for out-of-core inference")
+		}
+		storage, header, err := mlximport.Load(path, func(header *GGUFFile, size int) error {
+			working := addModelBytes(modelLoadBytes(int64(size), options), mappedScalarExpansion(header, size))
+			if mappedModelExceedsBudget(working, capacity) {
+				return fmt.Errorf("MLX weights require %d bytes, exceeding the resident model budget", working)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, LoadInfo{}, fmt.Errorf("loading MLX: %w", err)
+		}
+		r, err := runnerFromParsedGGUF(storage.Bytes(), header, storage.IsMapped() || !options.UseMetal, options)
+		if err != nil {
+			storage.Close()
+			return nil, LoadInfo{}, err
+		}
+		r.mappedFile = storage
+		return r, LoadInfo{FileSizeBytes: storage.Len(), LoadTime: time.Since(t0)}, nil
+	}
 	mmap, err := openModelMapping(path, options.OutOfCore)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && looksLikeHubReference(path) {
