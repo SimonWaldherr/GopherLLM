@@ -20,39 +20,59 @@ import (
 // this run breaks it) becomes a single term. See the package doc's non-goals.
 func tokenize(s string) []string {
 	s = strings.ToLower(s)
-	r := []rune(s)
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 128 {
+			return tokenizeUnits([]rune(s))
+		}
+	}
+	return tokenizeUnits([]byte(s))
+}
+
+// Byte input avoids expanding ASCII documents into a temporary rune slice.
+func tokenizeUnits[T byte | rune](r []T) []string {
 	var out []string
 	isJoiner := func(c rune) bool { return c == '-' || c == '_' || c == '.' || c == '/' }
 	isWord := func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }
 	i := 0
 	for i < len(r) {
-		if !isWord(r[i]) {
+		if !isWord(rune(r[i])) {
 			i++
 			continue
 		}
 		start := i
-		for i < len(r) && isWord(r[i]) {
+		for i < len(r) && isWord(rune(r[i])) {
 			i++
 		}
-		out = append(out, string(r[start:i]))
+		out = append(out, tokenString(r[start:i]))
 		// Look ahead for a joiner immediately followed by another word run,
 		// e.g. "-1180" after "gx", and emit the whole joined span as one
 		// additional term without consuming it — the plain word run after
 		// the joiner is still tokenized normally on the next outer iteration.
-		if i < len(r) && isJoiner(r[i]) {
+		if i < len(r) && isJoiner(rune(r[i])) {
 			j := i + 1
-			for j < len(r) && (isJoiner(r[j]) || isWord(r[j])) {
+			for j < len(r) && (isJoiner(rune(r[j])) || isWord(rune(r[j]))) {
 				j++
 			}
 			// Only worth emitting if it actually reaches another word run
 			// (not just a trailing joiner with nothing after it) and it adds
 			// something beyond the plain word run already emitted.
-			if j > i+1 && isWord(r[j-1]) {
-				out = append(out, string(r[start:j]))
+			if j > i+1 && isWord(rune(r[j-1])) {
+				out = append(out, tokenString(r[start:j]))
 			}
 		}
 	}
 	return out
+}
+
+// Each term owns its storage rather than retaining the whole source document.
+func tokenString[T byte | rune](units []T) string {
+	switch v := any(units).(type) {
+	case []byte:
+		return string(v)
+	case []rune:
+		return string(v)
+	}
+	panic("unsupported token units")
 }
 
 // bm25Params are the standard Okapi BM25 constants. They are not exposed as a

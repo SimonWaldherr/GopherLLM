@@ -3,8 +3,11 @@ package rag
 import (
 	"fmt"
 	"maps"
+	"math/rand"
+	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // Score each chunk independently as a reference for posting-list traversal.
@@ -225,5 +228,75 @@ func TestBM25RemoveDeletesEmptyPostingLists(t *testing.T) {
 	}
 	if b.df["shared"] != 1 {
 		t.Fatalf("df[shared] = %d, want 1 (only b remains)", b.df["shared"])
+	}
+}
+
+func BenchmarkTokenize(b *testing.B) {
+	for name, input := range map[string]string{
+		"ascii":   strings.Repeat("Order GX-1180 shipped to customer. ", 24),
+		"unicode": strings.Repeat("Überprüfung 日本語 Auftrag GX-1180 bestätigt. ", 24),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				tokenize(input)
+			}
+		})
+	}
+}
+
+func referenceTokenize(s string) []string {
+	s = strings.ToLower(s)
+	r := []rune(s)
+	var out []string
+	isJoiner := func(c rune) bool { return c == '-' || c == '_' || c == '.' || c == '/' }
+	isWord := func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }
+	i := 0
+	for i < len(r) {
+		if !isWord(r[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(r) && isWord(r[i]) {
+			i++
+		}
+		out = append(out, string(r[start:i]))
+		// Look ahead for a joiner immediately followed by another word run,
+		// e.g. "-1180" after "gx", and emit the whole joined span as one
+		// additional term without consuming it — the plain word run after
+		// the joiner is still tokenized normally on the next outer iteration.
+		if i < len(r) && isJoiner(r[i]) {
+			j := i + 1
+			for j < len(r) && (isJoiner(r[j]) || isWord(r[j])) {
+				j++
+			}
+			// Only worth emitting if it actually reaches another word run
+			// (not just a trailing joiner with nothing after it) and it adds
+			// something beyond the plain word run already emitted.
+			if j > i+1 && isWord(r[j-1]) {
+				out = append(out, string(r[start:j]))
+			}
+		}
+	}
+	return out
+}
+
+func TestTokenizeMatchesReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	alphabet := []byte("ABCxyz0129-_/... !日本語äÖ\xff")
+	for i := 0; i < 1000; i++ {
+		input := make([]byte, rng.Intn(200))
+		for j := range input {
+			if i%2 == 0 {
+				input[j] = byte(rng.Intn(128))
+			} else {
+				input[j] = alphabet[rng.Intn(len(alphabet))]
+			}
+		}
+		got, want := tokenize(string(input)), referenceTokenize(string(input))
+		if !slices.Equal(got, want) {
+			t.Fatalf("input %q: got %q, want %q", input, got, want)
+		}
 	}
 }
