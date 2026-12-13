@@ -1503,9 +1503,10 @@ and measurements are in the [performance reference](docs/performance.md).
 | `GOPHERLLM_METAL_DENSE_DECODE` | `0` disables complete dense Metal decode for eligible Ministral/Qwen models (enabled by default) |
 | `GOPHERLLM_METAL_WHOLE_PREFILL` | `0` disables complete GPU-resident dense prefill chunks (enabled by default for eligible shapes) |
 | `GOPHERLLM_METAL_DENSE_VECTOR` | `0` uses legacy matvec kernels within complete Metal decode for comparison |
-| `GOPHERLLM_METAL_DENSE_ROWS_PER_GROUP` | Override dense Metal SIMD groups per threadgroup (`2`, `4`, or `8`; uncalibrated default `4`, auto mode measures all three) |
+| `GOPHERLLM_METAL_QWEN3_DECODE` | Use `0` for the previous resident Q4_1 schedule or `1` to force the compact schedule. Enabled automatically for Qwen3-0.6B Q4_1. |
+| `GOPHERLLM_METAL_DENSE_ROWS_PER_GROUP` | Override dense Metal SIMD groups per threadgroup (`2`, `4`, or `8`). The uncalibrated default is `2` for compact Qwen3 Q4_1 and `4` elsewhere. |
 | `GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM` | `0` restores the previous FP32 addition order in dense Q4_K decode; default uses independent low/high sums |
-| `GOPHERLLM_METAL_DENSE_FUSED_GATE` | `0` uses separate gate/up projections and SiLU in dense Metal decode; default fuses matching Q4_K or Q6_K projections |
+| `GOPHERLLM_METAL_DENSE_FUSED_GATE` | `0` uses separate gate/up projections and SiLU in dense Metal decode; default fuses matching Q4_K, Q6_K, Q8_0 and compact Qwen3 Q4_1 projections |
 | `GOPHERLLM_METAL_DENSE_CONCURRENT` | `0` serializes all dispatches within complete Metal decode |
 | `GOPHERLLM_METAL_DENSE_PARALLEL_ARGMAX` | `0` restores single-threadgroup vocabulary selection in dense Metal greedy decode for A/B measurements |
 | `GOPHERLLM_METAL_DENSE_SHARED_KV` | `0` uses staged F32 KV and disables the resident FP16 path |

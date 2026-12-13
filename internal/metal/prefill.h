@@ -241,7 +241,7 @@ static void gllm_prefill_attention(id<MTLComputeCommandEncoder> e,GLLMDecoder* d
   }
  }
 }
-typedef struct { int single_schedule; bool short_matrix; } GLLMPrefillProjection;
+typedef struct { int single_schedule; bool short_matrix; GLLMDecProjection mode; } GLLMPrefillProjection;
 
 // Projection outputs are decoder scratch and are published only after the
 // caller checks cancellation and command completion.
@@ -257,6 +257,10 @@ static void gllm_prefill_quantized(id<MTLComputeCommandEncoder> e,GLLMMetalWeigh
    return;
   }
  }
+ if(quant==GLLMDecodeQ41){
+  if(!gllm_metal_encode_matrix(e,w,x,out,batch,quant))gllm_metal_encode_packed(e,w,x,out,batch);
+  return;
+ }
  // Split a short block into tiles of up to eight rows so each packed
  // weight load serves multiple prompt tokens, even for a partial tile.
  if(batch>=2 && batch<16){
@@ -267,6 +271,7 @@ static void gllm_prefill_quantized(id<MTLComputeCommandEncoder> e,GLLMMetalWeigh
 }
 static void gllm_prefill_project(id<MTLComputeCommandEncoder> e,GLLMDecodeLayer* l,int m,id<MTLBuffer> in,id<MTLBuffer> z,id<MTLBuffer> out,int batch,GLLMPrefillProjection projection) {
  if(l->littleBit[m]!=NULL)gllm_encode_littlebit_matvec(e,l->littleBit[m],in,z,out,batch,false);
+ else if(projection.mode==GLLMDecMinistral)gllm_decode_matvec(e,l,m,in,out,projection.single_schedule,true,projection.mode);
  else gllm_prefill_quantized(e,l->w[m],l->quant[m],in,out,batch,projection);
 }
 static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,const float* cs,const float* temperature,int start_pos,int batch,bool interleaved,bool tiled,const uint32_t* recent,const uint32_t* counts,float penalty,GLLMPrefillOutput output_mode) {
@@ -282,7 +287,8 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   (single==NULL || strcmp(single,"0")!=0) ? gllm_decode_schedule() : -1;
  const char* matrix=getenv("GOPHERLLM_METAL_MATRIX");
  bool matrix_enabled=matrix==NULL || strcmp(matrix,"0")!=0;
- int short_min=8;
+ bool affine=d->layer[0].quant[0]==GLLMDecodeQ41;
+ int short_min=affine?6:8;
  // The packed vector path wins on smaller batches. The crossover depends
  // on projection width. The earlier thresholds were validated with FP32 KV;
  // a Ministral FP16 run exceeded the short-prefill parity tolerance.
@@ -299,10 +305,16 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   const char* reuse=getenv("GOPHERLLM_NO_METAL_MATRIX_BLOCK_REUSE");
   short_matrix=(short_setting==NULL || strcmp(short_setting,"0")!=0) && (reuse==NULL || strcmp(reuse,"1")!=0);
  }
- GLLMPrefillProjection projection={single_schedule,short_matrix};
- // Preserve serial dispatch for the new 5–7 token crossover.
+ GLLMPrefillProjection projection={single_schedule,short_matrix,GLLMDecDefault};
+ // A cached prompt can leave a single token. Use the same packed
+ // projections as decode while retaining prefill's staged KV writes.
+ if(single_schedule>=0 && !verify && gllm_mistral_projection_shape(d) &&
+    gllm_decode_projection(d,single_schedule,gllm_decode_split_sum())==GLLMDecMinistral)
+  projection.mode=GLLMDecMinistral;
+ // Q4_1 benefits from concurrent projections at the six-token crossover.
+ // Keep 5–7 token Q4_K batches serial.
  bool overlap_short=output_mode!=GLLM_PREFILL_ALL_ROWS && d->heads==32 && d->kvheads==8 &&
-  matrix_enabled && ((short_matrix && batch>=8) || batch>=16);
+  matrix_enabled && ((short_matrix && (affine || batch>=8)) || batch>=16);
  const char* setting=getenv("GOPHERLLM_METAL_CONCURRENT_PREFILL");
  bool concurrent=batch>=32 || overlap_short;
  if(setting!=NULL && strcmp(setting,"0")==0)concurrent=false;
@@ -314,7 +326,7 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   matrix_enabled && (no_split==NULL || strcmp(no_split,"1")!=0);
  if(split){
   split=false;
-  for(int i=0;i<d->layers;i++)if(d->layer[i].quant[6]==6 || d->layer[i].quant[6]==8){split=true;break;}
+  for(int i=0;i<d->layers;i++)if(gllm_metal_matrix_split_supported(d->layer[i].quant[6])){split=true;break;}
  }
  if(verify && (littleBit || d->outputQuant==16 || batch>8 || d->outputWeight==NULL || recent==NULL || !isfinite(penalty) || penalty<=0))return false;
  if(verify)for(int i=0;i<batch;i++)if(counts[i]>GLLM_REPEAT_WINDOW)return false;
@@ -358,7 +370,7 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   gllm_decode_barrier(e,concurrent);
   if(littleBit){
    gllm_encode_littlebit_gate_up(e,l->littleBit[4],l->littleBit[5],p->b[PF_XN],p->b[PF_LBZ],(NSUInteger)rows*d->littleBitStride,p->b[PF_HID],rows,false);
-  }else if(rows!=1 || !gllm_decode_gate_up(e,l,p->b[PF_XN],p->b[PF_HID],single_schedule,true,GLLMDecDefault)){
+  }else if(rows!=1 || !gllm_decode_gate_up(e,l,p->b[PF_XN],p->b[PF_HID],single_schedule,true,projection.mode)){
    gllm_prefill_quantized(e,l->w[4],l->quant[4],p->b[PF_XN],p->b[PF_GATE],rows,projection);
    gllm_prefill_quantized(e,l->w[5],l->quant[5],p->b[PF_XN],p->b[PF_UP],rows,projection);
    gllm_decode_barrier(e,concurrent);

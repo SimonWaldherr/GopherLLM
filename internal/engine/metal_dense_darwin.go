@@ -91,7 +91,7 @@ func metalDenseF16KVEnabled() bool {
 
 func metalDenseModelEligible(c Config, w ModelWeights) bool {
 	if !metalDenseDecodeEnabled ||
-		(c.Arch != "mistral3" && c.Arch != "ministral" && c.Arch != "qwen3" && c.Arch != "llama") ||
+		(c.Arch != "mistral" && c.Arch != "mistral3" && c.Arch != "ministral" && c.Arch != "qwen3" && c.Arch != "llama") ||
 		c.HeadDim != 128 || c.ValueDim != 128 || c.RopeDimensionCount != 128 || c.RopeThetaSWA != 0 ||
 		c.UseLayerNorm || c.ParallelResidual || c.UseGELU || c.UsesMLA || c.AttnLogitSoftcap != 0 ||
 		c.ResidualScale != 1 || c.usesAbsolutePositionEmbd() || c.usesALiBi() ||
@@ -220,8 +220,12 @@ func metalDenseLayerProjections(c Config, l *LayerWeights) ([7]Weight, bool) {
 	rows := [7]int{c.NHeads * 128, c.NKVHeads * 128, c.NKVHeads * 128, c.Dim, c.HiddenDim, c.HiddenDim, c.Dim}
 	cols := [7]int{c.Dim, c.Dim, c.Dim, c.NHeads * 128, c.Dim, c.Dim, c.HiddenDim}
 	for j, m := range matrices {
-		if m.Rows != rows[j] || m.Cols != cols[j] || m.F32 != nil || m.Cols%256 != 0 ||
-			(m.Type != GGMLTypeQ4_K && m.Type != GGMLTypeQ6_K && m.Type != GGMLTypeQ8_0) {
+		if m.Rows != rows[j] || m.Cols != cols[j] || m.F32 != nil || m.Cols%256 != 0 {
+			return matrices, false
+		}
+		switch m.Type {
+		case GGMLTypeQ4_K, GGMLTypeQ6_K, GGMLTypeQ8_0, GGMLTypeQ4_1:
+		default:
 			return matrices, false
 		}
 	}
@@ -238,6 +242,11 @@ func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, windo
 	for j, m := range matrices {
 		var p *metalbackend.Weight
 		switch m.Type {
+		case GGMLTypeQ4_1:
+			quant[j] = metalbackend.DecodeQ4_1
+			if m.Metal != nil {
+				p = m.Metal.packed
+			}
 		case GGMLTypeQ4_K:
 			quant[j] = 4
 			if m.Metal != nil {
@@ -257,6 +266,8 @@ func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, windo
 		if p == nil {
 			borrow := weightBytesInMetalMappings(m.Raw, mapping, shards)
 			switch quant[j] {
+			case metalbackend.DecodeQ4_1:
+				p = metalbackend.PrepareQ4_1(m.Raw, m.Rows, m.Cols, borrow)
 			case 4:
 				p = metalbackend.PrepareQ4K(m.Raw, m.Rows, m.Cols, borrow)
 			case 6:
@@ -347,6 +358,8 @@ func metalDenseOutputWeight(c Config, w Weight) (*metalbackend.Weight, uint32) {
 		return nil, 0
 	}
 	switch w.Type {
+	case GGMLTypeQ4_1:
+		return w.Metal.packed, metalbackend.DecodeQ4_1
 	case GGMLTypeQ4_K:
 		return w.Metal.q4, 4
 	case GGMLTypeQ6_K:
@@ -556,6 +569,12 @@ func prepareMetalDenseBatch(c Config, w ModelWeights, k *KVCache, b *DecodeBuffe
 	return batch >= 16 && batch <= metalBatchFFNMaxTokens && !metalDenseLittleBitModel(w) && os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil
 }
 
+// Mistral Small 24B (2501) is exported under the llama namespace.
+func metalMistralSmall(c Config) bool {
+	return c.Arch == "llama" && c.Dim == 5120 && c.HiddenDim == 32768 && c.NLayers == 40 &&
+		c.NHeads == 32 && c.NKVHeads == 8 && c.HeadDim == 128
+}
+
 func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, start, batch int, shortVerifier, allRows, last bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -573,7 +592,7 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 			metalDenseFor(c, w, k, b) != nil
 	} else if shortVerifier && batch >= 2 && batch <= 8 {
 		eligible = os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil
-	} else if !allRows && batch > 0 && batch < 16 && (c.Arch == "mistral3" || c.Arch == "ministral" || c.Arch == "qwen3") {
+	} else if !allRows && batch > 0 && batch < 16 && (c.Arch == "mistral" || c.Arch == "mistral3" || c.Arch == "ministral" || c.Arch == "qwen3" || metalMistralSmall(c) || (c.Arch == "llama" && len(w.Layers) > 0 && w.Layers[0].WQ.Type == GGMLTypeQ4_1)) {
 		// Chat cache hits and the last slab of a long prompt can leave
 		// only a few tokens. Keep those projections in one submission too.
 		eligible = os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil

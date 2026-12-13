@@ -221,10 +221,11 @@ GOPHERLLM_NO_METAL_WARMUP=1 GOPHERLLM_MINISTRAL_KV_BIND_CONTEXT=8192 \
   go test -tags metal ./internal/engine -run '^TestMetalMinistralKVBindSetup$' -count=2 -v
 ```
 
-## Ministral Metal decode with Q4_K and Q6_K
+## Mistral and Ministral Metal decode with Q4_K and Q6_K
 
 The dense decoder selects specialized projections for the 26-layer 3B and
-40-layer 14B shapes with 32 query heads and eight KV heads. The Q4_K
+40-layer 14B and 24B shapes with 32 query heads and eight KV heads.
+Their respective FFN widths are 9,216, 16,384 and 32,768. The Q4_K
 matrix-vector and fused gate/up kernels alternate between two pairs of FP32
 accumulators. They mask the high nibble in place and multiply its scale by
 1/16. For Q6_K, sixteen SIMD lanes share each 256-weight block. Each half
@@ -252,6 +253,13 @@ continuations matched. Reordering the FP32 additions changes rounding.
 Maximum measured relative L2 error across checked states and logits was
 `1.24e-6` with FP32 KV and `4.91e-5` with FP16 KV. A second check with the
 CLI generated identical 65-token counting sequences for both checkpoints.
+
+Mistral Small 24B (2501) uses the `llama` architecture in the Ollama
+Q4_K_M file. At 64 prompt tokens and FP32 KV, the same comparison on
+that checkpoint measured **15.77 → 17.87 steps/s**. The median paired
+gain was 11.84%. The specialized projections won at all 32 positions.
+All fixed-input choices and the 32-token continuation matched, with a
+maximum relative L2 difference of `6.49e-7`.
 
 To repeat the paired comparison, set `model` to the GGUF file and use
 `GOPHERLLM_KV_F16=0` or `1`.
@@ -488,6 +496,43 @@ applies to single-token blocks.
 Set `GOPHERLLM_PREFILL_SINGLE_AB=1` for the one-token A/B comparison and use
 `-run '^TestMetalMinistralShortPrefillModel$/(prefix0|prefix128)/N1$'`.
 
+### Single-token prompt suffixes
+
+The three shapes above reuse their Q4_K and Q6_K decode projections
+for a single input token. The prefill graph still stages KV writes.
+Speculative verification keeps its existing kernels.
+
+The M2 Max ran the Q4_K_M checkpoints with eight threads. These medians
+cover four timed prefill calls per mode after a warm-up, excluding
+vocabulary selection. All greedy comparisons matched. The largest
+relative logit L2 difference was `1.75e-5`.
+
+| Model | KV | No prefix, generic → specialized | After 128 tokens, generic → specialized |
+| --- | --- | ---: | ---: |
+| Ministral 3B Instruct | FP32 | 9.85 → 8.86 ms | 10.20 → 9.16 ms |
+| Ministral 3B Instruct | FP16 | 9.78 → 8.74 ms | 10.57 → 9.58 ms |
+| Ministral 14B Reasoning | FP32 | 34.88 → 30.65 ms | 35.83 → 31.86 ms |
+| Ministral 14B Reasoning | FP16 | 35.43 → 31.35 ms | 36.14 → 32.08 ms |
+| Mistral Small 24B | FP32 | 60.94 → 53.37 ms | 63.04 → 55.10 ms |
+
+Set `GOPHERLLM_KV_F16=1` for the FP16 comparison.
+
+```sh
+GOPHERLLM_MINISTRAL_MODEL="$model" GOPHERLLM_PREFILL_SHORT_AB=mistral \
+  GOPHERLLM_KV_F16=0 GOPHERLLM_NO_METAL_WARMUP=1 \
+  go test -tags metal ./internal/engine -run '^TestMetalMinistralShortPrefillModel$' -count=1 -v
+```
+
+### Short prompts on Mistral Small 24B
+
+For this `llama` shape, generation batches of 1–15 tokens now stay on
+Metal. With FP32 KV, the resident route matched the FP32 activation
+reference at 1, 2, 4, 8, 9, 12 and 15 tokens, both with an empty cache
+and after 128 tokens. Maximum relative logit L2 was `1.25e-5`. The
+previous mixed route used Q8 CPU activations by default and chose a
+different greedy token in five of the 14 cases. Set
+`GOPHERLLM_METAL_WHOLE_PREFILL=0` to compare with the mixed route.
+
 ### Matrix tiles for 8–16 tokens
 
 The resident generation graph now uses 32 weight rows by 16 token positions
@@ -632,6 +677,38 @@ On the M2 Max with Ministral 3B Instruct Q4_K_M, 8,192 prefix tokens and
 16.51 ms to 17.74 ms (60.6 → 56.4 tokens/s). The two routes chose the same
 32-token greedy continuation. The maximum relative L2 difference in the
 parity check was `1.05e-6`. The trial was removed after the throughput loss.
+
+## Ministral 14B attention with FP32 KV
+
+At 2,560–4,607 visible positions, the 40-layer decoder now shares a
+64-position KV tile between two query heads for both cache formats.
+With FP32 KV this halves the number of partial results compared with
+32-position tiles. The existing FP16 schedule is unchanged.
+
+On the M2 Max, the 14B Reasoning Q4_K_M checkpoint ran four alternating
+pairs of eight fixed-input steps per prefix with greedy selection and
+eight CPU threads. Each mode had one warm-up. The table shows median
+rates and the median of the four paired speed ratios. The token IDs
+matched throughout. No timed step incurred a page-in.
+
+| Prefix tokens | Previous → 64-position tiles, steps/s | Paired gain |
+| ---: | ---: | ---: |
+| 2,560 | 27.69 → 28.91 | 4.11% |
+| 3,072 | 26.91 → 27.75 | 3.12% |
+| 4,096 | 26.36 → 26.65 | 1.11% |
+
+A separate ABBA comparison at 3,072 tokens measured 26.88 → 27.83
+steps/s. The default schedule was faster at all 32 positions. All greedy
+choices and a 32-token autoregressive continuation matched. The largest
+relative L2 difference across checked states and logits was `1.875e-6`.
+Set `GOPHERLLM_METAL_DENSE_MID_ATTENTION=0` to restore the previous
+FP32 schedule.
+
+```sh
+GOPHERLLM_ATTENTION_MODEL="$model" GOPHERLLM_ATTENTION_MID_AB=1 \
+  GOPHERLLM_ATTENTION_DEPTH=3072 GOPHERLLM_KV_F16=0 GOPHERLLM_NO_METAL_WARMUP=1 \
+  go test -tags metal ./internal/engine -run '^TestMetalConfiguredAttentionBenchmark$' -count=1 -v
+```
 
 ## Ministral 14B attention with FP16 KV
 

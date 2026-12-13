@@ -19,6 +19,11 @@ static const char* gllm_matrix_source =
 // Four adjacent columns have the same scale and min. Unaligned packed
 // loads let one lane unpack them together without moving weight bytes.
 "inline float4 weight4_at(const device uchar* row, uint col) {\n"
+" if(quant==41) {\n"
+"  const device uchar* b=row+(col/32)*20;\n"
+"  uchar4 q=bytes4(b+4+col%16);\n"
+"  return scale16(b)*float4((col&16)?q>>4:q&15)+scale16(b+2);\n"
+" }\n"
 " if(quant==30) {\n"
 "  const device packed_ushort4* data=(const device packed_ushort4*)(row+2*col);\n"
 "  return as_type<float4>(uint4(ushort4(*data))<<16);\n"
@@ -55,6 +60,10 @@ static const char* gllm_matrix_source =
 "};\n"
 "\n"
 "inline WeightTileInfo init_weight_tile(const device uchar* row, uint col, uint part) {\n"
+" if(quant==41) {\n"
+"  const device uchar* block=row+(col/32)*20;\n"
+"  return {block+4+part*4,nullptr,scale16(block),scale16(block+2),0,0};\n"
+" }\n"
 " if(quant==8) {\n"
 "  const device uchar* block=row+(col/32)*34;\n"
 "  return {block+2+part*4,nullptr,scale16(block),0,0,0};\n"
@@ -76,6 +85,10 @@ static const char* gllm_matrix_source =
 "         d*float(as_type<char>(scale[0])),0,d*float(as_type<char>(scale[1])),group*2};\n"
 "}\n"
 "inline float4 read_weight_half(thread const WeightTileInfo& w,uint phase) {\n"
+" if(quant==41) {\n"
+"  uchar4 q=bytes4(w.low);\n"
+"  return w.scale*float4(phase?q>>4:q&15)+w.minimum;\n"
+" }\n"
 " uchar4 q=bytes4(w.low+phase*16);\n"
 " if(quant==8)return w.scale*float4(as_type<char4>(q));\n"
 " if(quant==4)return w.scale*float4((q>>w.shift)&15)-w.minimum;\n"
@@ -179,13 +192,22 @@ static const char* gllm_matrix_source =
 typedef enum { MATRIX_NARROW, MATRIX_WIDE, MATRIX_SPLIT, MATRIX_NARROW_REUSE, MATRIX_SHORT, MATRIX_MODES } GLLMMatrixMode;
 
 static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t quant, GLLMMatrixMode mode) {
- if(quant!=4 && quant!=6 && quant!=8 && quant!=30) return nil;
+ enum { formats=5 };
+ int format;
+ switch(quant){
+  case 4: format=0;break;
+  case 6: format=1;break;
+  case 8: format=2;break;
+  case 30: format=3;break;
+  case GLLMDecodeQ41: format=4;break;
+  default: return nil;
+ }
  if(quant==30 && (mode==MATRIX_NARROW_REUSE || mode==MATRIX_SPLIT || mode==MATRIX_SHORT)) return nil;
  static id<MTLLibrary> lib=nil;
- static id<MTLComputePipelineState> pipelines[MATRIX_MODES*4]={nil};
- static bool attempted[MATRIX_MODES*4]={false};
+ static id<MTLComputePipelineState> pipelines[MATRIX_MODES*formats]={nil};
+ static bool attempted[MATRIX_MODES*formats]={false};
  @synchronized(gllm_queue) {
-  int index=(quant==4?0:quant==6?1:quant==8?2:3)+mode*4;
+  int index=format+mode*formats;
   if(!attempted[index]) {
    attempted[index]=true;
    NSError* error=nil;
@@ -267,9 +289,13 @@ static bool gllm_metal_matrix_split_shape(int rows,int cols,int batch) {
   cols>=4096 && rows<=cols/2;
 }
 
+static bool gllm_metal_matrix_split_supported(uint32_t quant) {
+ return quant==6 || quant==8 || quant==GLLMDecodeQ41;
+}
+
 static bool gllm_metal_encode_matrix_split(id<MTLComputeCommandEncoder> enc,GLLMMetalWeight* w,
  id<MTLBuffer> x,id<MTLBuffer> partial,int batch,uint32_t quant) {
- if(partial==nil || (quant!=6 && quant!=8) || !gllm_metal_matrix_split_shape(w->rows,w->cols,batch))return false;
+ if(partial==nil || !gllm_metal_matrix_split_supported(quant) || !gllm_metal_matrix_split_shape(w->rows,w->cols,batch))return false;
  if([partial length] < (NSUInteger)GLLM_MATRIX_SPLIT_PARTS*batch*w->rows*sizeof(float))return false;
  id<MTLComputePipelineState> pipe=gllm_metal_matrix_pipeline_variant(quant,MATRIX_SPLIT);
  if(pipe==nil)return false;

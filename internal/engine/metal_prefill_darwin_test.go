@@ -26,6 +26,11 @@ func metalPrefillFixtureWithFFN(t testing.TB, arch string, hidden int, downType 
 		for range rows {
 			var row []byte
 			switch typ {
+			case GGMLTypeQ4_1:
+				row = randomQ4_1Row(rng, cols)
+				for b := 0; b < len(row); b += 20 {
+					row[b+1], row[b+3] = 0x14, 0xa0
+				}
 			case GGMLTypeQ4_K:
 				row = randomQ4KRow(rng, cols)
 				for b := 0; b < len(row); b += 144 {
@@ -236,6 +241,7 @@ func TestMetalWholePrefillSplitFFNDown(t *testing.T) {
 	}{
 		{"ministral", GGMLTypeQ6_K, "0"},
 		{"qwen3", GGMLTypeQ8_0, "1"},
+		{"mistral3", GGMLTypeQ4_1, "1"},
 	} {
 		t.Run(fixture.arch, func(t *testing.T) {
 			t.Setenv("GOPHERLLM_METAL_CONCURRENT_PREFILL", fixture.concurrent)

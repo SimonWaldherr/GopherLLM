@@ -97,7 +97,7 @@ func TestMetalWholePrefillModelParity(t *testing.T) {
 }
 
 func TestMetalMinistralShortPrefillModel(t *testing.T) {
-	testMetalDenseShortPrefillModel(t, "GOPHERLLM_MINISTRAL_MODEL", "ministral", "mistral3")
+	testMetalDenseShortPrefillModel(t, "GOPHERLLM_MINISTRAL_MODEL", "ministral", "mistral3", "llama")
 }
 
 func TestMetalQwen3ShortPrefillModel(t *testing.T) {
@@ -125,8 +125,17 @@ func testMetalDenseShortPrefillModel(t *testing.T, modelEnv string, architecture
 	}
 	const prefix = 128
 	sizes := []int{1, 2, 4, 8, 9, 12, 15, 16}
+	modes := [2]string{"0", "1"}
 	setting, route := "GOPHERLLM_METAL_WHOLE_PREFILL", "mixed → resident"
 	switch os.Getenv("GOPHERLLM_PREFILL_SHORT_AB") {
+	case "mistral":
+		if r.arch != "ministral" && r.arch != "mistral3" && !metalMistralSmall(r.config) {
+			t.Fatal("requires Ministral or Mistral Small")
+		}
+		sizes = []int{1}
+		modes[1] = "" // Exercise the runtime shape check.
+		t.Setenv("GOPHERLLM_METAL_PREFILL_SINGLE_VECTOR", "1")
+		setting, route = "GOPHERLLM_METAL_MINISTRAL_DECODE", "single-vector → Mistral"
 	case "compact":
 		sizes = []int{4, 5, 6, 7}
 		setting, route = "GOPHERLLM_METAL_SHORT_PREFILL_MATRIX", "vector → automatic tile"
@@ -165,7 +174,7 @@ func testMetalDenseShortPrefillModel(t *testing.T, modelEnv string, architecture
 					q8 := useQ8Activations.Swap(false)
 					defer useQ8Activations.Store(q8)
 					for mode := range exact {
-						t.Setenv(setting, fmt.Sprint(mode))
+						t.Setenv(setting, modes[mode])
 						if err := r.prefillBatchedAt(context.Background(), k, b, tokens[depth:depth+n], depth, &exact[mode]); err != nil {
 							t.Fatal(err)
 						}
@@ -193,7 +202,7 @@ func testMetalDenseShortPrefillModel(t *testing.T, modelEnv string, architecture
 				}
 				var nextByMode [2]uint32
 				for i, mode := range []int{0, 1, 1, 0, 0, 1, 1, 0, 0, 1} {
-					t.Setenv(setting, fmt.Sprint(mode))
+					t.Setenv(setting, modes[mode])
 					begin := time.Now()
 					err := r.prefillBatchedAt(context.Background(), k, b, tokens[depth:depth+n], depth, nil)
 					elapsed := time.Since(begin)
@@ -212,6 +221,9 @@ func testMetalDenseShortPrefillModel(t *testing.T, modelEnv string, architecture
 						t.Fatalf("unstable greedy token in mode %d: %d != %d", mode, next, nextByMode[mode])
 					}
 					times[mode] = append(times[mode], elapsed)
+				}
+				if setting == "GOPHERLLM_METAL_MINISTRAL_DECODE" && nextByMode[0] != nextByMode[1] {
+					t.Fatalf("single-token greedy choices differ: %v", nextByMode)
 				}
 				before, after := specABDuration(times[0]), specABDuration(times[1])
 				t.Logf("%s: %s → %s (%.1f → %.1f tokens/s), greedy %v, FP32 L2 %.3g, FP32 greedy %d", route, before, after, float64(n)/before.Seconds(), float64(n)/after.Seconds(), nextByMode, relative, fp32Token)

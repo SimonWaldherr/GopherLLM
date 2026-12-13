@@ -625,6 +625,8 @@ static bool gllm_metal_init_q6k(void) {
 	}
 }
 
+// Distinguish affine 32-value blocks from 256-value Q4_K blocks.
+enum { GLLMDecodeQ41 = 41 };
 #include "matrix.h"
 #include "verify.h"
 #include "coalesced.h"
@@ -1546,6 +1548,18 @@ static void gllm_metal_release_weight(void* handle) {
 #include "qwen4_ple.h"
 #include "inkling_attention.h"
 #include "inkling_graph.h"
+
+// gllm_metal_encode_quantized_to dispatches the batched matvec kernel
+// matching quant (4=Q4_K, 6=Q6_K, 8=Q8_0, GLLMDecodeQ41=Q4_1) onto an already-open encoder, so a
+// caller can chain several matrices into one command buffer instead of one
+// command buffer (and one CPU/GPU synchronization) per matrix.
+static void gllm_metal_encode_quantized_to(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w, uint32_t quant, id<MTLBuffer> x, id<MTLBuffer> out, int batch, int rows_per_group) {
+	if (quant == 4) gllm_metal_encode_q4k_to(enc, w, x, out, batch, rows_per_group);
+	else if (quant == 6) gllm_metal_encode_q6k_to(enc, w, x, out, batch, rows_per_group);
+	else if (quant == GLLMDecodeQ41) gllm_metal_encode_packed(enc, w, x, out, batch);
+	else gllm_metal_encode_q8_0_to(enc, w, x, out, batch);
+}
+
 #include "decode.h"
 #include "qwen4_delta.h"
 #include "qwen4_hc.h"
@@ -1591,16 +1605,6 @@ static bool gllm_metal_ensure_batch_qkv_buffers(GLLMMetalWeight* wq, GLLMMetalWe
 		gllm_metal_ensure_batch_buffer(&gllm_batch_workspace.v, v_len);
 }
 
-// gllm_metal_encode_quantized_to dispatches the batched matvec kernel
-// matching quant (4=Q4_K, 6=Q6_K, 8=Q8_0) onto an already-open encoder, so a
-// caller can chain several matrices into one command buffer instead of one
-// command buffer (and one CPU/GPU synchronization) per matrix.
-static void gllm_metal_encode_quantized_to(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w, uint32_t quant, id<MTLBuffer> x, id<MTLBuffer> out, int batch, int rows_per_group) {
-	if (quant == 4) gllm_metal_encode_q4k_to(enc, w, x, out, batch, rows_per_group);
-	else if (quant == 6) gllm_metal_encode_q6k_to(enc, w, x, out, batch, rows_per_group);
-	else gllm_metal_encode_q8_0_to(enc, w, x, out, batch);
-}
-
 #include "prefill.h"
 #include "encoder.h"
 
@@ -1629,9 +1633,9 @@ static int gllm_decode_project_qkv(void* ptr, int layer, const float* x, float* 
 		uint32_t q_quant = l->quant[0], k_quant = l->quant[1], v_quant = l->quant[2];
 		if (wq == NULL || wk == NULL || wv == NULL || x == NULL || q_out == NULL || k_out == NULL || v_out == NULL ||
 			wq->weights == nil || wk->weights == nil || wv->weights == nil ||
-			(q_quant != 4 && q_quant != 6 && q_quant != 8) ||
-			(k_quant != 4 && k_quant != 6 && k_quant != 8) ||
-			(v_quant != 4 && v_quant != 6 && v_quant != 8) ||
+			(q_quant != 4 && q_quant != 6 && q_quant != 8 && q_quant != GLLMDecodeQ41) ||
+			(k_quant != 4 && k_quant != 6 && k_quant != 8 && k_quant != GLLMDecodeQ41) ||
+			(v_quant != 4 && v_quant != 6 && v_quant != 8 && v_quant != GLLMDecodeQ41) ||
 			!gllm_metal_init_q4k() || !gllm_metal_init_q6k() || !gllm_metal_init_q8_0()) {
 			return 0;
 		}
@@ -3680,6 +3684,10 @@ func (d *Decoder) Close() {
 		clear(d.sharedV)
 	}
 }
+
+// DecodeQ4_1 identifies affine Q4_1 in Decoder.BindLayer and BindOutput.
+const DecodeQ4_1 = C.GLLMDecodeQ41
+
 func (d *Decoder) BindLayer(index int, w [7]*Weight, quant [7]uint32, norm, ffn, qnorm, knorm []float32, window int) bool {
 	if d == nil || d.ptr == nil || index < 0 || index >= d.layers || len(norm) != d.dim || len(ffn) != d.dim || (len(qnorm) != 0 && len(qnorm) != 128) || (len(knorm) != 0 && len(knorm) != 128) {
 		return false
@@ -3687,7 +3695,7 @@ func (d *Decoder) BindLayer(index int, w [7]*Weight, quant [7]uint32, norm, ffn,
 	rows := [7]int{d.heads * 128, d.kvheads * 128, d.kvheads * 128, d.dim, d.hidden, d.hidden, d.dim}
 	cols := [7]int{d.dim, d.dim, d.dim, d.heads * 128, d.dim, d.dim, d.hidden}
 	for i, v := range w {
-		if v == nil || v.ptr == nil || v.rows != rows[i] || v.cols != cols[i] || (quant[i] != 4 && quant[i] != 6 && quant[i] != 8) {
+		if v == nil || v.ptr == nil || v.rows != rows[i] || v.cols != cols[i] || (quant[i] != 4 && quant[i] != 6 && quant[i] != 8 && quant[i] != DecodeQ4_1) {
 			return false
 		}
 	}
@@ -3829,7 +3837,7 @@ func (d *Decoder) Step(input, sn, cs []float32, pairs, pos int, interleaved bool
 }
 
 func (d *Decoder) BindOutput(w *Weight, quant uint32) bool {
-	if d == nil || d.ptr == nil || w == nil || w.ptr == nil || w.cols != d.dim || w.rows <= 0 || (quant != 4 && quant != 6 && quant != 8 && quant != 16) {
+	if d == nil || d.ptr == nil || w == nil || w.ptr == nil || w.cols != d.dim || w.rows <= 0 || (quant != 4 && quant != 6 && quant != 8 && quant != 16 && quant != DecodeQ4_1) {
 		return false
 	}
 	ok := bool(C.gllm_decode_output(d.ptr, w.ptr, C.uint32_t(quant)))

@@ -47,16 +47,18 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		t.Setenv("GOPHERLLM_METAL_MINISTRAL_DECODE", "0")
 	} else if os.Getenv("GOPHERLLM_MINISTRAL_DECODE_AB") == "1" {
 		axis, setting = "ministral", "GOPHERLLM_METAL_MINISTRAL_DECODE"
+	} else if os.Getenv("GOPHERLLM_ATTENTION_MID_AB") == "1" {
+		axis, setting = "mid", "GOPHERLLM_METAL_DENSE_MID_ATTENTION"
 	} else if os.Getenv("GOPHERLLM_ATTENTION_WIDE_AB") == "1" {
 		axis, setting = "wide", "GOPHERLLM_METAL_DENSE_WIDE_ATTENTION"
 	} else if os.Getenv("GOPHERLLM_ATTENTION_SINGLE_AB") == "1" {
 		axis, setting = "single", "GOPHERLLM_METAL_DENSE_SINGLE_ATTENTION_TILE"
 	}
 	wideTiles := axis == "wide"
-	reordered := wideTiles || axis == "ministral"
+	reordered := wideTiles || axis == "mid" || axis == "ministral"
 	depth := 160
 	minDepth := 32
-	if axis == "paired" {
+	if axis == "paired" || axis == "mid" {
 		depth = 4096
 	}
 	if wideTiles {
@@ -98,7 +100,7 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 	// Pairing by itself is bitwise exact. Width changes can reassociate the
 	// sum, so isolate them from the pairing and projection comparisons.
 	t.Setenv("GOPHERLLM_METAL_DENSE_MID_ATTENTION", "0")
-	if axis == "kernels" {
+	if axis == "kernels" || axis == "mid" {
 		t.Setenv("GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION", "")
 	}
 	modes := [2]string{"0", "1"}
