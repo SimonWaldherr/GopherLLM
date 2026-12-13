@@ -45,15 +45,29 @@ GLLM_METAL_KV_SOURCE
 " if(i<n)gllm_kv_store(y,ulong(pos)*n+i,x[i]);\n"
 "}\n"
 "kernel void dec_add(device float* x [[buffer(0)]],const device float* y [[buffer(1)]],constant uint& n [[buffer(2)]],uint i [[thread_position_in_grid]]) { if(i<n)x[i]+=y[i]; }\n"
+"constant bool dec_qwen3_small [[function_constant(7)]];\n"
 "kernel void dec_add_norm(device float* x [[buffer(0)]],const device float* update [[buffer(1)]],const device float* w [[buffer(2)]],device float* y [[buffer(3)]],constant NP& p [[buffer(4)]],uint tid [[thread_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]],uint sg [[simdgroup_index_in_threadgroup]],uint group [[threadgroup_position_in_grid]]) {\n"
 " threadgroup float sums[8];\n"
 " float sum=0; uint base=group*p.n;\n"
-" for(uint i=tid;i<p.n;i+=256){float v=x[base+i]+update[base+i];x[base+i]=v;sum+=v*v;}\n"
+// At width 1024 each thread can keep its four residuals across the reduction.
+" bool small=is_function_constant_defined(dec_qwen3_small) && dec_qwen3_small;\n"
+" float vals[4];\n"
+" if(small){\n"
+"  #pragma clang loop unroll(full)\n"
+"  for(uint j=0;j<4;j++){uint i=tid+256*j;float v=x[i]+update[i];x[i]=v;vals[j]=v;sum+=v*v;}\n"
+" }else{\n"
+"  for(uint i=tid;i<p.n;i+=256){float v=x[base+i]+update[base+i];x[base+i]=v;sum+=v*v;}\n"
+" }\n"
 " sum=simd_sum(sum); if(lane==0) sums[sg]=sum;\n"
 " threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 " float total=simd_sum(lane<8?sums[lane]:0.0f);\n"
 " float scale=rsqrt(total/float(p.n)+p.eps);\n"
-" for(uint i=tid;i<p.n;i+=256) y[base+i]=x[base+i]*scale*w[i];\n"
+" if(small){\n"
+"  #pragma clang loop unroll(full)\n"
+"  for(uint j=0;j<4;j++){uint i=tid+256*j;y[i]=vals[j]*scale*w[i];}\n"
+" }else{\n"
+"  for(uint i=tid;i<p.n;i+=256) y[base+i]=x[base+i]*scale*w[i];\n"
+" }\n"
 "}\n"
 "struct RKP { uint q_elems; uint kv_elems; uint pairs; uint pos; uint interleaved; float temperature; };\n"
 "kernel void dec_rope_kv(const device float* q_in [[buffer(0)]],device float* q_out [[buffer(1)]],const device float* k_in [[buffer(2)]],device uchar* k_cache [[buffer(3)]],const device float* v_in [[buffer(4)]],device uchar* v_cache [[buffer(5)]],const device float* sn [[buffer(6)]],const device float* cs [[buffer(7)]],constant RKP& p [[buffer(8)]],uint i [[thread_position_in_grid]]) {\n"
@@ -116,6 +130,17 @@ GLLM_METAL_KV_SOURCE
 " uint kv=head/(p.heads/p.kvheads),start=p.start+part*32,end=min(start+32,p.pos+1);\n"
 " float4 query=dec_attention_vector(q,head*128+lane);\n"
 " DecAttentionTile tile={float4(0),-INFINITY,0};\n"
+// Unroll complete groups so KV loads can overlap. Keep the online softmax
+// in position order, including the final one to seven rows of a tile.
+" if(is_function_constant_defined(dec_qwen3_small) && dec_qwen3_small) {\n"
+"  for(;start+8<=end;start+=8){\n"
+"   #pragma clang loop unroll(full)\n"
+"   for(uint j=0;j<8;j++){\n"
+"    ulong i=ulong(start+j)*p.stride+kv*128+lane;\n"
+"    dec_attention_update(tile,query,gllm_kv_vector(k,i),gllm_kv_vector(v,i),p.scale);\n"
+"   }\n"
+"  }\n"
+" }\n"
 " for(uint t=start;t<end;t++) {\n"
 "  ulong i=ulong(t)*p.stride+kv*128+lane;\n"
 "  dec_attention_update(tile,query,gllm_kv_vector(k,i),gllm_kv_vector(v,i),p.scale);\n"
@@ -562,6 +587,7 @@ static id<MTLComputePipelineState> gllm_dec_q4_reference[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_q4_words[2]={nil};
 typedef enum { GLLMDecDefault, GLLMDecWords, GLLMDecMinistral, GLLMDecQwen3Small } GLLMDecProjection;
 static id<MTLComputePipelineState> gllm_dec_ministral_q4, gllm_dec_ministral_gate, gllm_dec_ministral_q6;
+static id<MTLComputePipelineState> gllm_dec_small_norm=nil,gllm_dec_small_attention[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_q41=nil,gllm_dec_q41_gate=nil,gllm_dec_q41_short=nil;
 static id<MTLComputePipelineState> gllm_dec_parallel_max=nil;
 static id<MTLComputePipelineState> gllm_dec_mid_attention=nil;
@@ -633,6 +659,11 @@ static bool gllm_decode_init(void) {
    gllm_dec_ministral_gate=gllm_decode_specialization(lib,@"dec_q4_gate_up",options,256);
    [options reset];
    gllm_dec_ministral_q6=gllm_decode_specialization(lib,@"dec_ministral_q6",options,256);
+   [options setConstantValue:&specialize type:MTLDataTypeBool atIndex:7];
+   gllm_dec_small_norm=gllm_decode_specialization(lib,@"dec_add_norm",options,256);
+   gllm_dec_small_attention[0]=gllm_decode_specialization(lib,@"dec_attention_short",options,128);
+   gllm_dec_small_attention[1]=gllm_decode_specialization(lib,@"dec_attention_medium",options,256);
+   [options reset];
    gllm_dec_q41=gllm_decode_specialization(lib,@"dec_q41",options,256);
    gllm_dec_q41_gate=gllm_decode_specialization(lib,@"dec_q41_gate_up",options,256);
    uint32_t rows=2;
@@ -952,8 +983,9 @@ static void gllm_decode_add(id<MTLComputeCommandEncoder> e,GLLMDecoder* d) {
  [e setComputePipelineState:gllm_dec_pipes[3]];[e setBuffer:d->x offset:0 atIndex:0];[e setBuffer:d->proj offset:0 atIndex:1];
  uint32_t n=d->dim;[e setBytes:&n length:sizeof(n) atIndex:2];[e dispatchThreadgroups:MTLSizeMake((n+255)/256,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
 }
-static void gllm_decode_add_norm(id<MTLComputeCommandEncoder> e,id<MTLBuffer> x,id<MTLBuffer> proj,id<MTLBuffer> w,id<MTLBuffer> out,int n,float eps) {
- [e setComputePipelineState:gllm_dec_pipes[19]];[e setBuffer:x offset:0 atIndex:0];[e setBuffer:proj offset:0 atIndex:1];
+static void gllm_decode_add_norm(id<MTLComputeCommandEncoder> e,id<MTLBuffer> x,id<MTLBuffer> proj,id<MTLBuffer> w,id<MTLBuffer> out,int n,float eps,GLLMDecProjection projection) {
+ bool small=projection==GLLMDecQwen3Small && n==1024 && gllm_dec_small_norm!=nil;
+ [e setComputePipelineState:(small?gllm_dec_small_norm:gllm_dec_pipes[19])];[e setBuffer:x offset:0 atIndex:0];[e setBuffer:proj offset:0 atIndex:1];
  [e setBuffer:w offset:0 atIndex:2];[e setBuffer:out offset:0 atIndex:3];
  GLLMNormParams p={(uint32_t)n,eps};[e setBytes:&p length:sizeof(p) atIndex:4];
  [e dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
@@ -1197,6 +1229,10 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   uint32_t chunks=(pos-start+32)/32;
   GLLMAttentionParams ap={(uint32_t)d->heads,(uint32_t)d->kvheads,128,stride,(uint32_t)pos,start,chunks,d->scale};
   id<MTLComputePipelineState> short_pipe=gllm_decode_kv_pipeline(d,chunks<=4?15:(chunks<=8?16:17));
+  if(projection==GLLMDecQwen3Small && !d->halfKV && chunks<=8){
+   id<MTLComputePipelineState> small=gllm_dec_small_attention[chunks<=4?0:1];
+   if(small!=nil)short_pipe=small;
+  }
   uint32_t threads=chunks<=4?128:(chunks<=8?256:512);
   // One SIMD group already has the complete weighted sum and denominator.
   if(chunks==1 && single_attention_tile) {
@@ -1245,7 +1281,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   else gllm_decode_matvec(e,l,3,d->attn,d->proj,schedule,separate,projection);
   gllm_decode_barrier(e,concurrent);
   if(fused_norm) {
-   gllm_decode_add_norm(e,d->x,d->proj,l->ffnNorm,d->xn,d->dim,d->eps);
+   gllm_decode_add_norm(e,d->x,d->proj,l->ffnNorm,d->xn,d->dim,d->eps,projection);
    gllm_decode_barrier(e,concurrent);
   } else {
    gllm_decode_add(e,d);
@@ -1266,7 +1302,7 @@ static bool gllm_decode_step(void* ptr,const float* input,const float* sn,const 
   gllm_decode_barrier(e,concurrent);
   if(fused_norm) {
    id<MTLBuffer> nextNorm=layer+1<d->layers?d->layer[layer+1].norm:d->outputNorm;
-   gllm_decode_add_norm(e,d->x,d->proj,nextNorm,d->xn,d->dim,d->eps);
+   gllm_decode_add_norm(e,d->x,d->proj,nextNorm,d->xn,d->dim,d->eps,projection);
    gllm_decode_barrier(e,concurrent);
   } else {
    gllm_decode_add(e,d);

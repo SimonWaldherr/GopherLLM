@@ -174,12 +174,38 @@ the layer projections and four on the vocabulary projection. Combining
 Gate, Up and SiLU saves two dispatches per layer. Submitting the first
 three layers early lets the GPU start while the CPU encodes the rest.
 
-On an M2 Max with 32 GB, the previous resident decoder reached a median
-354.85 tokens/s and the tuned decoder reached 395.23 tokens/s (+11.4%).
-Each binary ran eight times in alternating order (A, B, B, A) with 33
-prompt tokens and 96 generated tokens. All 16 greedy outputs matched.
-Rates exclude loading and prompt processing. A separate checkpoint test
-compared the full FP32 logits bit for bit at every step.
+For a 1,024-wide residual, each Metal thread keeps four updated values
+in registers until RMSNorm finishes. With FP32 K/V and up to 256 visible
+positions, the short attention kernels process eight positions at a time
+in the original softmax order. The tail uses the same loop as the
+generic pipeline. The decoder falls back to the generic kernels when a
+specialization is unavailable.
+
+The earlier projection and scheduling changes raised median throughput
+from 354.85 to 395.23 tokens/s on an M2 Max with 32 GB. The following
+runs on the same Mac compare that compact decoder (`a99096d`) with the
+new RMSNorm and attention kernels. Each row gives the median of eight
+runs per binary, ordered A, B, B, A. All runs used the same 33-token
+prompt. Rates exclude loading and prompt processing.
+
+| Run | Generated tokens | Previous tokens/s | New tokens/s |
+| --- | ---: | ---: | ---: |
+| Initial comparison | 96 | 382.59 | 403.09 |
+| Higher system load | 96 | 167.66 | 173.75 |
+| Final build after tests | 96 | 394.03 | **410.22** |
+| Longer generation | 256 | 273.70 | 207.97 |
+| Longer generation, repeat | 256 | 375.12 | 388.64 |
+
+All greedy outputs matched at each length. The new binary ranged from
+95.53 to 378.71 tokens/s in the first 256-token run and from 387.84 to
+392.73 in the repeat. To reduce the effect of changing load, a separate
+diagnostic interleaved the kernels at each position on independent
+caches. Over positions 32–287, two trials measured 390 → 408 and
+391 → 409 steps/s. Throughput over longer contexts can differ.
+
+The checkpoint test compares all FP32 logits bit for bit through 256
+decode steps and verifies the final K/V state. It crosses the attention
+kernel boundaries at 128 and 256 positions.
 
 To compare the original resident schedule with the automatic schedule
 in the current binary, run

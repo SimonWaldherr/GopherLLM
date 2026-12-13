@@ -451,7 +451,8 @@ func TestMetalQwen3AffineCheckpoint(t *testing.T) {
 		t.Fatal("requires Qwen3-0.6B with a Q4_1 output matrix")
 	}
 	prompt := r.tok.Encode("List the integers from 1 to 200 in order.")
-	const steps = 96
+	// Cross both short attention boundaries (128 and 256 positions).
+	const steps = 256
 	var cache [2]*KVCache
 	var buf [2]*DecodeBuffer
 	var logits [2][]float32
