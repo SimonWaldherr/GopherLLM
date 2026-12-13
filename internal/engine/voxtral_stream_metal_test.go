@@ -122,6 +122,12 @@ func TestVoxtralMetalOfflinePrefillMatchesSerial(t *testing.T) {
 	if batch.physical != prefix || batch.decoder.PrefillScratchBytes() != 0 {
 		t.Fatal("offline prefill did not publish its prefix and release scratch")
 	}
+	restored := makeDecoder()
+	snapshot := batch.snapshotPrefix()
+	if snapshot == nil || !restored.restorePrefix(snapshot) || restored.restorePrefix(snapshot) {
+		t.Fatal("only a fresh decoder should accept the saved prefix")
+	}
+	fromCache := make([]float32, dim)
 	before, after := make([]float32, dim), make([]float32, dim)
 	for pos := range prefix + suffix {
 		row := input[pos*dim : (pos+1)*dim]
@@ -136,6 +142,11 @@ func TestVoxtralMetalOfflinePrefillMatchesSerial(t *testing.T) {
 		if err != nil || got != want {
 			t.Fatalf("position %d: token %d, want %d (%v)", pos, got, want, err)
 		}
+		cached, err := restored.step(row, pos, true, nil, fromCache)
+		if err != nil || cached != got {
+			t.Fatalf("position %d: restored token %d, want %d (%v)", pos, cached, got, err)
+		}
+		metalDenseMemoryExact(t, "restored decoder output", fromCache, after)
 		for i, v := range after {
 			if delta := math.Abs(float64(v - before[i])); delta > 2e-4 || math.IsNaN(delta) {
 				t.Fatalf("position %d dimension %d: batched %g, serial %g", pos, i, v, before[i])

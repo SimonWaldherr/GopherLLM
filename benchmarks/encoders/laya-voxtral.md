@@ -414,3 +414,55 @@ not measure sustained streaming throughput. Whole-process peak RSS includes
 checkpoint opening and the final stream. Its medians were 5.38 → 5.44 GiB
 for Q4_K_M and 5.13 → 5.62 GiB for Q6_K, with varying file page residency
 between processes.
+
+## Warm starts and short streaming batches
+
+With an open `VoxtralModel`, the first `NewSession` saves the fixed left
+silence. Later sessions copy the encoder history and reuse the adapter
+output. Metal also copies the decoder K/V rows for BOS and known padding
+into the new decoder. The first position that can emit text always runs
+in the session. No microphone samples or transcript tokens enter the cache.
+
+The encoder and decoder K/V copies have separate 64 MiB and 16 MiB limits.
+If the encoder exceeds its limit, warmup runs normally. If only the decoder
+exceeds its limit, the session still reuses the encoder. Closing the model
+releases both copies after the active session closes. The single-recording
+constructor skips the cache.
+
+On an M2 Max with 32 GiB, Metal and eight workers, these means cover five
+session starts on each path after warmup. Model loading, transcription
+and session teardown are outside the timer.
+
+| Voxtral Mini 4B Realtime 2602 | Recompute silence | Reuse encoder and decoder |
+| --- | ---: | ---: |
+| Q4_K_M | 352.5 ms | 7.7 ms |
+| Q6_K | 350.4 ms | 5.9 ms |
+
+A 200 ms chunk produces about ten encoder frames. For batches of 2–16
+frames with at least 1,024 input and output channels, the Accelerate path
+splits output channels across up to eight workers. Each worker writes
+directly into its columns of the output matrix.
+
+The streaming comparison used a 5.63 s synthesized English clip in 200 ms
+chunks, with one warmup and three timed sessions per checkpoint. The
+baseline already reused the encoder history. First text includes session
+creation and measures computation with no wait between chunks. Throughput
+covers all pushes and the final flush, excluding session startup.
+
+| GGUF | First nonempty text | Audio seconds per second |
+| --- | ---: | ---: |
+| Q4_K_M | 1.72 → 1.25 s | 0.682 → 0.970 |
+| Q6_K | 1.59 → 1.22 s | 0.711 → 0.791 |
+
+All runs returned the same 90-byte transcript. The benchmark also checks
+each intermediate result against the warmup session in the same process.
+To reproduce, supply mono 16 kHz little-endian float32 PCM without a header.
+
+```sh
+export GOPHERLLM_VOXTRAL_MODEL=/path/to/voxtral.gguf
+export GOPHERLLM_VOXTRAL_PCM=/path/to/speech.f32
+go test -tags metal ./internal/engine -run '^$' \
+  -bench '^BenchmarkVoxtralSessionStartup$' -benchtime=5x -benchmem
+go test -tags metal ./internal/engine -run '^$' \
+  -bench '^BenchmarkVoxtralStreamCheckpoint$' -benchtime=3x -benchmem -v
+```

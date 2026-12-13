@@ -15,6 +15,7 @@ type voxtralMetalDecoder struct {
 	owned                                  []*metalbackend.Weight
 	refs                                   []*metalbackend.Weight
 	physical, capacity, window             int
+	layers, kvWidth                        int
 	borrowedWeightBytes, copiedWeightBytes int64
 	interleaved                            bool
 	inv, sin, cos                          []float32
@@ -25,7 +26,11 @@ func newVoxtralFastDecoder(cfg VoxtralRealtimeConfig, w VoxtralRealtimeWeights, 
 	if !MetalAvailable() || dc.HeadDim != 128 || dc.SlidingWindow <= 1 || dc.SlidingWindow > 8192 {
 		return nil
 	}
-	s := &voxtralMetalDecoder{capacity: min(256, dc.SlidingWindow+256), window: dc.SlidingWindow, interleaved: cfg.RopeInterleaved, inv: standardRopeInvFreqSlice(128, dc.RopeTheta)}
+	s := &voxtralMetalDecoder{
+		capacity: min(256, dc.SlidingWindow+256), window: dc.SlidingWindow,
+		layers: len(w.Decoder.Layers), kvWidth: dc.NKVHeads * dc.HeadDim,
+		interleaved: cfg.RopeInterleaved, inv: standardRopeInvFreqSlice(128, dc.RopeTheta),
+	}
 	s.decoder = metalbackend.NewDecoder(dc.HiddenSize, dc.IntermediateSize, dc.NHeads, dc.NKVHeads, len(w.Decoder.Layers), s.capacity, dc.Epsilon, float32(1/math.Sqrt(128)), w.Decoder.OutputNorm)
 	if s.decoder == nil {
 		return nil
@@ -126,6 +131,43 @@ func (s *voxtralMetalDecoder) prefillPrefix(ctx context.Context, input []float32
 		s.physical = batch
 	}
 	return ok, err
+}
+
+func (s *voxtralMetalDecoder) snapshotPrefix() *voxtralDecoderPrefix {
+	// Keep the optional decoder copy below 16 MiB even for unusual checkpoints.
+	const maxFloats = (16 << 20) / 4
+	n := s.physical
+	if n <= 0 || s.layers <= 0 || s.kvWidth <= 0 || s.kvWidth > maxFloats/2/n/s.layers {
+		return nil
+	}
+	p := &voxtralDecoderPrefix{
+		steps: n, width: s.kvWidth,
+		k: audioMatrixRows(s.layers, n*s.kvWidth),
+		v: audioMatrixRows(s.layers, n*s.kvWidth),
+	}
+	for l := range s.layers {
+		for pos := range n {
+			offset := pos * s.kvWidth
+			if !s.decoder.Cache(l, pos, p.k[l][offset:], p.v[l][offset:], false) {
+				return nil
+			}
+		}
+	}
+	return p
+}
+
+func (s *voxtralMetalDecoder) restorePrefix(p *voxtralDecoderPrefix) bool {
+	if s.physical != 0 || p.steps <= 0 || p.steps > s.capacity || p.width != s.kvWidth || len(p.k) != s.layers || len(p.v) != s.layers {
+		return false
+	}
+	for layer := range s.layers {
+		if !s.decoder.CacheAppend(layer, 0, p.steps, p.k[layer], p.v[layer]) {
+			// Leave physical at zero so ordinary prefill overwrites every layer.
+			return false
+		}
+	}
+	s.physical = p.steps
+	return true
 }
 
 func (s *voxtralMetalDecoder) step(input []float32, pos int, generate bool, residual, normed []float32) (int, error) {

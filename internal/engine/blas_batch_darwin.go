@@ -66,6 +66,10 @@ func (t *voxtralWeightExpansion) runRows(start, end int) {
 }
 
 func blasMatvecBatch(w Weight, xs, outs [][]float32) {
+	blasMatvecBatchWorkers(w, xs, outs, 1)
+}
+
+func blasMatvecBatchWorkers(w Weight, xs, outs [][]float32, workers int) {
 	if len(xs) == 0 {
 		return
 	}
@@ -94,7 +98,11 @@ func blasMatvecBatch(w Weight, xs, outs [][]float32) {
 		ensureLenNoClear(&b.output, len(xs)*rows)
 		output = b.output
 	}
-	voxtralblas.Mul(len(xs), rows, cols, w.F32, input, output)
+	if workers > 1 && rows >= 1024 && cols >= 1024 {
+		voxtralblas.Project(len(xs), rows, cols, workers, w.F32, input, output)
+	} else {
+		voxtralblas.Mul(len(xs), rows, cols, w.F32, input, output)
+	}
 	if !directOutput {
 		for i := range outs {
 			copy(outs[i], output[i*rows:(i+1)*rows])

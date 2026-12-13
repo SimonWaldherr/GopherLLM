@@ -46,15 +46,16 @@ func WithVoxtralMetal(enabled bool) VoxtralOption {
 // All lifecycle methods are safe to call concurrently. Do not copy a model.
 // The zero value is closed; use OpenVoxtral.
 type VoxtralModel struct {
-	mu     sync.Mutex
-	source *VoxtralRealtimeSession
-	active bool
-	closed bool
+	mu      sync.Mutex
+	source  *VoxtralRealtimeSession
+	silence voxtralSilencePrefix
+	active  bool
+	closed  bool
 }
 
 // OpenVoxtral maps a local GGUF, loads its tokenizer, and prepares weights
-// once. No network access or audio capture is performed. NewSession warms
-// the silence prefix for each recording before accepting live audio.
+// once. No network access or audio capture is performed. NewSession reuses
+// the fixed silence prefix and starts a fresh decoder for each recording.
 func OpenVoxtral(ctx context.Context, path string, opts ...VoxtralOption) (*VoxtralModel, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -130,10 +131,15 @@ func openVoxtralBytes(ctx context.Context, data []byte, mmap *MmapFile, opts ...
 	return &VoxtralModel{source: source}, nil
 }
 
-// NewSession reserves the model and warms a fresh frontend and decoder.
+// NewSession reserves the model for one recording. Sessions can reuse the
+// fixed silence prefix. All subsequent audio and decoder state is private.
 // Close the returned session even after Flush or an inference failure.
 // Busy is returned immediately rather than blocking a caller indefinitely.
 func (m *VoxtralModel) NewSession(ctx context.Context) (*VoxtralRealtimeSession, error) {
+	return m.newSession(ctx, &m.silence)
+}
+
+func (m *VoxtralModel) newSession(ctx context.Context, prefix *voxtralSilencePrefix) (*VoxtralRealtimeSession, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -150,7 +156,7 @@ func (m *VoxtralModel) NewSession(ctx context.Context) (*VoxtralRealtimeSession,
 	source := m.source
 	s := &VoxtralRealtimeSession{owner: m, metalMapping: source.metalMapping, cfg: source.cfg, weights: source.weights, tokenizer: source.tokenizer, tokenTypes: source.tokenTypes, eosID: source.eosID, bosID: source.bosID, disableFast: source.disableFast}
 	m.mu.Unlock()
-	if _, err := s.Push(ctx, nil, false); err != nil {
+	if _, err := s.push(ctx, nil, false, prefix); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -186,6 +192,7 @@ func (m *VoxtralModel) releaseLocked() error {
 	}
 	source := m.source
 	m.source = nil
+	m.silence = voxtralSilencePrefix{}
 	return source.Close()
 }
 

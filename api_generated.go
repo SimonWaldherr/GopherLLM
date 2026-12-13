@@ -2690,8 +2690,8 @@ func WithVoxtralMetal(enabled bool) VoxtralOption {
 type VoxtralModel = engineimpl.VoxtralModel
 
 // OpenVoxtral maps a local GGUF, loads its tokenizer, and prepares weights
-// once. No network access or audio capture is performed. NewSession warms
-// the silence prefix for each recording before accepting live audio.
+// once. No network access or audio capture is performed. NewSession reuses
+// the fixed silence prefix and starts a fresh decoder for each recording.
 func OpenVoxtral(ctx context.Context, path string, opts ...VoxtralOption) (*VoxtralModel, error) {
 	return engineimpl.OpenVoxtral(ctx, path, opts...)
 }

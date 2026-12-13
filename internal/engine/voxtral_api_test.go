@@ -185,3 +185,28 @@ func TestVoxtralConcurrentCloseAndPush(t *testing.T) {
 		t.Fatal("retained weights")
 	}
 }
+
+func TestVoxtralSilencePrefixIsolation(t *testing.T) {
+	m := tinyVoxtralHost()
+	defer m.Close()
+	for range 3 {
+		s, err := m.NewSession(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.silence.audio == nil || m.silence.audio.encoder.scratch.q.data != nil {
+			t.Fatal("expected a cached prefix without encoder scratch")
+		}
+		for _, data := range [][]float32{s.audio.samples, s.audio.encoder.kHead[0], s.audio.encoder.vHead[0], s.audio.conv[0].rows[0]} {
+			if math.IsNaN(float64(data[0])) {
+				t.Fatal("session inherited another recording's state")
+			}
+			data[0] = float32(math.NaN())
+		}
+		s.Close()
+	}
+	m.Close()
+	if m.silence.audio != nil {
+		t.Fatal("closed model retained the silence prefix")
+	}
+}

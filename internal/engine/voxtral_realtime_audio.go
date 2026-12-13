@@ -485,6 +485,12 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 		stride, cacheOffset = state.stride, state.cacheStart*headDim
 	}
 
+	// A 200 ms push produces ten frames. Split these narrow GEMMs by output
+	// channel and let Accelerate schedule larger batches itself.
+	workers := 1
+	if n >= 2 && n <= 16 {
+		workers = min(8, numThreads())
+	}
 	for li := range weights.Encoder.Layers {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -496,9 +502,9 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 			}
 			rmsNormInto(x[t], layer.AttnNorm, cfg.Encoder.Epsilon, &normed[t])
 		}
-		blasMatvecBatch(layer.Q, normed, q)
-		blasMatvecBatch(layer.K, normed, k)
-		blasMatvecBatch(layer.V, normed, v)
+		blasMatvecBatchWorkers(layer.Q, normed, q, workers)
+		blasMatvecBatchWorkers(layer.K, normed, k, workers)
+		blasMatvecBatchWorkers(layer.V, normed, v, workers)
 		for t := range n {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -584,7 +590,7 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 		}
 		// The input to Q/K/V is dead. Reuse its slab for the two residual
 		// updates, both of which have the model's hidden width.
-		blasMatvecBatch(layer.Out, attnOut, normed)
+		blasMatvecBatchWorkers(layer.Out, attnOut, normed, workers)
 		for t := range n {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -601,13 +607,13 @@ func forwardVoxtralEncoderRowsChunk(ctx context.Context, cfg VoxtralRealtimeConf
 			}
 			rmsNormInto(x[t], layer.FFNNorm, cfg.Encoder.Epsilon, &normed[t])
 		}
-		blasMatvecBatch(layer.FFNGate, normed, ffnGateOut)
-		blasMatvecBatch(layer.FFNUp, normed, ffnUpOut)
+		blasMatvecBatchWorkers(layer.FFNGate, normed, ffnGateOut, workers)
+		blasMatvecBatchWorkers(layer.FFNUp, normed, ffnUpOut, workers)
 		parallelRowsBatchedTask(n, &activate)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		blasMatvecBatch(layer.FFNDown, ffnGateOut, normed)
+		blasMatvecBatchWorkers(layer.FFNDown, ffnGateOut, normed, workers)
 		for t := range n {
 			if err := ctx.Err(); err != nil {
 				return nil, err

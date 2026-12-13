@@ -14,6 +14,25 @@ static void voxtral_sgemm(int n, int rows, int cols, int stride, const float *w,
  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n, rows, cols, 1, x, cols, w, cols, 0, out, stride);
 }
 
+typedef struct {
+ int n, rows, cols, workers;
+ const float *w, *x;
+ float *out;
+} voxtral_projection;
+
+static void voxtral_projection_worker(void *arg, size_t i) {
+ const voxtral_projection *p = arg;
+ size_t start = p->rows * i / p->workers;
+ size_t end = p->rows * (i + 1) / p->workers;
+ voxtral_sgemm(p->n, end - start, p->cols, p->rows,
+               p->w + start * p->cols, p->x, p->out + start);
+}
+
+static void voxtral_project(int n, int rows, int cols, int workers, const float *w, const float *x, float *out) {
+ voxtral_projection p = {n, rows, cols, workers, w, x, out};
+ dispatch_apply_f(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &p, voxtral_projection_worker);
+}
+
 static void normalize_silu(const float *src, float *dst, const float *gamma,
         const float *denom, size_t stride, size_t channels, int width, float scale) {
     float normalized[width];
@@ -123,6 +142,12 @@ import "unsafe"
 
 func Mul(n, rows, cols int, w, x, out []float32) {
 	MulWithOutputStride(n, rows, cols, rows, w, x, out)
+}
+
+// Project splits a short encoder batch by output channel. Every worker reads
+// the same input frames and writes a disjoint range in each output row.
+func Project(n, rows, cols, workers int, w, x, out []float32) {
+	C.voxtral_project(C.int(n), C.int(rows), C.int(cols), C.int(workers), (*C.float)(unsafe.Pointer(&w[0])), (*C.float)(unsafe.Pointer(&x[0])), (*C.float)(unsafe.Pointer(&out[0])))
 }
 
 // MulWithOutputStride writes consecutive output channels into each token

@@ -54,17 +54,50 @@ func NewVoxtralRealtimeSessionContext(ctx context.Context, modelPath string, log
 	if err != nil {
 		return nil, err
 	}
-	session, err := model.NewSession(ctx)
+	session, err := model.newSession(ctx, nil) // No subsequent recording can reuse the prefix.
 	// The convenience constructor transfers ownership to the session. Model
 	// Close defers unmapping until that session is closed.
 	_ = model.Close()
 	return session, err
 }
 
+func (s *VoxtralRealtimeSession) encodeChunk(ctx context.Context, pcm []float32, final bool, prefix *voxtralSilencePrefix) ([][]float32, error) {
+	if s.audio != nil {
+		return s.audio.push(ctx, s.weights, pcm, final)
+	}
+	var err error
+	s.decoder, err = NewVoxtralRealtimeDecoderState(s.cfg, s.weights, s.cfg.Time.DefaultNumDelayTokens)
+	if err != nil {
+		return nil, err
+	}
+	if !s.disableFast {
+		s.fast = newVoxtralFastDecoder(s.cfg, s.weights, s.decoder, s.metalMapping)
+	}
+
+	// Only NewSession supplies a cache, under its exclusive reservation.
+	if prefix != nil && prefix.audio != nil {
+		s.audio = prefix.audio.cloneHistory()
+		return prefix.embeds, nil
+	}
+	s.audio, err = newVoxtralStreamAudio(s.cfg)
+	if err != nil {
+		return nil, err
+	}
+	embeds, err := s.audio.push(ctx, s.weights, pcm, final)
+	if err == nil && prefix != nil && s.audio.encoder.cacheFitsPrefixBudget() {
+		*prefix = voxtralSilencePrefix{audio: s.audio.cloneHistory(), embeds: embeds}
+	}
+	return embeds, err
+}
+
 // Push adds 16 kHz mono PCM and returns the accumulated transcript. final
 // flushes the delayed final words and may be called with no new samples.
 // Calls are serial. After an inference error the session must be closed.
 func (s *VoxtralRealtimeSession) Push(ctx context.Context, pcm []float32, final bool) (string, error) {
+	return s.push(ctx, pcm, final, nil)
+}
+
+func (s *VoxtralRealtimeSession) push(ctx context.Context, pcm []float32, final bool, prefix *voxtralSilencePrefix) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.finished {
@@ -76,23 +109,7 @@ func (s *VoxtralRealtimeSession) Push(ctx context.Context, pcm []float32, final 
 	if err := validateAudioSamples(pcm); err != nil {
 		return "", err
 	}
-	if s.audio == nil {
-		var err error
-		s.audio, err = newVoxtralStreamAudio(s.cfg)
-		if err != nil {
-			s.finished = true
-			return "", err
-		}
-		s.decoder, err = NewVoxtralRealtimeDecoderState(s.cfg, s.weights, s.cfg.Time.DefaultNumDelayTokens)
-		if err != nil {
-			s.finished = true
-			return "", err
-		}
-		if !s.disableFast {
-			s.fast = newVoxtralFastDecoder(s.cfg, s.weights, s.decoder, s.metalMapping)
-		}
-	}
-	embeds, err := s.audio.push(ctx, s.weights, pcm, final)
+	embeds, err := s.encodeChunk(ctx, pcm, final, prefix)
 	if err != nil {
 		s.finished = true
 		return "", err
@@ -101,8 +118,12 @@ func (s *VoxtralRealtimeSession) Push(ctx context.Context, pcm []float32, final 
 	// Warming a new session produces most of the fixed prompt from silence.
 	// The position that predicts the first transcript token still runs as a step.
 	if s.pos == 0 && promptLen > 2 {
-		prefilled, err := prefillVoxtralKnownPrefix(ctx, s.fast, s.cfg, s.weights, s.bosID, embeds[:min(len(embeds), promptLen-1)])
+		prefilled, err := s.prefillSilence(ctx, prefix, embeds[:min(len(embeds), promptLen-1)])
 		if err != nil {
+			s.finished = true
+			return "", err
+		}
+		if err := ctx.Err(); err != nil {
 			s.finished = true
 			return "", err
 		}
@@ -141,6 +162,27 @@ func (s *VoxtralRealtimeSession) Push(ctx context.Context, pcm []float32, final 
 	}
 	s.finished = final
 	return strings.TrimSpace(s.text.String()), nil
+}
+
+type voxtralPrefixCache interface {
+	snapshotPrefix() *voxtralDecoderPrefix
+	restorePrefix(*voxtralDecoderPrefix) bool
+}
+
+func (s *VoxtralRealtimeSession) prefillSilence(ctx context.Context, prefix *voxtralSilencePrefix, audio [][]float32) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	cache, ok := s.fast.(voxtralPrefixCache)
+	reusable := ok && prefix != nil && prefix.audio != nil
+	if reusable && prefix.decoder != nil && prefix.decoder.steps == len(audio) && cache.restorePrefix(prefix.decoder) {
+		return len(audio), nil
+	}
+	count, err := prefillVoxtralKnownPrefix(ctx, s.fast, s.cfg, s.weights, s.bosID, audio)
+	if reusable && err == nil && count > 0 {
+		prefix.decoder = cache.snapshotPrefix()
+	}
+	return count, err
 }
 
 // Prefill a fresh fast decoder with the known BOS/pad positions. Returning

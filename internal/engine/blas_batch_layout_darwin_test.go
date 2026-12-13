@@ -37,6 +37,34 @@ func packedBlasMatvecReference(w Weight, xs, outs [][]float32) {
 	}
 }
 
+func TestVoxtralProjectionWorkers(t *testing.T) {
+	// Ten frames per push. The three-way split also exercises uneven ranges.
+	const n, rows, cols = 10, 1280, 2048
+	w := Weight{F32: make([]float32, rows*cols), Rows: rows, Cols: cols}
+	for i := range w.F32 {
+		w.F32[i] = float32(i%17-8) * .03125
+	}
+	xs := blasLayoutRows(n, cols, true)
+	for i, row := range xs {
+		for j := range row {
+			row[j] = float32((j+i)%11-5) * .125
+		}
+	}
+	want := blasLayoutRows(n, rows, true)
+	packedBlasMatvecReference(w, xs, want)
+	for _, workers := range []int{3, 8} {
+		out := blasLayoutRows(n, rows, workers == 8)
+		blasMatvecBatchWorkers(w, xs, out, workers)
+		for i, row := range out {
+			for j, v := range row {
+				if v != want[i][j] {
+					t.Fatalf("%d workers, frame %d channel %d: %g, want %g", workers, i, j, v, want[i][j])
+				}
+			}
+		}
+	}
+}
+
 func TestBlasBatchLayoutsMatchPackedReference(t *testing.T) {
 	const n, width = 4, 8
 	for _, inputFlat := range []bool{false, true} {

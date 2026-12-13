@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 )
 
 // voxtralStreamAudio retains STFT overlap, causal convolution tails and the
@@ -19,6 +20,51 @@ type voxtralStreamAudio struct {
 	melTask       speechMelTask
 	melRows       voxtralAudioMatrix
 	projector     voxtralProjectorScratch
+}
+
+// The only input to NewSession's first push is the fixed left padding.
+// Keep just its causal history and adapter output, never recording data or
+// the encoder workspace. The active session has exclusive use of the model.
+type voxtralSilencePrefix struct {
+	audio   *voxtralStreamAudio
+	embeds  [][]float32
+	decoder *voxtralDecoderPrefix
+}
+
+// A snapshot contains only the K/V rows for BOS and known padding tokens.
+// It never holds Metal buffers or a reference to the session that produced it.
+type voxtralDecoderPrefix struct {
+	steps, width int
+	k, v         [][]float32
+}
+
+// Cap the extra model-owned K/V copy independently of session scratch.
+func (s *voxtralEncoderState) cacheFitsPrefixBudget() bool {
+	const maxFloats = (64 << 20) / 4
+	total := 0
+	for i := range s.kHead {
+		total += len(s.kHead[i]) + len(s.vHead[i])
+		if total > maxFloats {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *voxtralStreamAudio) cloneHistory() *voxtralStreamAudio {
+	a := &voxtralStreamAudio{
+		cfg: s.cfg, dft: s.dft, total: s.total, frames: s.frames,
+		samples: slices.Clone(s.samples), residual: cloneVoxtralAudioTail(s.residual),
+	}
+	for i, c := range s.conv {
+		a.conv[i] = voxtralStreamConv{initialized: c.initialized, rows: cloneVoxtralAudioTail(c.rows)}
+	}
+	e := &s.encoder
+	a.encoder = voxtralEncoderState{
+		pos: e.pos, stride: e.stride, cacheStart: e.cacheStart,
+		kHead: cloneVoxtralAudioTail(e.kHead), vHead: cloneVoxtralAudioTail(e.vHead),
+	}
+	return a
 }
 
 // Reuse normal streaming batches without pinning a full recording after a
