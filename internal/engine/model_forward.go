@@ -154,6 +154,9 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 	} else if config.EmbeddingScale != 1 {
 		ScaleF32(buf.X[:dim], config.EmbeddingScale)
 	}
+	if config.Arch == museArch {
+		rmsNormInto(buf.X, nil, config.RMSNormEps, &buf.X)
+	}
 	if config.usesAbsolutePositionEmbd() {
 		weights.PositionEmbd.RowInto(pos, dim, &buf.PosEmbd)
 		addInPlace(buf.X[:dim], buf.PosEmbd[:dim])
@@ -215,11 +218,7 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 		}
 		attnStart := 0
 		if config.layerUsesSWA(l) {
-			attnStart = max(0, pos-config.SlidingWindow)
-			if layer.ergoResidual != nil {
-				// Ergo counts the current token in the window.
-				attnStart = max(0, pos+1-config.SlidingWindow)
-			}
+			attnStart = max(0, pos-config.windowLookback())
 		}
 		// GQA/MQA query heads share K/V rows. Process each complete group together
 		// so the shared cacheline is fetched once, then parallelize across KV
@@ -234,10 +233,14 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 		} else {
 			attendHeadsRange(&config, &layer, cache, buf, l, pos, attnStart, scale, kvMul, 0, config.NHeads)
 		}
+		if layer.attnGate != nil {
+			layer.attnGate.MatvecInto(buf.XN, &buf.Q)
+			applyAttentionGate(buf.AttnOut, buf.Q)
+		}
 		layer.WO.MatvecInto(buf.AttnOut, &buf.Proj)
 		addInPlace(buf.Proj, layer.BO)
 		if layer.PostAttnNorm != nil {
-			rmsNormInto(buf.Proj, layer.PostAttnNorm, config.RMSNormEps, &buf.Proj)
+			rmsNormInto(buf.Proj, layer.PostAttnNorm, config.postNormEpsilon(), &buf.Proj)
 		}
 		if config.ResidualScale != 1 {
 			ScaleF32(buf.Proj, config.ResidualScale)
@@ -330,7 +333,7 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 			}
 		}
 		if layer.PostFFNNorm != nil {
-			rmsNormInto(buf.Proj, layer.PostFFNNorm, config.RMSNormEps, &buf.Proj)
+			rmsNormInto(buf.Proj, layer.PostFFNNorm, config.postNormEpsilon(), &buf.Proj)
 		}
 		if config.ResidualScale != 1 {
 			ScaleF32(buf.Proj, config.ResidualScale)

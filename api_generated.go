@@ -699,6 +699,10 @@ func DiscoverOllamaModelsDefault(logw io.Writer) ([]ModelEntry, error) {
 // output. Tool calls are decoded separately from the completed response.
 type ErgoStreamSplitter = engineimpl.ErgoStreamSplitter
 
+// MuseStreamSplitter separates Glimmer's recipient headers from message
+// bodies. A self message ends at EOM, while EOT ends the entire turn.
+type MuseStreamSplitter = engineimpl.MuseStreamSplitter
+
 // ClipstralModel maps a Mistral Multimodal Embed checkpoint for local embeddings.
 type ClipstralModel = engineimpl.ClipstralModel
 

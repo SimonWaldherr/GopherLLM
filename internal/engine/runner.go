@@ -271,7 +271,7 @@ var supportedArchitectureList = []string{
 	"smollm3", "exaone4", "apertus", ergoArch,
 	"gpt2", "gptneox", "gptj", "bloom", "mpt", "falcon", "starcoder", "starcoder2",
 	"chatglm", "glm4", "command-r", "minicpm",
-	"olmo2",
+	"olmo2", miniCPM5Arch, museArch, "aion", "relic", quokkaArch,
 	"phi2",
 }
 
@@ -424,12 +424,19 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		}
 		return nil, fmt.Errorf("unsupported architecture: %s; see gopherllm.SupportedArchitectures() or the README's Supported Architectures section for the full list", arch)
 	}
-	if (deepSeek2Family(arch) || arch == ergoArch) && (len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "") {
+	if (deepSeek2Family(arch) || arch == ergoArch || arch == miniCPM5Arch || arch == museArch || arch == quokkaArch || relicFamily(arch)) && (len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "") {
 		return nil, fmt.Errorf("%s supports text inference only; remove the vision projector", arch)
 	}
 	tok, err := TokenizerFromMetadata(gguf.Metadata)
 	if err != nil {
 		return nil, err
+	}
+	if arch == museArch {
+		for _, marker := range []string{museBOS, museStart, museMessage, museEOM, museEOT} {
+			if _, ok := tok.SpecialID(marker); !ok {
+				return nil, fmt.Errorf("muse-glimmer tokenizer: missing %s", marker)
+			}
+		}
 	}
 	if arch == ergoArch {
 		if err := validateErgoTokenizer(tok); err != nil {
@@ -485,12 +492,16 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		}
 		r.config, r.qwen4, r.kind = config, weights, loadedQwen4
 		fmt.Fprintf(logw, "Qwen4: %d layers, %d residual streams, %d-token memory budget\n", config.NLayers, weights.streams, config.MaxSeqLen)
-	case "qwen35", "qwen35moe":
+	case "qwen35", "qwen35moe", quokkaArch:
 		// Text-only decode and the optional exact-greedy MTP draft head are
 		// implemented and covered by focused graph tests. Keep the remaining
 		// unsupported capabilities explicit instead of claiming general Qwen
 		// feature parity.
-		fmt.Fprintln(logw, "Warning: qwen35 support is experimental: text-only decode and greedy MTP speculation are implemented; vision and cross-runtime logit-parity validation are pending (see qwen35.go)")
+		if arch == quokkaArch {
+			fmt.Fprintln(logw, "Warning: Quokka text decode is experimental")
+		} else {
+			fmt.Fprintln(logw, "Warning: qwen35 support is experimental: text-only decode and greedy MTP speculation are implemented; vision and cross-runtime logit-parity validation are pending (see qwen35.go)")
+		}
 		config, weights, err := LoadQwen35Model(data, gguf, borrowQuantized, options.PrepareQuantized, options.UseMetal, logw, options.OutOfCore)
 		if err != nil {
 			return nil, err

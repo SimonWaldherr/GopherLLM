@@ -58,6 +58,7 @@ func releaseModelMetalWeights(weights *ModelWeights) {
 		releaser.release(&layer.WV)
 		releaser.release(&layer.WQKV)
 		releaser.release(&layer.WO)
+		releaser.release(layer.attnGate)
 		releaser.release(&layer.W1)
 		releaser.release(&layer.W2)
 		releaser.release(&layer.W3)
@@ -89,6 +90,7 @@ func releaseModelMetalWeights(weights *ModelWeights) {
 // (HasQKV); the SwiGLU FFN is likewise either split (W1 = gate, W3 = up,
 // W2 = down — llama.cpp naming) or fused gate+up in WGateUp (HasGateUp).
 type LayerWeights struct {
+	attnGate     *Weight
 	ergoResidual *ergoResidualScales
 	AttnNorm     []float32
 	AttnNormBias []float32

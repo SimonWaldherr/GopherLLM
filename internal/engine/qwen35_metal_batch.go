@@ -19,7 +19,7 @@ func (r *Runner) canBatchQwen35Metal(cache *KVCache) bool {
 }
 
 func qwen35MetalBatchEligible(cfg Config, weights Qwen35Weights, cache *KVCache) bool {
-	if (cfg.Arch != "qwen35" && cfg.Arch != "qwen35moe") || cfg.NLayers <= 0 || len(weights.Layers) != cfg.NLayers ||
+	if !qwen35Family(cfg.Arch) || cfg.NLayers <= 0 || len(weights.Layers) != cfg.NLayers ||
 		cache == nil || cache.Qwen35 == nil ||
 		cache.layerCount() != qwen35AttentionLayerCount(weights) || cache.Qwen35.Layers != qwen35RecurrentLayerCount(weights) ||
 		cache.PerPosKDim != cfg.NKVHeads*cfg.HeadDim || cache.PerPosVDim != cfg.NKVHeads*cfg.ValueDim ||
@@ -174,6 +174,9 @@ func forwardQwen35MetalBatchStatesInto(ctx context.Context, cfg Config, weights 
 		}
 		for i := range tokens {
 			addInPlace(X[i], Proj[i])
+			if layer.relay != nil {
+				layer.relay.apply(X[i], &Proj[i])
+			}
 		}
 	}
 	copy(buf.X, X[p-1])

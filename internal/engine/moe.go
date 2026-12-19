@@ -236,13 +236,14 @@ func loadSparseMoEWeights(data []byte, dataOffset int, prefix string, cfg Config
 	if err != nil {
 		return nil, err
 	}
+	correctionRouter := deepSeek2Family(cfg.Arch) || cfg.Arch == miniCPM5Arch
 	w := &SparseMoEWeights{
 		Router:         router,
 		NormalizeTopK:  cfg.ExpertWeightsNorm,
 		Scale:          cfg.ExpertWeightsScale,
 		OAIActivation:  cfg.Arch == "gpt-oss",
 		ExpertUsed:     cfg.ExpertUsedCount,
-		RoutingSigmoid: deepSeek2Family(cfg.Arch) && cfg.ExpertGatingFunc == deepSeekExpertGatingSigmoid,
+		RoutingSigmoid: correctionRouter && cfg.ExpertGatingFunc == deepSeekExpertGatingSigmoid,
 		GroupCount:     1,
 		GroupUsed:      1,
 	}
@@ -252,12 +253,12 @@ func loadSparseMoEWeights(data []byte, dataOffset int, prefix string, cfg Config
 	if w.RouterBias, err = loadOptionalMoEVec(data, dataOffset, prefix+"ffn_gate_inp.bias", tensors, inferred, cfg.ExpertCount); err != nil {
 		return nil, err
 	}
-	if deepSeek2Family(cfg.Arch) {
+	if correctionRouter {
 		if cfg.ExpertGatingFunc != 0 && cfg.ExpertGatingFunc != 1 && cfg.ExpertGatingFunc != deepSeekExpertGatingSigmoid {
 			return nil, fmt.Errorf("%s: unsupported expert_gating_func=%d (supported: default=0, softmax=1, sigmoid/noaux=%d)", cfg.Arch, cfg.ExpertGatingFunc, deepSeekExpertGatingSigmoid)
 		}
-		// DeepSeek/Kimi's correction bias is not a normal router bias: it is
-		// added after sigmoid only to rank candidates for top-k selection.
+		// Rank experts with the corrected sigmoid but keep the original
+		// probabilities for the mixture.
 		w.RouterCorrectionBias, err = loadOptionalMoEVec(data, dataOffset, prefix+"exp_probs_b.bias", tensors, inferred, cfg.ExpertCount)
 		if err != nil {
 			return nil, err
@@ -267,6 +268,9 @@ func loadSparseMoEWeights(data []byte, dataOffset int, prefix string, cfg Config
 			if err != nil {
 				return nil, err
 			}
+		}
+		if cfg.Arch == miniCPM5Arch && w.RouterCorrectionBias == nil {
+			return nil, fmt.Errorf("%s requires %sexp_probs_b.bias", cfg.Arch, prefix)
 		}
 		w.GroupCount = max(1, cfg.ExpertGroupCount)
 		w.GroupUsed = max(1, cfg.ExpertGroupUsedCount)
@@ -322,7 +326,7 @@ func loadSparseMoEWeights(data []byte, dataOffset int, prefix string, cfg Config
 	if err := validateExpertWeight(prefix+"ffn_down_exps.weight", w.Down, w.Gate.Output, cfg.Dim, cfg.ExpertCount); err != nil {
 		return nil, err
 	}
-	if deepSeek2Family(cfg.Arch) && cfg.ExpertFeedForwardDim > 0 && w.Gate.Output != cfg.ExpertFeedForwardDim {
+	if correctionRouter && cfg.ExpertFeedForwardDim > 0 && w.Gate.Output != cfg.ExpertFeedForwardDim {
 		return nil, fmt.Errorf("%s: expert tensor width=%d, want expert_feed_forward_length=%d", cfg.Arch, w.Gate.Output, cfg.ExpertFeedForwardDim)
 	}
 	if w.GateBias, err = loadOptionalExpertBias(data, dataOffset, prefix+"ffn_gate_exps.bias", tensors, inferred, w.Gate.Output, cfg.ExpertCount); err != nil {
@@ -336,7 +340,7 @@ func loadSparseMoEWeights(data []byte, dataOffset int, prefix string, cfg Config
 	}
 
 	if usesUngatedSharedExpert(cfg.Arch) {
-		// Kimi, DeepSeek-V2/V3, and GraniteMoE all use a plain, always-on
+		// Kimi, DeepSeek, MiniCPM5 and GraniteMoE use a plain, always-on
 		// shared SwiGLU expert added unweighted to the routed output. There
 		// is intentionally no ffn_gate_inp_shexp routing/gating tensor.
 		sharedNames := []string{prefix + "ffn_gate_shexp.weight", prefix + "ffn_up_shexp.weight", prefix + "ffn_down_shexp.weight"}
@@ -346,7 +350,7 @@ func loadSparseMoEWeights(data []byte, dataOffset int, prefix string, cfg Config
 		if hasAnyTensor(tensors, sharedNames...) {
 			for _, name := range sharedNames {
 				if _, ok := tensors[name]; !ok {
-					return nil, fmt.Errorf("%s: partial DeepSeek/Kimi shared expert (missing %s)", cfg.Arch, name)
+					return nil, fmt.Errorf("%s: partial shared expert (missing %s)", cfg.Arch, name)
 				}
 			}
 			gateInfo, upInfo, downInfo := tensors[sharedNames[0]], tensors[sharedNames[1]], tensors[sharedNames[2]]

@@ -221,9 +221,18 @@ func buildSparseFixture(arch string, shared bool, metadataExperts int, separateG
 	if arch == "qwen3moe" {
 		tensors = append(tensors, vec("blk.0.attn_q_norm.weight", hdim, 14), vec("blk.0.attn_k_norm.weight", hdim, 15))
 	}
+	if arch == miniCPM5Arch {
+		kvs = append(kvs,
+			ggufKV{arch + ".expert_feed_forward_length", ggufU32, uint32(expertHidden)},
+			ggufKV{arch + ".expert_shared_count", ggufU32, uint32(1)},
+			ggufKV{arch + ".expert_weights_scale", ggufF32, float32(3.66)})
+		tensors = append(tensors, f32t("blk.0.attn_gate.weight", heads*hdim, dim, 14), vec("blk.0.exp_probs_b.bias", experts, 15))
+	}
 	if shared {
+		if !usesUngatedSharedExpert(arch) {
+			tensors = append(tensors, vec("blk.0.ffn_gate_inp_shexp.weight", dim, 16))
+		}
 		tensors = append(tensors,
-			vec("blk.0.ffn_gate_inp_shexp.weight", dim, 16),
 			f32t("blk.0.ffn_gate_shexp.weight", expertHidden, dim, 17),
 			f32t("blk.0.ffn_up_shexp.weight", expertHidden, dim, 18),
 			f32t("blk.0.ffn_down_shexp.weight", dim, expertHidden, 19),

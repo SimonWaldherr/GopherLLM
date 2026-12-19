@@ -10,6 +10,16 @@ func (r *Runner) isStopToken(token uint32) bool {
 		id, ok := r.tok.SpecialID(inklingEndSampling)
 		return ok && token == id
 	}
+	if r.arch == museArch {
+		eot, ok := r.tok.SpecialID(museEOT)
+		return token == r.tok.EOSID || ok && token == eot
+	}
+	if relicFamily(r.arch) {
+		eos, ok := r.tok.SpecialID("</s>")
+		if ok && token == eos {
+			return true
+		}
+	}
 	if slices.Contains(r.tok.EOGIDs, token) {
 		return true
 	}
@@ -45,7 +55,7 @@ func (r *Runner) isStopToken(token uint32) bool {
 			return true
 		}
 	}
-	if qwen35Family(r.arch) {
+	if qwen35Family(r.arch) || r.arch == miniCPM5Arch {
 		// Qwen3.5/3.6/3.8 opens assistant turns with ChatML and terminates them
 		// with <|im_end|>. Its tokenizer EOS is not consistently configured to
 		// that turn marker across converted GGUFs.
@@ -116,6 +126,12 @@ func (r *Runner) UsesMistralThinkProtocol() bool {
 func (r *Runner) chatTemplateKind() string {
 	if r == nil || r.tok == nil {
 		return ""
+	}
+	if r.arch == museArch {
+		return museArch
+	}
+	if r.arch == miniCPM5Arch {
+		return "chatml"
 	}
 	if r.arch == inklingArch {
 		return "inkling"

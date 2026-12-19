@@ -192,7 +192,7 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	// no K/V cache at all. Matching these runtime allocations keeps a model
 	// inspector from overstating memory by up to 4x.
 	switch cfg.Arch {
-	case "qwen35", "qwen35moe":
+	case "qwen35", "qwen35moe", quokkaArch:
 		kvLayers = qwen35KVCacheLayerCount(g, cfg.NLayers)
 	case qwen4Arch:
 		qwen4Trunk = max(0, cfg.NLayers-int(g.GetU32(qwen4Arch+".nextn_predict_layers", 0)))
@@ -253,7 +253,7 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	_, a.ChatTemplate = g.Metadata["tokenizer.chat_template"]
 	if tok != nil {
 		a.BOSID, a.EOSID = tok.BOSID, tok.EOSID
-		a.TemplateKind = (&Runner{gguf: g, tok: tok}).chatTemplateKind()
+		a.TemplateKind = (&Runner{gguf: g, tok: tok, arch: cfg.Arch}).chatTemplateKind()
 	}
 	return a
 }

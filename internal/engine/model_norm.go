@@ -120,3 +120,16 @@ func rmsNormInto(x, weight []float32, eps float32, out *[]float32) {
 		}
 	}
 }
+
+func (c Config) postNormEpsilon() float32 {
+	if c.Arch == museArch {
+		return 1e-8
+	}
+	return c.RMSNormEps
+}
+
+func applyAttentionGate(out, gate []float32) {
+	for i := range out {
+		out[i] *= fastSigmoidF32(gate[i])
+	}
+}

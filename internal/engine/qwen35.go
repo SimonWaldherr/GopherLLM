@@ -56,7 +56,7 @@ const (
 )
 
 func qwen35Family(arch string) bool {
-	return arch == "qwen35" || arch == "qwen35moe"
+	return arch == "qwen35" || arch == "qwen35moe" || arch == quokkaArch
 }
 
 type Qwen35AttentionWeights struct {
@@ -90,6 +90,7 @@ type Qwen35FFNWeights struct {
 }
 
 type Qwen35LayerWeights struct {
+	relay        *quokkaRelay
 	Norm         []float32
 	PostAttnNorm []float32
 	Kind         qwen35LayerKind
@@ -380,7 +381,7 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 		logw = io.Discard
 	}
 	cfg := ConfigFromGGUF(gguf)
-	if cfg.Arch != "qwen35" && cfg.Arch != "qwen35moe" {
+	if !qwen35Family(cfg.Arch) {
 		return cfg, Qwen35Weights{}, fmt.Errorf("not a Qwen hybrid GGUF: %s", cfg.Arch)
 	}
 	rotations, err := parseWeightHadamard(gguf)
@@ -426,7 +427,7 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 	if skippedMTP > 1 {
 		return cfg, Qwen35Weights{}, fmt.Errorf("%s: %d MTP draft layers are unsupported (only the one-layer Qwen NextN head is implemented)", cfg.Arch, skippedMTP)
 	}
-	if cfg.Dim <= 0 || cfg.NLayers <= 0 || cfg.SSMConv <= 0 || cfg.SSMInner <= 0 || cfg.SSMState <= 0 ||
+	if cfg.Dim <= 0 || cfg.NLayers <= 0 || cfg.NLayers > len(gguf.Tensors) || cfg.SSMConv <= 0 || cfg.SSMInner <= 0 || cfg.SSMState <= 0 ||
 		cfg.SSMHeads <= 0 || cfg.SSMGroups <= 0 ||
 		(cfg.FullAttentionInterval <= 0 && len(cfg.QwenRecurrentLayers) == 0) {
 		return cfg, Qwen35Weights{}, fmt.Errorf("%s: incomplete Gated DeltaNet metadata", cfg.Arch)
@@ -466,6 +467,9 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 			size > len(container)-offset || size > inferred[name] {
 			return cfg, Qwen35Weights{}, fmt.Errorf("Hadamard weight %s exceeds its Q2_0 byte range (expected 64 weights per block)", name)
 		}
+	}
+	if err := splitQwen35Projections(cfg, tensors, inferred); err != nil {
+		return cfg, Qwen35Weights{}, err
 	}
 	lazyScalarWeights := len(outOfCore) > 0 && outOfCore[0]
 	cpuOnly := qwen35CPUOnlyWeights(cfg, tensors)
@@ -626,6 +630,18 @@ func LoadQwen35Model(data []byte, gguf *GGUFFile, borrow, prepareQuantized, useM
 	if attentionLayers == 0 || recurrentLayers == 0 {
 		return cfg, Qwen35Weights{}, fmt.Errorf("%s: hybrid schedule must contain both attention and recurrent layers", cfg.Arch)
 	}
+	if cfg.Arch == quokkaArch {
+		_, ns := ResolveArchitecture(gguf)
+		after := gguf.GetU32(ns+".relay_after_layer", math.MaxUint32)
+		if after >= uint32(cfg.NLayers-1) || skippedMTP != 0 {
+			return cfg, Qwen35Weights{}, fmt.Errorf("quokka: missing or invalid relay_after_layer")
+		}
+		relay, err := loadQuokkaRelay(cfg.Dim, tensors, load, loadVec)
+		if err != nil {
+			return cfg, Qwen35Weights{}, err
+		}
+		weights.Layers[after].relay = relay
+	}
 	if skippedMTP > 0 {
 		// Qwen stores its single MTP block directly after the autoregressive
 		// trunk. The block's attention/FFN tensors deliberately retain their
@@ -779,6 +795,9 @@ func ForwardQwen35BodyInto(cfg Config, weights Qwen35Weights, cache *KVCache, bu
 			qwen35FFNForward(layer.FFN, buf.XN, buf)
 		}
 		addInPlace(buf.X[:cfg.Dim], buf.Proj[:cfg.Dim])
+		if layer.relay != nil {
+			layer.relay.apply(buf.X, &buf.Proj)
+		}
 	}
 	rmsNormInto(buf.X, weights.OutputNorm, cfg.RMSNormEps, &buf.XN)
 }
@@ -1201,6 +1220,9 @@ func releaseQwen35MetalWeights(weights *Qwen35Weights) {
 		releaser.release(&layer.DeltaNet.AlphaProj)
 		releaser.release(&layer.DeltaNet.BetaProj)
 		releaser.release(&layer.DeltaNet.Out)
+		if layer.relay != nil {
+			releaser.release(&layer.relay.weight)
+		}
 		releaser.release(&layer.FFN.Gate)
 		releaser.release(&layer.FFN.Up)
 		releaser.release(&layer.FFN.Down)

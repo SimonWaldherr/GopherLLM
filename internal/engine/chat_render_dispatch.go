@@ -21,6 +21,10 @@ func (r *Runner) renderChatText(messages []ChatMessage, systemPrompt string, too
 // tool-call history into ordinary system/user/assistant text before
 // delegating to the per-family renderer below.
 func (r *Runner) renderMessages(messages []ChatMessage, systemPrompt string, tools []ToolDefinition) []uint32 {
+	if r.arch == museArch {
+		generic, system := injectGenericTools(messages, systemPrompt, tools)
+		return r.renderMuseMessages(generic, system)
+	}
 	if r.arch == inklingArch {
 		return r.renderInklingMessages(messages, systemPrompt, tools)
 	}
@@ -30,7 +34,7 @@ func (r *Runner) renderMessages(messages []ChatMessage, systemPrompt string, too
 	if r.arch == "gpt-oss" {
 		return r.renderGptOssMessages(messages, systemPrompt)
 	}
-	if qwen35Family(r.arch) {
+	if qwen35Family(r.arch) || relicFamily(r.arch) {
 		if tokens, ok := r.renderQwen35Messages(messages, systemPrompt, tools); ok {
 			return tokens
 		}

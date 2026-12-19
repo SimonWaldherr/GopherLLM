@@ -47,6 +47,20 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 	}
 	lazyScalarWeights := len(outOfCore) > 0 && outOfCore[0] ||
 		config.Arch == ergoArch && borrowQuantized
+	if config.Arch == miniCPM5Arch {
+		if config.NLayers > len(gguf.Tensors) || config.LeadingDenseBlockCount >= config.NLayers ||
+			config.HeadDim <= 0 || config.HeadDim != config.ValueDim || config.NKVHeads <= 0 || config.NHeads%config.NKVHeads != 0 ||
+			config.ExpertFeedForwardDim <= 0 || config.ExpertCount <= 0 || !finite32(config.ExpertWeightsScale) || config.ExpertWeightsScale <= 0 {
+			return config, ModelWeights{}, fmt.Errorf("%s: invalid attention or expert configuration", config.Arch)
+		}
+	}
+	if config.Arch == museArch || relicFamily(config.Arch) {
+		if config.NLayers > len(gguf.Tensors) || config.SlidingWindow <= 0 || len(config.SWAPattern) != config.NLayers ||
+			!finite32(config.RopeThetaSWA) || config.RopeThetaSWA <= 0 || config.HeadDim <= 0 || config.ValueDim != config.HeadDim ||
+			config.NKVHeads <= 0 || config.NHeads%config.NKVHeads != 0 || config.ParallelResidual || config.ExpertCount != 0 {
+			return config, ModelWeights{}, fmt.Errorf("%s: invalid sliding attention layout or local RoPE base", config.Arch)
+		}
+	}
 	if config.Arch == "exaone4" && config.NextNPredictLayers > 0 {
 		if config.NextNPredictLayers >= config.NLayers {
 			return config, ModelWeights{}, fmt.Errorf("exaone4: nextn_predict_layers=%d leaves no decoder layers", config.NextNPredictLayers)
@@ -155,7 +169,7 @@ func LoadModel(data []byte, gguf *GGUFFile, borrowQuantized, prepareQuantized, u
 			return config, ModelWeights{}, err
 		}
 	} else {
-		if config.Arch == "olmo2" || config.Arch == "phi2" || config.Arch == "apertus" || config.Arch == ergoArch {
+		if config.Arch == "olmo2" || config.Arch == "phi2" || config.Arch == "apertus" || config.Arch == ergoArch || config.Arch == museArch || relicFamily(config.Arch) {
 			return config, ModelWeights{}, fmt.Errorf("%s requires output.weight", config.Arch)
 		}
 		fmt.Fprintln(logw, "Note: output tied to embeddings")
@@ -390,7 +404,11 @@ func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string
 	var w1, w2, w3, wGateUp Weight
 	hasGateUp := false
 	var moe *SparseMoEWeights
-	if _, isMoE := tensors[prefix+"ffn_gate_inp.weight"]; isMoE {
+	_, isMoE := tensors[prefix+"ffn_gate_inp.weight"]
+	if config.Arch == miniCPM5Arch && isMoE != (l >= config.LeadingDenseBlockCount) {
+		return LayerWeights{}, fmt.Errorf("%s: layer %d conflicts with leading_dense_block_count=%d", config.Arch, l, config.LeadingDenseBlockCount)
+	}
+	if isMoE {
 		if config.Arch == ergoArch {
 			moe, err = loadErgoExperts(data, dataOffset, prefix, config, tensors, inferred, borrow, lazyScalarWeights, loadProjection)
 		} else {
@@ -441,15 +459,15 @@ func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string
 	if bo == nil {
 		bo = make([]float32, config.Dim)
 	}
-	if (config.Arch == "qwen3" || config.Arch == "qwen3moe" || config.Arch == "apertus") && (len(attnQNorm) != config.HeadDim || len(attnKNorm) != config.HeadDim) {
+	if (config.Arch == "qwen3" || config.Arch == "qwen3moe" || config.Arch == "apertus" || relicFamily(config.Arch)) && (len(attnQNorm) != config.HeadDim || len(attnKNorm) != config.HeadDim) {
 		return LayerWeights{}, fmt.Errorf("%s requires %d-element attn_q_norm and attn_k_norm tensors", config.Arch, config.HeadDim)
 	}
-	if config.Arch == "exaone4" {
+	if config.Arch == "exaone4" || config.Arch == museArch {
 		if len(attnQNorm) != config.HeadDim || len(attnKNorm) != config.HeadDim {
-			return LayerWeights{}, fmt.Errorf("exaone4 requires %d-element attn_q_norm and attn_k_norm tensors", config.HeadDim)
+			return LayerWeights{}, fmt.Errorf("%s requires %d-element attn_q_norm and attn_k_norm tensors", config.Arch, config.HeadDim)
 		}
 		if len(postAttnNorm) != config.Dim || len(postFFNNorm) != config.Dim {
-			return LayerWeights{}, fmt.Errorf("exaone4 requires %d-element post_attention_norm and post_ffw_norm tensors", config.Dim)
+			return LayerWeights{}, fmt.Errorf("%s requires %d-element post_attention_norm and post_ffw_norm tensors", config.Arch, config.Dim)
 		}
 	}
 	if config.Arch == "olmo2" {
@@ -521,6 +539,18 @@ func loadLayer(data []byte, dataOffset, l int, config Config, tensors map[string
 		PostAttnNorm: postAttnNorm,
 		PostFFNNorm:  postFFNNorm,
 		AttnSinks:    attnSinks,
+	}
+	if config.Arch == museArch || config.Arch == miniCPM5Arch {
+		name := prefix + "attn_gate.weight"
+		dims := tensors[name].Dims
+		if len(dims) != 2 || dims[0] != uint64(config.Dim) || dims[1] != uint64(qRows) {
+			return LayerWeights{}, fmt.Errorf("%s requires dimensions [%d,%d]", name, config.Dim, qRows)
+		}
+		gate, err := loadProjection(name)
+		if err != nil {
+			return LayerWeights{}, err
+		}
+		layer.attnGate = &gate
 	}
 	if config.Arch == ergoArch {
 		err = loadErgoResiduals(data, dataOffset, l, config, tensors, inferred, &layer)

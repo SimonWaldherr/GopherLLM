@@ -197,6 +197,9 @@ func forwardQwen35Batch(ctx context.Context, cfg Config, weights Qwen35Weights, 
 		}
 		for token := range tokens {
 			addInPlace(X[token], Proj[token])
+			if layer.relay != nil {
+				layer.relay.apply(X[token], &Proj[token])
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {

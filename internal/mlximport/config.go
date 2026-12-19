@@ -12,6 +12,9 @@ import (
 )
 
 type modelConfig struct {
+	Architectures   []string             `json:"architectures"`
+	LayerTypes      []string             `json:"layer_types"`
+	LocalTheta      float32              `json:"rope_local_base_freq"`
 	TextConfig      *modelConfig         `json:"text_config"`
 	Window          int                  `json:"sliding_window"`
 	ModelType       string               `json:"model_type"`
@@ -130,8 +133,21 @@ func readModelConfig(raw []byte) (modelConfig, error) {
 	if cfg.Quantization == nil {
 		return cfg, fmt.Errorf("config.json does not specify MLX affine quantization")
 	}
+	// Relic declares qwen3 for its tensors, but uses an explicit hybrid
+	// schedule and distinct local rotary frequencies.
+	relic := cfg.ModelType == "qwen3" && len(cfg.Architectures) == 1 && cfg.Architectures[0] == "Y2kSwaForCausalLM"
+	if relic {
+		if !cfg.SlidingWindow || cfg.Window <= 0 || cfg.Window > cfg.Context || cfg.LocalTheta <= 0 || len(cfg.LayerTypes) != cfg.Layers {
+			return cfg, fmt.Errorf("invalid Relic sliding attention configuration")
+		}
+		for _, kind := range cfg.LayerTypes {
+			if kind != "sliding_attention" && kind != "full_attention" {
+				return cfg, fmt.Errorf("unsupported Relic layer type %q", kind)
+			}
+		}
+	}
 	mistral := cfg.ModelType == "mistral" || cfg.ModelType == "mistral3"
-	if cfg.SlidingWindow || (mistral && cfg.Window != 0) || (cfg.AttentionBias && cfg.ModelType != "qwen2") || cfg.MLPBias ||
+	if (cfg.SlidingWindow && !relic) || (mistral && cfg.Window != 0) || (cfg.AttentionBias && cfg.ModelType != "qwen2") || cfg.MLPBias ||
 		(cfg.HiddenAct != "" && cfg.HiddenAct != "silu" && cfg.HiddenAct != "swish") ||
 		(cfg.PartialRoPE != 0 && cfg.PartialRoPE != 1) {
 		return cfg, fmt.Errorf("expected full attention, full rotary dimensions, bias-free projections and SiLU")
@@ -180,6 +196,9 @@ func (cfg modelConfig) ropeFactors() ([]byte, error) {
 }
 
 func (cfg modelConfig) metadata(dir string) (map[string]gguf.MetaValue, error) {
+	if cfg.ModelType == "qwen3" && cfg.SlidingWindow {
+		cfg.ModelType = "aion"
+	}
 	meta := map[string]gguf.MetaValue{
 		"general.architecture": {Kind: "str", Value: cfg.ModelType},
 		"general.name":         {Kind: "str", Value: filepath.Base(filepath.Clean(dir))},
@@ -202,6 +221,15 @@ func (cfg modelConfig) metadata(dir string) (map[string]gguf.MetaValue, error) {
 		meta["mistral3.rope.scaling.yarn_beta_fast"] = gguf.MetaValue{Kind: "f32", Value: r.BetaFast}
 		meta["mistral3.rope.scaling.yarn_beta_slow"] = gguf.MetaValue{Kind: "f32", Value: r.BetaSlow}
 		meta["mistral3.attention.temperature_scale"] = gguf.MetaValue{Kind: "f32", Value: r.Temperature}
+	}
+	if cfg.ModelType == "aion" {
+		local := make([]bool, cfg.Layers)
+		for i, kind := range cfg.LayerTypes {
+			local[i] = kind == "sliding_attention"
+		}
+		meta["aion.attention.sliding_window"] = gguf.MetaValue{Kind: "u32", Value: uint32(cfg.Window)}
+		meta["aion.attention.sliding_window_pattern"] = gguf.MetaValue{Kind: "array", Value: local}
+		meta["aion.rope.freq_base_swa"] = gguf.MetaValue{Kind: "f32", Value: cfg.LocalTheta}
 	}
 	if err := writeTokenizer(dir, cfg.Vocab, cfg.BOS, cfg.EOS, cfg.Pad, meta); err != nil {
 		return nil, err

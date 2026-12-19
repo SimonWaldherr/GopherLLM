@@ -39,7 +39,14 @@ func (r *Runner) renderQwen35Messages(messages []ChatMessage, systemPrompt strin
 	}
 	appendTurn := func(role, content string) {
 		tokens = append(tokens, imStart)
-		appendText(role + "\n" + strings.TrimSpace(content))
+		if role == "assistant" && (r.arch == quokkaArch || relicFamily(r.arch) && strings.HasPrefix(content, "<think>")) {
+			tokens = r.appendThinkingHistory(tokens, content)
+		} else {
+			if !relicFamily(r.arch) {
+				content = strings.TrimSpace(content)
+			}
+			appendText(role + "\n" + content)
+		}
 		tokens = append(tokens, imEnd)
 		appendNewline()
 	}
@@ -60,7 +67,19 @@ func (r *Runner) renderQwen35Messages(messages []ChatMessage, systemPrompt strin
 	// Normalize multiple API-level system messages into that one turn rather
 	// than silently dropping a later instruction.
 	explicitSystem := strings.Join(systemParts, "\n\n")
-	if len(tools) > 0 {
+	if r.arch == quokkaArch {
+		// Quokka's default reasoning effort is xhigh. Keep the instruction
+		// separate from caller content and before the tool list.
+		const effort = "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+		if !hasSystem {
+			explicitSystem = strings.TrimSpace(systemPrompt)
+		}
+		content := effort
+		if len(tools) > 0 {
+			content = appendSection(content, qwen35ToolSystemPrompt(tools))
+		}
+		appendTurn("system", appendSection(content, explicitSystem))
+	} else if len(tools) > 0 {
 		content := qwen35ToolSystemPrompt(tools)
 		if hasSystem {
 			content = appendSection(content, explicitSystem)
@@ -112,7 +131,16 @@ func (r *Runner) renderQwen35Messages(messages []ChatMessage, systemPrompt strin
 	}
 	// add_generation_prompt=True with thinking enabled (the Qwen default).
 	tokens = append(tokens, imStart)
-	appendText("assistant\n<think>\n")
+	if r.arch == quokkaArch {
+		appendText("assistant\n")
+		tokens = r.appendChatMarker(tokens, "<think>")
+		appendNewline()
+	} else if relicFamily(r.arch) {
+		// Relic emits the opening marker itself.
+		appendText("assistant\n")
+	} else {
+		appendText("assistant\n<think>\n")
+	}
 	return tokens, true
 }
 

@@ -519,7 +519,7 @@ func (t *Tokenizer) encodeGPT2BPE(text string) []uint32 {
 		if mapped == "" {
 			continue
 		}
-		if t.Pre == "inkling2" || t.Pre == "qwen4" {
+		if t.Pre == "inkling2" || t.Pre == "qwen4" || t.Pre == "minicpm5" {
 			// The released tokenizer sets ignore_merges. Some vocabulary
 			// entries cannot be assembled by any registered BPE merge.
 			if id, ok := t.TokenToID[mapped]; ok {
@@ -590,14 +590,16 @@ func (t *Tokenizer) decodeGPT2Bytes(raw string) string {
 
 func (t *Tokenizer) pretokenize(text string) []string {
 	switch t.Pre {
+	case "gpt-2":
+		return pretokenizeByteLevel(text)
 	case "inkling2":
 		return pretokenizeInkling2(text)
-	case "llama-bpe":
+	case "llama-bpe", "minicpm5":
 		return pretokenizeLlamaQwenBPE(text, 3)
 	case "qwen3":
 		return pretokenizeLlamaQwenBPE(text, 1)
 	case "qwen4":
-		return pretokenizeQwen35Pattern(text, true)
+		return pretokenizeQwen35(text)
 	}
 	if strings.Contains(t.Pre, "qwen35") {
 		return pretokenizeQwen35(text)
@@ -619,10 +621,6 @@ func (t *Tokenizer) pretokenize(text string) []string {
 // their word and emits each numeric rune as a piece. Both details affect BPE
 // merge boundaries and therefore prompt token IDs.
 func pretokenizeQwen35(text string) []string {
-	return pretokenizeQwen35Pattern(text, false)
-}
-
-func pretokenizeQwen35Pattern(text string, splitInteriorSpaces bool) []string {
 	r := []rune(text)
 	pieces := make([]string, 0, len(r)/3+1)
 	for i := 0; i < len(r); {
@@ -650,7 +648,7 @@ func pretokenizeQwen35Pattern(text string, splitInteriorSpaces bool) []string {
 			end := qwen35WhitespaceEnd(r, i)
 			// With text ahead, the negative lookahead backtracks by one
 			// whitespace rune. The next match can attach that rune to a word.
-			if splitInteriorSpaces && end > i+1 && end < len(r) && !unicode.IsSpace(r[end]) && r[end-1] != '\r' && r[end-1] != '\n' {
+			if end > i+1 && end < len(r) && !unicode.IsSpace(r[end]) && r[end-1] != '\r' && r[end-1] != '\n' {
 				end--
 			}
 			pieces = append(pieces, string(r[i:end]))
@@ -668,6 +666,10 @@ func qwen35WordRune(c rune) bool {
 }
 
 func matchQwen35Contraction(r []rune, i int) (int, bool) {
+	return matchContraction(r, i, true)
+}
+
+func matchContraction(r []rune, i int, foldCase bool) (int, bool) {
 	if i >= len(r) || r[i] != '\'' {
 		return i, false
 	}
@@ -678,7 +680,7 @@ func matchQwen35Contraction(r []rune, i int) (int, bool) {
 		match := true
 		for j := range suffix {
 			c := r[i+1+j]
-			if c >= 'A' && c <= 'Z' {
+			if foldCase && c >= 'A' && c <= 'Z' {
 				c += 'a' - 'A'
 			}
 			if c != rune(suffix[j]) {

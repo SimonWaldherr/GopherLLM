@@ -18,6 +18,64 @@ import (
 	"github.com/SimonWaldherr/GopherLLM/internal/mlximport"
 )
 
+func TestRelicMLXDirectAndExport(t *testing.T) {
+	dir := t.TempDir()
+	packed, _ := qwenFixture()
+	for name, tensor := range packed {
+		if strings.HasPrefix(name, "model.layers.0.") {
+			packed[strings.Replace(name, "layers.0.", "layers.1.", 1)] = tensor
+		}
+	}
+	for _, suffix := range []string{"weight", "scales", "biases"} {
+		packed["lm_head."+suffix] = packed["model.embed_tokens."+suffix]
+	}
+	writeShardedFixture(t, dir, packed)
+	const config = `{"architectures":["Y2kSwaForCausalLM"],"model_type":"qwen3","hidden_size":32,"intermediate_size":64,
+ "num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"vocab_size":4,
+ "max_position_embeddings":32,"rms_norm_eps":0.000001,"rope_theta":1000000,"rope_local_base_freq":10000,
+ "layer_types":["sliding_attention","full_attention"],"use_sliding_window":true,"sliding_window":2,
+ "quantization":{"bits":4,"group_size":32},"bos_token_id":2,"eos_token_id":[3,2]}`
+	const tokenizer = `{"model":{"type":"BPE","vocab":{"a":0,"b":1,"</s>":2,"<|im_end|>":3},"merges":[]},
+ "decoder":{"type":"ByteLevel"},"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true}}`
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("config.json", config)
+	write("tokenizer.json", tokenizer)
+	storage, g, err := mlximport.Load(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
+	c := engine.ConfigFromGGUF(g)
+	if c.Arch != "aion" || !slices.Equal(c.SWAPattern, []bool{true, false}) || c.RopeThetaSWA != 10000 || c.RopeTheta != 1000000 || c.SlidingWindow != 2 {
+		t.Fatalf("bad Relic metadata %+v", c)
+	}
+	tok, err := engine.TokenizerFromMetadata(g.Metadata)
+	if err != nil || tok.AddBOS || tok.Pre != "gpt-2" || !slices.Equal(tok.EOGIDs, []uint32{3, 2}) {
+		t.Fatalf("incorrect byte-level tokenizer or stop ids: %v", err)
+	}
+	path := filepath.Join(dir, "relic.gguf")
+	if err := mlximport.Convert(dir, path); err != nil {
+		t.Fatal(err)
+	}
+	direct, exported := tensorLogits(t, storage.Bytes(), g), fixtureLogits(t, path)
+	for i := range direct {
+		if !slices.Equal(direct[i], exported[i]) {
+			t.Fatalf("direct and exported logits differ at %d", i)
+		}
+	}
+	for _, key := range []string{"Y2kSwaForCausalLM", "rope_local_base_freq", "full_attention", "layer_types"} {
+		write("config.json", strings.Replace(config, key, "invalid", 1))
+		if _, _, err := mlximport.Load(dir, nil); err == nil {
+			t.Fatalf("accepted invalid %s", key)
+		}
+	}
+}
+
 func TestConvertMLXQwen3(t *testing.T) {
 	dir := t.TempDir()
 	packed, float := qwenFixture()

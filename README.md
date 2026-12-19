@@ -1527,10 +1527,10 @@ before ever calling `Open`, e.g. to grey it out in a picker):
 
 ```text
 llama, llama2, llama3, mistral, mistral3, mistral4, ministral, mixtral, qwen2, qwen2moe, qwen3, qwen3moe,
-qwen35, qwen35moe, qwen4exp,
+qwen35, qwen35moe, quokka, qwen4exp,
 deepseek2, kimi_k2,
 phi2, phi3, granite (dense), granitemoe, exaone, exaone4, smollm3, apertus, internlm2, stablelm,
-olmo2, gpt-oss, gemma, gemma2, gemma3, gemma4, ergo,
+olmo2, muse-glimmer, aion, relic, minicpm5_moe, gpt-oss, gemma, gemma2, gemma3, gemma4, ergo,
 nemotron_h, nemotron_h_moe, mamba2, bert, nomic-bert,
 inkling2_loop,
 gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, command-r, minicpm

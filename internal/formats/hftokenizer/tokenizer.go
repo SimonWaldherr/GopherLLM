@@ -32,8 +32,10 @@ type tokenizerJSON struct {
 		Type string `json:"type"`
 	} `json:"normalizer"`
 	Pre struct {
-		Type   string `json:"type"`
-		Stages []struct {
+		AddPrefix bool   `json:"add_prefix_space"`
+		UseRegex  bool   `json:"use_regex"`
+		Type      string `json:"type"`
+		Stages    []struct {
 			Type    string `json:"type"`
 			Pattern struct {
 				Regex string `json:"Regex"`
@@ -132,7 +134,7 @@ func AddMetadata(dir string, cfg Config, meta map[string]gguf.MetaValue) error {
 	// Transformers Llama 3 and Qwen3 save byte-level BPE as tokenizer.json.
 	useByteBPE := jsonTok.Decoder.Type == "ByteLevel"
 	isQwen := cfg.ModelType == "qwen2" || cfg.ModelType == "qwen3" || cfg.ModelType == "qwen35"
-	if isQwen && !useByteBPE {
+	if (isQwen || cfg.ModelType == "aion") && !useByteBPE {
 		return fmt.Errorf("%s requires a byte-level BPE tokenizer.json", cfg.ModelType)
 	}
 	model := "llama"
@@ -227,7 +229,7 @@ func AddMetadata(dir string, cfg Config, meta map[string]gguf.MetaValue) error {
 	if !useByteBPE {
 		meta["tokenizer.ggml.scores"] = gguf.MetaValue{Kind: "array", Value: tokens.scores}
 	}
-	addBOS := !isQwen
+	addBOS := !isQwen && cfg.ModelType != "aion"
 	if info.AddBOS != nil {
 		addBOS = *info.AddBOS
 	}
@@ -309,6 +311,9 @@ func (t tokenizerJSON) byteBPEPre(arch string) (string, error) {
 	const front = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}`
 	const back = `| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
 	const qwen35 = `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+	if arch == "aion" && t.Pre.Type == "ByteLevel" && !t.Pre.AddPrefix && t.Pre.UseRegex && t.Normalizer.Type == "" {
+		return "gpt-2", nil
+	}
 	if t.Pre.Type != "Sequence" || len(t.Pre.Stages) != 2 ||
 		t.Normalizer.Type != "" && t.Normalizer.Type != "NFC" {
 		return "", fmt.Errorf("unsupported byte-BPE tokenizer normalization or pre-tokenization")

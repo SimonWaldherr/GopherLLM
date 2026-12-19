@@ -94,6 +94,29 @@ func alpacaPrompt(messages []ChatMessage, systemPrompt string) string {
 	return b.String()
 }
 
+// MiniCPM5 and Quokka replay even empty reasoning blocks. Their markers
+// are control IDs, which plain BPE would split into multiple text tokens.
+func (r *Runner) appendThinkingHistory(ids []uint32, content string) []uint32 {
+	ids = append(ids, r.tok.EncodeWithoutBOS("assistant\n")...)
+	before, after, found := strings.Cut(content, "</think>")
+	reasoning := ""
+	if found {
+		reasoning = strings.Trim(strings.TrimPrefix(before, "<think>"), "\n")
+		content = after
+	}
+	ids = r.appendChatMarker(ids, "<think>")
+	ids = append(ids, r.tok.EncodeWithoutBOS("\n"+reasoning+"\n")...)
+	ids = r.appendChatMarker(ids, "</think>")
+	return append(ids, r.tok.EncodeWithoutBOS("\n\n"+strings.TrimLeft(content, "\n"))...)
+}
+
+func (r *Runner) appendChatMarker(ids []uint32, marker string) []uint32 {
+	if id, ok := r.tok.SpecialID(marker); ok {
+		return append(ids, id)
+	}
+	return append(ids, r.tok.EncodeWithoutBOS(marker)...)
+}
+
 func (r *Runner) renderChatMLMessages(messages []ChatMessage, systemPrompt string) ([]uint32, bool) {
 	imStart, ok1 := r.tok.SpecialID("<|im_start|>")
 	imEnd, ok2 := r.tok.SpecialID("<|im_end|>")
@@ -102,6 +125,9 @@ func (r *Runner) renderChatMLMessages(messages []ChatMessage, systemPrompt strin
 	}
 	fixedSystem := r.chatMLHasFixedSystemTurn()
 	tokens := make([]uint32, 0, 16+min(len(messages), 4096)*8)
+	if r.arch == miniCPM5Arch {
+		tokens = append(tokens, r.tok.BOSID)
+	}
 	// Only the already separate newline encoding is shared. Role headers and
 	// content stay in one tokenizer call so BPE merge boundaries do not change.
 	var newline []uint32
@@ -114,11 +140,15 @@ func (r *Runner) renderChatMLMessages(messages []ChatMessage, systemPrompt strin
 		tokens = append(tokens, newline...)
 	}
 	appendTurn := func(role, content string) {
-		if !fixedSystem {
+		if !fixedSystem && r.arch != miniCPM5Arch {
 			content = strings.TrimSpace(content)
 		}
 		tokens = append(tokens, imStart)
-		tokens = append(tokens, r.tok.EncodeWithoutBOS(role+"\n"+content)...)
+		if r.arch == miniCPM5Arch && role == "assistant" {
+			tokens = r.appendThinkingHistory(tokens, content)
+		} else {
+			tokens = append(tokens, r.tok.EncodeWithoutBOS(role+"\n"+content)...)
+		}
 		tokens = append(tokens, imEnd)
 		appendNewline()
 	}
@@ -156,7 +186,7 @@ func (r *Runner) renderChatMLMessages(messages []ChatMessage, systemPrompt strin
 	// the assistant turn bare. Skipping that tag is out-of-distribution for
 	// those checkpoints and derails generation; mirror it only for models
 	// whose own chat_template actually does this by default.
-	if think, ok := r.tok.SpecialID("<think>"); ok && r.chatMLOpensThinkTagByDefault() {
+	if think, ok := r.tok.SpecialID("<think>"); ok && r.arch != miniCPM5Arch && r.chatMLOpensThinkTagByDefault() {
 		tokens = append(tokens, think)
 		appendNewline()
 	}

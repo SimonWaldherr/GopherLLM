@@ -20,6 +20,11 @@ with a uniform group size of 32, 64 or 128.
 - Llama, Qwen2.5 (`qwen2`) and Qwen3, including DeepSeek-R1-Distill
   checkpoints based on these architectures. Qwen2 uses separate Q/K/V
   biases. Qwen3 uses Q/K normalization.
+- [Relic Y2K 20B Chat](https://huggingface.co/mlx-community/Relic-Y2K-20B-Chat-4bit)
+  declares `qwen3` with `Y2kSwaForCausalLM`. The experimental importer
+  preserves the per-layer attention schedule and both rotary frequency
+  bases under `aion`. The 4-bit checkpoint has 11.45 GB of source weights
+  and needs about 12.72 GB for repacked weights before the K/V cache.
 - Dense [Qwen3.5](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit/blob/main/config.json)
   and [Qwen3.6](https://huggingface.co/mlx-community/Qwen3.6-27B-4bit/blob/main/config.json)
   with gated attention and DeltaNet. Both can declare `qwen3_5`.

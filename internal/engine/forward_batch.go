@@ -667,6 +667,9 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 		} else if config.EmbeddingScale != 1 {
 			ScaleF32(X[t], config.EmbeddingScale)
 		}
+		if config.Arch == museArch {
+			rmsNormInto(X[t], nil, config.RMSNormEps, &X[t])
+		}
 		if usesPosEmbd {
 			weights.PositionEmbd.RowInto(startPos+t, dim, &buf.PosEmbd)
 			addInPlace(X[t][:dim], buf.PosEmbd[:dim])
@@ -809,7 +812,7 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 			attendTask.l, attendTask.startPos = l, startPos
 			attendTask.headDim, attendTask.valueDim = headDim, valueDim
 			attendTask.nHeads, attendTask.nKVHeads, attendTask.kvMul = config.NHeads, config.NKVHeads, kvMul
-			attendTask.slidingWindow = config.SlidingWindow
+			attendTask.slidingWindow = config.windowLookback()
 			attendTask.scale, attendTask.softcap, attendTask.alibiMaxBias = scale, config.AttnLogitSoftcap, config.ALiBiMaxBias
 			attendTask.usesSWA = config.layerUsesSWA(l)
 			attendTask.groupedGQA = useGroupedGQAAttention && kvMul > 1 && config.NKVHeads > 0 && len(layer.AttnSinks) == 0 && !alibi
@@ -819,13 +822,18 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 			batchAttentionTaskPool.Put(attendTask)
 		}
 
+		if layer.attnGate != nil {
+			// Q is dead after attention and has the same width as the gate.
+			matvecBatchSlabs(*layer.attnGate, XN, Q, b.XNFlat, b.QFlat)
+			applyAttentionGate(b.AttnOutFlat, b.QFlat)
+		}
 		if !denseBatch || !metalDenseBatchProjection(buf, l, 3, b.AttnOutFlat, b.ProjFlat, p) {
 			matvecBatchSlabs(layer.WO, AttnOut, Proj, b.AttnOutFlat, b.ProjFlat)
 		}
 		for t := 0; t < p; t++ {
 			addInPlace(Proj[t], layer.BO)
 			if layer.PostAttnNorm != nil {
-				rmsNormInto(Proj[t], layer.PostAttnNorm, config.RMSNormEps, &Proj[t])
+				rmsNormInto(Proj[t], layer.PostAttnNorm, config.postNormEpsilon(), &Proj[t])
 			}
 			if config.ResidualScale != 1 {
 				ScaleF32(Proj[t], config.ResidualScale)
@@ -903,7 +911,7 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 		for t := 0; t < p; t++ {
 			addInPlace(Proj[t], layer.FFNDownBias)
 			if layer.PostFFNNorm != nil {
-				rmsNormInto(Proj[t], layer.PostFFNNorm, config.RMSNormEps, &Proj[t])
+				rmsNormInto(Proj[t], layer.PostFFNNorm, config.postNormEpsilon(), &Proj[t])
 			}
 			if config.ResidualScale != 1 {
 				ScaleF32(Proj[t], config.ResidualScale)

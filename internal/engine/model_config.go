@@ -143,6 +143,11 @@ func gemmaFamily(arch string) bool {
 	}
 }
 
+const (
+	miniCPM5Arch = "minicpm5_moe"
+	museArch     = "muse-glimmer"
+)
+
 // defaultExpertWeightsNorm follows the reference graphs for the sparse-MoE
 // families handled by the standard decoder. Mixtral/Llama and Qwen3 normalize
 // the selected weights; Qwen2-MoE intentionally retains their mass from the
@@ -177,7 +182,18 @@ func deepSeek2Family(arch string) bool {
 // unrelated to it, so this is deliberately its own helper rather than folded
 // into deepSeek2Family.
 func usesUngatedSharedExpert(arch string) bool {
-	return deepSeek2Family(arch) || arch == "granitemoe"
+	return deepSeek2Family(arch) || arch == miniCPM5Arch || arch == "granitemoe"
+}
+
+// Relic Y2K was exported under both the upstream Aion and standalone Relic labels.
+func relicFamily(arch string) bool { return arch == "aion" || arch == "relic" }
+
+// windowLookback counts prior keys, excluding the current position.
+func (c Config) windowLookback() int {
+	if c.Arch == ergoArch || c.Arch == museArch || relicFamily(c.Arch) {
+		return c.SlidingWindow - 1
+	}
+	return c.SlidingWindow
 }
 
 // layerUsesSWA reports whether layer il attends with the sliding window (true)
@@ -205,7 +221,7 @@ func (c Config) layerUsesRoPE(il int) bool {
 		return (il+1)%4 != 0
 	case "exaone4":
 		return c.SlidingWindow <= 0 || c.layerUsesSWA(il)
-	case ergoArch:
+	case ergoArch, museArch:
 		return c.layerUsesSWA(il)
 	case "gpt2", "bloom", "mpt", "starcoder":
 		// These position tokens via a learned absolute embedding (GPT-2/
@@ -338,7 +354,9 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 	nHeads := int(gguf.GetU32(p+".attention.head_count", 0))
 	nKVHeads := int(gguf.GetU32(p+".attention.head_count_kv", uint32(max(1, nHeads))))
 	headDim := int(gguf.GetU32(p+".attention.key_length", 0))
-	if nHeads > 0 {
+	// Muse projects 6656 residual channels onto 32 x 128 attention channels.
+	// A declared head width in these mixed-attention graphs is authoritative.
+	if nHeads > 0 && (headDim == 0 || arch != museArch && !relicFamily(arch)) {
 		headDim = max(headDim, dim/nHeads)
 	}
 	valueDim := int(gguf.GetU32(p+".attention.value_length", uint32(max(1, headDim))))
@@ -459,6 +477,9 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 		FinalLogitSoftcap:         gguf.GetF32(p+".final_logit_softcapping", 0),
 		SWAPattern:                swaPattern(gguf, arch, p, int(gguf.GetU32(p+".block_count", 0))),
 	}
+	if arch == miniCPM5Arch && cfg.ExpertGatingFunc == 0 {
+		cfg.ExpertGatingFunc = deepSeekExpertGatingSigmoid
+	}
 	// Mistral 3 derives its temperature interval from YaRN. MLA exports
 	// may carry their own interval in attention.temperature_length.
 	cfg.AttentionTemperatureFloor = int(gguf.GetU32(p+".attention.temperature_length", uint32(cfg.RopeOriginalContextLength)))
@@ -478,7 +499,7 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 		cfg.SSMHeads = int(gguf.GetU32(p+".ssm.time_step_rank", 0))
 		cfg.SSMGroups = int(gguf.GetU32(p+".ssm.group_count", 0))
 	}
-	if arch == "qwen35" || arch == "qwen35moe" {
+	if qwen35Family(arch) {
 		cfg.SSMConv = int(gguf.GetU32(p+".ssm.conv_kernel", 0))
 		cfg.SSMInner = int(gguf.GetU32(p+".ssm.inner_size", 0))
 		cfg.SSMState = int(gguf.GetU32(p+".ssm.state_size", 0))
@@ -491,8 +512,8 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 		}
 	}
 	switch arch {
-	case "command-r":
-		applyCommandRLogitScale(&cfg)
+	case "command-r", museArch:
+		applyLogitMultiplier(&cfg)
 	case "minicpm":
 		applyMiniCPMScaleDefaults(&cfg, gguf, p, dim)
 	case "minicpm3":
@@ -504,7 +525,10 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 		cfg.RopeTheta = gguf.GetF32(p+".rope.freq_base_swa", cfg.RopeTheta)
 		cfg.NextNPredictLayers = int(gguf.GetU32(p+".nextn_predict_layers", 0))
 	}
-	if arch == "olmo2" && cfg.SlidingWindow > 0 {
+	if relicFamily(arch) {
+		cfg.RopeThetaSWA = gguf.GetF32(p+".rope.freq_base_swa", 0)
+	}
+	if arch == museArch || arch == "olmo2" && cfg.SlidingWindow > 0 {
 		cfg.RopeThetaSWA = gguf.GetF32(p+".rope.freq_base_swa", cfg.RopeTheta)
 	}
 	if v, ok := gguf.Metadata[p+".expert_weights_norm"]; ok {
@@ -515,11 +539,11 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 	return cfg
 }
 
-// applyCommandRLogitScale corrects the direction of Command-R's logit_scale.
+// applyLogitMultiplier adapts the logit_scale multiplier in Command-R and Muse.
 // llama.cpp's graph multiplies logits by the raw GGUF value directly; the
 // generic path in ProjectLogitsInto divides by Config.LogitScale, so this
 // stores the reciprocal to reproduce the same multiply.
-func applyCommandRLogitScale(cfg *Config) {
+func applyLogitMultiplier(cfg *Config) {
 	if cfg.LogitScale != 0 {
 		cfg.LogitScale = 1 / cfg.LogitScale
 	}
@@ -616,7 +640,7 @@ func swaPattern(gguf *GGUFFile, arch, p string, nLayers int) []bool {
 			// attention on odd layers. The generic pattern below marks the first
 			// period-1 layer as local, which is exactly that 1:1 schedule.
 			period = 2
-		case "exaone4", ergoArch:
+		case "exaone4", ergoArch, museArch:
 			// EXAONE 4 32B uses three local layers followed by one global layer.
 			// The 1.2B model has no sliding window, so this pattern remains inert.
 			period = 4

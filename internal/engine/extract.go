@@ -21,6 +21,11 @@ func (r *Runner) classifyOutput(raw string, tools []ToolDefinition, rng *Rng) (c
 	kind := r.chatTemplateKind()
 	if r.arch == "gpt-oss" {
 		content, reasoning, calls = extractGptOssChannels(raw)
+	} else if r.arch == museArch {
+		content, reasoning = extractMuseOutput(raw)
+		if len(tools) > 0 {
+			content, calls = extractToolCallsGeneric(content)
+		}
 	} else if r.arch == ergoArch {
 		content, reasoning, calls = extractErgoOutput(raw)
 	} else if kind == "inkling" {
@@ -30,7 +35,7 @@ func (r *Runner) classifyOutput(raw string, tools []ToolDefinition, rng *Rng) (c
 			// Ministral-3-Reasoning's native template uses bracketed markers,
 			// rather than the <think> tags used by DeepSeek and Qwen.
 			content, reasoning = extractMistralThink(raw)
-		} else if r.arch == qwen4Arch {
+		} else if r.arch == qwen4Arch || r.arch == quokkaArch {
 			// The prompt already opened the reasoning turn. Treat a short
 			// completion that never closes it as reasoning too.
 			content, reasoning = extractThink("<think>" + raw)
@@ -48,7 +53,7 @@ func (r *Runner) classifyOutput(raw string, tools []ToolDefinition, rng *Rng) (c
 			switch {
 			case strings.Contains(content, "[TOOL_CALLS]"):
 				content, calls = extractToolCallsMistral(content)
-			case qwen35Family(r.arch) || r.arch == qwen4Arch:
+			case qwen35Family(r.arch) || relicFamily(r.arch) || r.arch == qwen4Arch:
 				content, calls = extractToolCallsQwen35(content)
 			case kind == "mistral-inst":
 				content, calls = extractToolCallsMistral(content)
