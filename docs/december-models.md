@@ -76,11 +76,15 @@ decoding are unsupported for these two models.
 
 ## Verification
 
-On a 32 GiB M2 Max with an F16 KV cache, the median decode rates for
-64 prompt tokens and 32 generated tokens were 15.15 tokens/s for Muse
-and 96.23 for MiniCPM5. The corresponding llama.cpp rates were 16.80
-and 99.35. Both models matched all 33 greedy predictions, including the
-last prompt position, and all 65 in the 512-token prompt test.
+On a 32 GiB M2 Max with an F16 KV cache, Muse reached **16.39 tokens/s**
+in the [paired Q4_K test](../benchmarks/metal/muse-minicpm5-2026-12-19.md#paired-muse-projections).
+This was up from 15.16 with the previous decoder on the same input
+(64 prompt tokens and 32 decode steps).
+
+The earlier comparison with llama.cpp measured 15.15 vs 16.80 tokens/s
+for Muse and 96.23 vs 99.35 for MiniCPM5. Both models matched all 33
+greedy predictions, including the last prompt position, and all 65 in
+the 512-token prompt test.
 
 GopherLLM's Metal allocations after the shorter run were about 14.0 GiB
 for Muse and 8.4 GiB for MiniCPM5. These allocations can overlap process

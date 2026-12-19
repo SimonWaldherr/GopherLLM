@@ -183,7 +183,13 @@ GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
   The [Muse and MiniCPM5 Metal paths](../benchmarks/metal/muse-minicpm5-2026-12-19.md)
   also run prompt batches and single-token steps in the complete decoder.
   Muse Glimmer 1.5 INT4 Q4_K uses local RoPE, unrotated global attention,
-  a sigmoid gate and post-projection RMS norms. MiniCPM5 Q4_K_M keeps
+  a sigmoid gate and post-projection RMS norms. During decode, each SIMD
+  group loads an input vector once for two adjacent Q4_K rows in the wide
+  Muse projections. This keeps the original FP32 reduction order. The
+  256-row key and value projections retain one row per SIMD group.
+  See the [paired Muse measurements](../benchmarks/metal/muse-minicpm5-2026-12-19.md#paired-muse-projections).
+
+  MiniCPM5 Q4_K_M keeps
   corrected sigmoid routing, the shared expert, and the selected Q4_K/Q6_K
   expert planes on the GPU. It borrows the expert banks from the GGUF
   mapping and reuses one scratch area for up to 32 tokens at a time.
@@ -342,8 +348,9 @@ GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
   transfer calls and omits the second Q/K barrier when neither head is normalized.
   Auto mode measures two, four and eight SIMD groups per threadgroup for the
   loaded dense graph. Without a calibration or an explicit override, the
-  specialized Ministral and MiniCPM5 graphs with Q6_K output and the compact
-  Qwen3 Q4_1 graph use two groups. The generic default remains four.
+  paired Muse Q4_K kernels, the specialized Ministral and MiniCPM5 graphs
+  with Q6_K output and the compact Qwen3 Q4_1 graph use two groups.
+  The generic default remains four.
   Q8_0 matvec and fused gate/up kernels unroll two iterations per lane.
   The same FP32 addition order applies to the final unpaired block.
   The specialized residual RMSNorm also covers the 5,120-channel width

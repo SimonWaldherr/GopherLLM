@@ -14,6 +14,30 @@ include the warm-up as repetition zero.
   has 9,115,883,936 bytes. Verified SHA-256
   `658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523`.
 
+## Paired Muse projections
+
+A follow-up on the same M2 Max compared GopherLLM at `3954645` with
+the paired Q4_K decoder. The new kernel shares input loads between two
+adjacent output rows and uses two SIMD groups per threadgroup by default.
+The narrow key and value projections still compute one row per SIMD group.
+
+| Prompt + decode | Prefill before → after (tokens/s) | Decode before → after (tokens/s) | Decode gain | Metal, both builds (MiB) | Matches |
+|---|---:|---:|---:|---:|---:|
+| 64 + 32 | 105.98 → 106.18 | 15.16 → 16.39 | +8.1% | 14,304.8 | 33/33 |
+| 512 + 64 | 109.98 → 105.92 | 15.03 → 16.26 | +8.2% | 14,483.8 | 65/65 |
+
+Each workload ran in four fresh processes in the order base, new, new,
+base. Both builds used the same GGUF, F16 KV, eight threads, context
+sizes and input ID hashes as below. Each process discarded one warm-up
+from the timing summary. Rates are medians across six warm runs per
+build for the short prompt and four for the longer prompt. Gains use
+unrounded rates. All greedy predictions matched the base build on the
+fixed input sequences. The longer prefill median fell by 3.7% in this
+sample. [Individual timings and allocation snapshots](muse-paired-rows-2026-12-19.csv)
+include warm-ups as repetition zero.
+
+The llama.cpp comparison below predates this change.
+
 ## Results
 
 The two throughput columns are median tokens per second. Memory is in MiB.

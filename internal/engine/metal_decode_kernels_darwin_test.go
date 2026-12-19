@@ -101,19 +101,26 @@ func TestMetalMinistralDecode(t *testing.T) {
 	t.Setenv("GOPHERLLM_METAL_DENSE_VECTOR", "1")
 	t.Setenv("GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER", "1")
 	t.Setenv("GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM", "1")
-	for _, dim := range []int{768, 3072, 5120} {
+	for _, dim := range []int{768, 3072, 5120, 6656} {
 		t.Run(fmt.Sprint(dim), func(t *testing.T) {
 			c, _, w := metalResidualNormFixture(t, "ministral", dim)
-			// A Q6_K vocabulary exercises the two submissions as well as the
-			// alternate reduction. The 768-wide case has an odd block count.
-			n, _ := GGMLTypeQ6_K.DataSize(dim)
-			raw := w.Layers[0].WK.Raw[:n*c.VocabSize]
-			head := &MetalWeight{q6: metalbackend.PrepareQ6K(raw, c.VocabSize, dim, false)}
-			if head.q6 == nil {
-				t.Fatal(MetalError())
+			if dim == 6656 {
+				// Reuse a wide Q4_K matrix for the Muse vocabulary projection.
+				w.Output = w.Layers[0].W1
+				c.VocabSize = w.Output.Rows
+				w.TokenEmbd = w.Output
+			} else {
+				// A Q6_K vocabulary exercises the two submissions as well as the
+				// alternate reduction. The 768-wide case has an odd block count.
+				n, _ := GGMLTypeQ6_K.DataSize(dim)
+				raw := w.Layers[0].WK.Raw[:n*c.VocabSize]
+				head := &MetalWeight{q6: metalbackend.PrepareQ6K(raw, c.VocabSize, dim, false)}
+				if head.q6 == nil {
+					t.Fatal(MetalError())
+				}
+				t.Cleanup(func() { releaseMetalWeight(head) })
+				w.Output = Weight{Raw: raw, Rows: c.VocabSize, Cols: dim, Type: GGMLTypeQ6_K, Metal: head}
 			}
-			t.Cleanup(func() { releaseMetalWeight(head) })
-			w.Output = Weight{Raw: raw, Rows: c.VocabSize, Cols: dim, Type: GGMLTypeQ6_K, Metal: head}
 			run := func(mode, fused, concurrent string) []float32 {
 				t.Setenv("GOPHERLLM_METAL_MINISTRAL_DECODE", mode)
 				t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_GATE", fused)
@@ -150,6 +157,8 @@ func TestMetalMinistralDecode(t *testing.T) {
 				t.Fatal("specialized reduction did not change any FP32 values")
 			}
 			assertMetalFiniteClose(t, got, want)
+			// At Muse width the separate Q4_K projections pair adjacent
+			// rows, while the fused kernel pairs gate and up for one row.
 			metalDenseMemoryExact(t, "separate gates", run("1", "0", "1"), got)
 			metalDenseMemoryExact(t, "serial encoder", run("1", "1", "0"), got)
 		})

@@ -358,12 +358,13 @@ GLLM_METAL_KV_SOURCE
 " }\n"
 " float value=dec_q4_sum(sum);if(lane==0)y[row]=value;\n"
 "}\n"
-"kernel void dec_q4_gate_up(const device uchar* gate [[buffer(0)]],const device uchar* up [[buffer(1)]],const device float* x [[buffer(2)]],device float* hidden [[buffer(3)]],constant MV& p [[buffer(4)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
-" uint row=group*p.rows_per_group+sg;if(row>=p.rows)return;\n"
+"// Share activation loads across two independent dot products. The lane\n"
+"// assignment and reduction order within each row match dec_q4.\n"
+"inline float2 dec_q4_pair(const device uchar* first,const device uchar* second,const device float* x,uint cols,uint lane) {\n"
 " float4 g=0,u=0;uint sub=lane%8;\n"
-" for(uint b=lane/8;b<p.cols/256;b+=4) {\n"
-"  const device uchar* gv=gate+ulong(row)*p.row_bytes+b*144;\n"
-"  const device uchar* uv=up+ulong(row)*p.row_bytes+b*144;\n"
+" for(uint b=lane/8;b<cols/256;b+=4) {\n"
+"  const device uchar* gv=first+b*144;\n"
+"  const device uchar* uv=second+b*144;\n"
 "  DecQ4Header gh=dec_q4_header(gv),uh=dec_q4_header(uv);\n"
 "  #pragma clang loop unroll(full)\n"
 "  for(uint step=0;step<4;step++) {\n"
@@ -373,8 +374,20 @@ GLLM_METAL_KV_SOURCE
 "   dec_q4_accumulate(uv,uh,step,sub,a,z,u);\n"
 "  }\n"
 " }\n"
-" float gv=dec_q4_sum(g),uv=dec_q4_sum(u);\n"
-" if(lane==0)hidden[row]=(gv/(1.0f+precise::exp(-gv)))*uv;\n"
+" return float2(dec_q4_sum(g),dec_q4_sum(u));\n"
+"}\n"
+"kernel void dec_q4_gate_up(const device uchar* gate [[buffer(0)]],const device uchar* up [[buffer(1)]],const device float* x [[buffer(2)]],device float* hidden [[buffer(3)]],constant MV& p [[buffer(4)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+" uint row=group*p.rows_per_group+sg;if(row>=p.rows)return;\n"
+" ulong off=ulong(row)*p.row_bytes;\n"
+" float2 gu=dec_q4_pair(gate+off,up+off,x,p.cols,lane);\n"
+" if(lane==0)hidden[row]=(gu.x/(1.0f+precise::exp(-gu.x)))*gu.y;\n"
+"}\n"
+"kernel void dec_q4_rows2(const device uchar* data [[buffer(0)]],const device float* x [[buffer(1)]],device float* y [[buffer(2)]],constant MV& p [[buffer(3)]],uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+" uint row=group*p.rows_per_group+2*sg;if(row>=p.rows)return;\n"
+" const device uchar* first=data+ulong(row)*p.row_bytes;\n"
+" const device uchar* second=data+ulong(row+1)*p.row_bytes;\n"
+" float2 values=dec_q4_pair(first,second,x,p.cols,lane);\n"
+" if(lane==0){y[row]=values.x;y[row+1]=values.y;}\n"
 "}\n"
 "struct DecQ6Slice { uchar4 q[4]; };\n"
 "inline DecQ6Slice dec_q6_slice(const device uchar* v,uint h,uint sub) {\n"
@@ -624,6 +637,7 @@ static id<MTLLibrary> gllm_dec_library=nil;
 static id<MTLComputePipelineState> gllm_dec_q4_reference[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_q4_words[2]={nil};
 typedef enum { GLLMDecDefault, GLLMDecWords, GLLMDecMinistral, GLLMDecQwen3Small } GLLMDecProjection;
+static id<MTLComputePipelineState> gllm_dec_q4_rows2=nil;
 static id<MTLComputePipelineState> gllm_dec_ministral_q4, gllm_dec_ministral_gate, gllm_dec_ministral_q6;
 static id<MTLComputePipelineState> gllm_dec_fixed_norm[21]={nil},gllm_dec_unrolled_attention[2]={nil};
 static id<MTLComputePipelineState> gllm_dec_unrolled_single=nil;
@@ -695,6 +709,7 @@ static bool gllm_decode_init(void) {
    // release the shared library. Keep the generic path if any is missing.
    [options setConstantValue:&specialize type:MTLDataTypeBool atIndex:5];
    gllm_dec_ministral_q4=gllm_decode_specialization(lib,@"dec_q4",options,256);
+   gllm_dec_q4_rows2=gllm_decode_specialization(lib,@"dec_q4_rows2",options,256);
    gllm_dec_ministral_gate=gllm_decode_specialization(lib,@"dec_q4_gate_up",options,256);
    [options reset];
    gllm_dec_ministral_q6=gllm_decode_specialization(lib,@"dec_ministral_q6",options,256);
@@ -1033,7 +1048,7 @@ static void gllm_decode_quantized_with_pipe(id<MTLComputeCommandEncoder> e,GLLMM
   [e setComputePipelineState:pipe];
   [e setBuffer:w->weights offset:w->weight_offset atIndex:0];[e setBuffer:x offset:0 atIndex:1];[e setBuffer:out offset:0 atIndex:2];
   uint32_t simds=gllm_decode_rows_per_group(w,schedule);
-  uint32_t rows=simds;
+  uint32_t rows=pipe==gllm_dec_q4_rows2?2*simds:simds;
   if(quant==GLLMDecodeQ41)rows*=pipe==gllm_dec_q41_short?2:4;
   uint32_t p[4]={(uint32_t)w->rows,(uint32_t)w->cols,(uint32_t)w->row_bytes,rows};[e setBytes:p length:sizeof(p) atIndex:3];
   [e dispatchThreadgroups:MTLSizeMake((w->rows+rows-1)/rows,1,1) threadsPerThreadgroup:MTLSizeMake(32*simds,1,1)];
@@ -1049,8 +1064,14 @@ static id<MTLComputePipelineState> gllm_decode_matvec_pipe(GLLMMetalWeight* w,ui
   return gllm_dec_q41;
  }
  if(quant==4 && !separate)return gllm_dec_q4_reference[0];
- if(quant==4 && mode!=GLLMDecDefault && (w->weight_offset&15)==0)
-  return mode==GLLMDecMinistral?gllm_dec_ministral_q4:gllm_dec_q4_words[0];
+ if(quant==4 && mode!=GLLMDecDefault && (w->weight_offset&15)==0) {
+  if(mode!=GLLMDecMinistral)return gllm_dec_q4_words[0];
+  // Muse Glimmer's wide projections reuse the same input for adjacent
+  // rows. Keep full parallelism on its narrow K/V projections.
+  if((w->cols==6656 || w->rows==6656) && w->rows>256 && w->rows%2==0 && gllm_dec_q4_rows2!=nil)
+   return gllm_dec_q4_rows2;
+  return gllm_dec_ministral_q4;
+ }
  if(quant==6 && mode==GLLMDecMinistral)return gllm_dec_ministral_q6;
  return gllm_dec_pipes[quant==4?6:(quant==6?7:8)];
 }
@@ -1217,7 +1238,8 @@ static int gllm_decode_model_schedule(GLLMDecoder* d,int schedule,bool separate,
  }
  if(mode!=NULL)*mode=projection;
  if(schedule!=0)return schedule;
- if(projection==GLLMDecQwen3Small || (projection==GLLMDecMinistral && d->outputQuant==6))return 2;
+ if(projection==GLLMDecQwen3Small)return 2;
+ if(projection==GLLMDecMinistral && (d->outputQuant==6 || (d->dim==6656 && gllm_dec_q4_rows2!=nil)))return 2;
  return 4;
 }
 static int gllm_decode_default_rows(void* ptr) {
