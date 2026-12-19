@@ -118,9 +118,17 @@ func buildTinySparseMoEGGUF(arch string, shared bool, metadataExperts int) []byt
 }
 
 func buildTinySparseMoEGGUFWithExpertLayout(arch string, shared bool, metadataExperts int, separateGateUp, fusedGateUp bool) []byte {
+	return buildSparseFixture(arch, shared, metadataExperts, separateGateUp, fusedGateUp, false)
+}
+
+func buildSparseFixture(arch string, shared bool, metadataExperts int, separateGateUp, fusedGateUp, packed bool) []byte {
+	dim, expertHidden := 8, 4
+	if packed {
+		dim, expertHidden = 64, 64
+	}
+	hdim := dim / 2
 	const (
-		dim, heads, kv, hdim = 8, 2, 2, 4
-		hidden, expertHidden = 16, 4
+		heads, kv, hidden    = 2, 2, 16
 		experts, used, vocab = 3, 2, 16
 	)
 	if metadataExperts == 0 {
@@ -172,10 +180,18 @@ func buildTinySparseMoEGGUFWithExpertLayout(arch string, shared bool, metadataEx
 		return ggufTensor{name: name, dims: []uint64{uint64(n)}, dtype: GGMLTypeF32, data: f32Bytes(smallWeights(n, seed))}
 	}
 	expert := func(name string, input, output, count, seed int) ggufTensor {
-		return ggufTensor{name: name, dims: []uint64{uint64(input), uint64(output), uint64(count)}, dtype: GGMLTypeF32, data: f32Bytes(smallWeights(input*output*count, seed))}
+		values := smallWeights(input*output*count, seed)
+		tensor := ggufTensor{name: name, dims: []uint64{uint64(input), uint64(output), uint64(count)}, dtype: GGMLTypeF32}
+		if packed {
+			tensor.dtype = GGMLTypeQ8_0
+			tensor.data = QuantizeRowQ8_0(values, len(values))
+		} else {
+			tensor.data = f32Bytes(values)
+		}
+		return tensor
 	}
 	fusedExpert := func(name string, input, output, count, seed int) ggufTensor {
-		return ggufTensor{name: name, dims: []uint64{uint64(input), uint64(2 * output), uint64(count)}, dtype: GGMLTypeF32, data: f32Bytes(smallWeights(input*2*output*count, seed))}
+		return expert(name, input, 2*output, count, seed)
 	}
 	expertBias := func(name string, output, count, seed int) ggufTensor {
 		return ggufTensor{name: name, dims: []uint64{uint64(output), uint64(count)}, dtype: GGMLTypeF32, data: f32Bytes(smallWeights(output*count, seed))}

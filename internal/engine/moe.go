@@ -49,6 +49,7 @@ func (b ExpertBias) addTo(expert int, dst []float32) {
 // supplies a gated shared expert; GPT-OSS uses the same sparse layout with a
 // slightly different SwiGLU activation and expert biases.
 type SparseMoEWeights struct {
+	activity   *expertLayer
 	ergo       *ergoExpertNorms
 	Router     Weight
 	RouterBias []float32
@@ -656,6 +657,9 @@ func sparseMoEForward(w *SparseMoEWeights, x []float32, buf *DecodeBuffer) {
 }
 
 func sparseMoEForwardSelected(w *SparseMoEWeights, x []float32, buf *DecodeBuffer, selected []ExpertScore, routing []float32) {
+	if w.activity != nil {
+		w.activity.route(selected)
+	}
 	ensureLenNoClear(&buf.Proj, w.Down.Output)
 	clear(buf.Proj[:w.Down.Output])
 	if w.ergo != nil {

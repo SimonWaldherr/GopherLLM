@@ -247,6 +247,15 @@ func sparseMoEPrefill(ctx context.Context, w *SparseMoEWeights, xs, outs [][]flo
 			return err
 		}
 		selected, probabilities := sparseMoERoute(w, x, buf)
+		// Grouped prefill streams each expert once per batch. Keep these
+		// routes separate from the single-token cache and predictor.
+		if l := w.activity; l != nil {
+			l.owner.stats.GroupedRoutes++
+			l.owner.stats.GroupedSelections += uint64(len(selected))
+			for _, c := range selected {
+				l.grouped[c.Index]++
+			}
+		}
 		for rank, choice := range selected {
 			entry := i*k + rank
 			s.choices[entry], s.probabilities[entry] = choice.Index, probabilities[rank]
@@ -257,6 +266,11 @@ func sparseMoEPrefill(ctx context.Context, w *SparseMoEWeights, xs, outs [][]flo
 		count := s.offsets[expert+1]
 		s.offsets[expert+1] += s.offsets[expert]
 		if count > 0 {
+			// With Linux fault read-around disabled, issue a single hint
+			// for each distinct expert used by this prompt batch.
+			if l := w.activity; l != nil && l.mappings[1] != nil && w.Up.Weight.hotExpertPlanes[expert] == nil {
+				l.hint(l.planes(expert))
+			}
 			s.groups = append(s.groups, moePrefillGroup{expert, s.offsets[expert], count})
 		}
 	}

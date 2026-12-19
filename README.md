@@ -1642,6 +1642,10 @@ its expert/router biases, OAI-SwiGLU activation, learned attention sinks, and
 alternating local/full-attention schedule. These sparse graphs share the
 per-token decode kernels; Qwen3.5-MoE also has the grouped prefill path below.
 
+The shared CPU path offers opt-in [expert telemetry, adaptive caching and
+asynchronous prefetch](docs/expert-streaming.md). The guide includes a
+small Granite benchmark and a model-free test command.
+
 The common sparse graph and native Gemma 4 A4B coalesce eligible selected
 experts' gate/up and down projections into one worker dispatch per stage.
 Down inputs remain distinct per expert, and the weighted sum retains router

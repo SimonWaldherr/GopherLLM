@@ -83,6 +83,7 @@ const (
 // Close takes it exclusively, then resource-consuming calls begun afterwards
 // return ErrRunnerClosed.
 type Runner struct {
+	experts   *expertRuntime
 	gguf      *GGUFFile
 	arch      string
 	tok       *Tokenizer
@@ -576,6 +577,7 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		fmt.Fprintf(logw, "Vision: loaded Pixtral-style encoder (%d layers, %d-dim, %dx merge)\n", vc.BlockCount, vc.EmbeddingLength, vc.SpatialMergeSize)
 	}
 
+	r.configureExperts()
 	r.warmupMetalPipelines(options.UseMetal && r.kind != loadedInkling)
 	return r, nil
 }
@@ -631,6 +633,7 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 		if err != nil {
 			return nil, LoadInfo{}, err
 		}
+		r.configureExpertPaging(modelBytes, capacity)
 		return r, LoadInfo{FileSizeBytes: int(modelBytes), LoadTime: time.Since(t0), OutOfCore: r.outOfCore}, nil
 	}
 	arch, _ := ResolveArchitecture(header)
@@ -666,6 +669,7 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 		return nil, LoadInfo{}, err
 	}
 	r.mappedFile = mmap
+	r.configureExpertPaging(int64(mmap.Len()), capacity)
 	if arch == qwen4Arch && r.qwen4.ple.enabled() && qwen4PLESSDEnabled() {
 		table := indexTensors(header)[qwen4PLETableName]
 		if err := r.qwen4.ple.openSSD(path, int64(header.DataOffset)+int64(table.Offset), mmap); err != nil {
@@ -717,6 +721,10 @@ func (r *Runner) Close() error {
 	r.closed = true
 	r.genLock.Lock()
 	defer r.genLock.Unlock()
+	if r.experts != nil {
+		r.experts.close()
+		r.experts = nil
+	}
 	if r.workspaceBuf != nil && r.workspaceBuf.metalDense != nil {
 		r.workspaceBuf.metalDense.close()
 		r.workspaceBuf.metalDense = nil
