@@ -48,7 +48,17 @@ selected backend, core-only mmap prefaulting, and its runtime KV format.
 Backend-specific strengths such as on-device argmax and Flash Attention
 contribute to the reported throughput. The logs record the KV settings and
 the actual resident Inkling step counts. CPU KV byte counts describe Go's
-host cache. Process RSS and GPU allocations have different accounting.
+host cache.
+
+On macOS, the harness runs each engine under `/usr/bin/time -l` to record
+process-lifetime `process_peak_rss_bytes` and `peak_footprint_bytes`. The
+Metal benchmarks also sample `MTLDevice.currentAllocatedSize` as
+`metal_allocated_bytes` after each repetition, outside the timed interval.
+This is a snapshot on the default Apple Silicon GPU. It includes buffers
+backed by mapped model weights. Clean mappings may contribute little to the
+process footprint, and the same page can appear in both RSS and Metal
+allocations. Report the metrics separately. See the [Muse and MiniCPM5
+measurements](muse-minicpm5-2026-12-19.md) for an example.
 
 The output directory contains per-engine logs, IDs and `report.json` with
 raw phase times, peak process RSS, warm medians, prediction matches, and

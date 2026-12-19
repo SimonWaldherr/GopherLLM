@@ -25,6 +25,7 @@ CORPUS = (
     "to plan a longer observation and compare its results against the original survey.\n"
 )
 TUNING_VARIABLES = (
+    "GOPHERLLM_METAL_DENSE_DECODE", "GOPHERLLM_METAL_WHOLE_PREFILL",
     "GOPHERLLM_INKLING_METAL_DECODE_EXPERTS", "GOPHERLLM_NO_INKLING_RESIDENT",
     "GOPHERLLM_NO_INKLING_RESIDENT_PREFILL", "GOPHERLLM_NO_INKLING_LAYER_BATCH",
     "GOPHERLLM_NO_INKLING_MOE_BATCH", "GOPHERLLM_NO_INKLING_BATCH_CONTROL",
@@ -45,7 +46,10 @@ TUNING_VARIABLES = (
     "GOPHERLLM_NO_METAL_Q5_VECTOR",
     "GOPHERLLM_METAL_CONCURRENT_PREFILL", "GOPHERLLM_METAL_FUSED_FFN",
     "GOPHERLLM_METAL_DENSE_FUSED_ATTENTION", "GOPHERLLM_METAL_DENSE_FUSED_GATE", "GOPHERLLM_METAL_DENSE_FUSED_ROPE_KV",
-    "GOPHERLLM_METAL_DENSE_ROWS_PER_GROUP",
+    "GOPHERLLM_METAL_DENSE_ROWS_PER_GROUP", "GOPHERLLM_METAL_DENSE_CONCURRENT",
+    "GOPHERLLM_METAL_DENSE_OVERLAP", "GOPHERLLM_METAL_DENSE_UNROLL",
+    "GOPHERLLM_METAL_MINISTRAL_DECODE", "GOPHERLLM_METAL_QWEN3_DECODE",
+    "GOPHERLLM_METAL_DENSE_Q4_WORD_HEADER", "GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM",
     "GOPHERLLM_NO_GREEDY_ARGMAX", "GOPHERLLM_QWEN_OVERLAP_INPUTS",
     "GOPHERLLM_QWEN4_CACHE_MIB", "GOPHERLLM_QWEN4_PLE_CACHE_MIB",
     "GOPHERLLM_QWEN4_PLE_READ_AT", "GOPHERLLM_QWEN4_METAL_EXPERTS",
@@ -147,12 +151,30 @@ def logged(command, path, env=None):
             raise RuntimeError(f"command failed, see {path}") from exc
 
 
+def measured(command, path, env):
+    # Collect high water marks for the full child lifetime, including teardown.
+    # macOS accounts for clean file mappings differently in RSS and footprint.
+    if sys.platform != "darwin":
+        logged(command, path, env)
+        return {}
+    logged(["/usr/bin/time", "-l", *command], path, env)
+    stats = {}
+    log = path.read_text(encoding="utf-8", errors="replace")
+    for key, label in (("process_peak_rss_bytes", "maximum resident set size"),
+                       ("peak_footprint_bytes", "peak memory footprint")):
+        match = re.search(rf"^\s*(\d+)\s+{label}$", log, re.MULTILINE)
+        if match:
+            stats[key] = int(match[1])
+    return stats
+
+
 def build(args, output):
     reference = output / "llama-decoder-compare"
     llama, ggml = args.llama_prefix.resolve(), args.ggml_prefix.resolve()
     libraries = list(dict.fromkeys([llama / "lib", ggml / "lib"]))
     logged([
         os.environ.get("CC", "cc"), "-O3", "-Wall", "-Wextra",
+        *(["-x", "objective-c", "-framework", "Metal", "-framework", "Foundation"] if sys.platform == "darwin" else []),
         "-I", llama / "include", "-I", ggml / "include", HERE / "llama-decoder-compare.c",
         *(f"-L{lib}" for lib in libraries), *(f"-Wl,-rpath,{lib}" for lib in libraries),
         "-lllama", "-lggml", "-lggml-base", "-o", reference,
@@ -205,7 +227,7 @@ def compare(args, model, folder, reference, native, workload):
     print(f"{model.name} · llama.cpp", flush=True)
     llama_before = host_state()
     settings = {"GOPHERLLM_COMPARE_KV_FORMAT": args.kv_format or ""}
-    logged(ref_command, folder / "llama.log", dict(os.environ, **settings))
+    memory = {"llama": measured(ref_command, folder / "llama.log", dict(os.environ, **settings))}
     llama_after = host_state()
 
     env = {
@@ -220,7 +242,7 @@ def compare(args, model, folder, reference, native, workload):
     go_command = [native, "-test.run", "^TestDecoderComparison$", "-test.v"]
     print(f"{model.name} · GopherLLM", flush=True)
     gopher_before = host_state()
-    logged(go_command, folder / "gopherllm.log", dict(os.environ, **env))
+    memory["gopherllm"] = measured(go_command, folder / "gopherllm.log", dict(os.environ, **env))
     gopher_after = host_state()
 
     lhs_setup, lhs = records(folder / "llama.log", runs)
@@ -254,7 +276,7 @@ def compare(args, model, folder, reference, native, workload):
                     sample[f"{key}_during_sample"] = sample[key] - previous[key]
             previous = sample
         result[engine] = {
-            "setup": setup, "samples": samples,
+            "setup": setup, "samples": samples, **memory[engine],
             "first_ttft_ns": samples[0]["prefill_ns"],
             "warm_ttft_ns": statistics.median(row["prefill_ns"] for row in warm),
             "warm_prefill_tokens_s": statistics.median(args.prompt_tokens * 1e9 / row["prefill_ns"] for row in warm),

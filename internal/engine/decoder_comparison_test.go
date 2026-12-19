@@ -148,14 +148,21 @@ func TestDecoderComparison(t *testing.T) {
 		elapsed := time.Since(started)
 		slices.Sort(stepTimes)
 		releaseInklingDecode(cache)
-		releaseTransientMetalCache(buf, cache, r.workspaceCache)
+		resident := buf.metalDense != nil
 		record := map[string]any{
 			"phase": "sample", "rep": rep, "prefill_ns": prefill.Nanoseconds(), "decode_ns": elapsed.Nanoseconds(),
 			"decode_step_p95_ns": stepTimes[(95*len(stepTimes)+99)/100-1].Nanoseconds(),
 			"predictions":        predictions, "cpu_kv_bytes": kvCacheStorageBytes(cache), "kv_format": [...]string{"f32", "f16", "q8_0"}[cache.kvFormat()],
+			"metal_dense_resident":            resident,
 			"inkling_resident_prefill_tokens": residentPrefill, "inkling_resident_decode_tokens": residentDecode,
 			"inkling_layer_batched_tokens": layerBatched, "inkling_moe_batched_tokens": moeBatched,
 		}
+		if useMetal {
+			if bytes := benchmetrics.MetalAllocatedBytes(); bytes != 0 {
+				record["metal_allocated_bytes"] = bytes
+			}
+		}
+		releaseTransientMetalCache(buf, cache, r.workspaceCache)
 		if hot := r.qwen4.expertCache; hot != nil {
 			s := hot.stats
 			record["qwen4_expert_cache_hits"], record["qwen4_expert_cache_misses"] = s.hits-expertBefore.hits, s.misses-expertBefore.misses

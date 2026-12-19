@@ -1457,6 +1457,8 @@ experiments, use the recorded methodology and raw data:
 
 | Workload | Measurement record |
 |---|---|
+| Muse Glimmer 1.5 and MiniCPM5, 32-GiB M2 Max | [GopherLLM and llama.cpp throughput and memory](benchmarks/metal/muse-minicpm5-2026-12-19.md) |
+| Quantized CPU and Metal decode, 32-GiB M2 Max | [Paired decoder timings and output checks](benchmarks/metal/mac-decode-2026-12-15.md) |
 | Ministral 3B/14B and Voxtral Metal kernels, 32-GiB M2 Max | [Alternating real-model decode comparisons](benchmarks/metal/mac-decode-kernels-2026-10-31.md) |
 | Ministral 3B/14B and Voxtral decoder, 32-GiB M2 Max | [KV lifetime, warm decode, RSS and paging](benchmarks/metal/mac-model-memory-2026-10-31.md) |
 | Ministral 3B Metal decode, M2 Max | [Paired requests and decode steps](benchmarks/metal/ministral-decode.md) |
@@ -1500,14 +1502,16 @@ and measurements are in the [performance reference](docs/performance.md).
 | `GOPHERLLM_METAL_QWEN_FFN_VECTOR` | `0` restores the legacy Qwen FFN reduction in both single-token decode and block verification |
 | `GOPHERLLM_NO_MOE_DOWN_BATCH` | `1` restores separate worker dispatches for selected experts' down projections |
 | `GOPHERLLM_METAL_GEMMA` | `0` disables fused GeGLU, vectorized Gemma output and native Metal batch prefill (enabled by default) |
-| `GOPHERLLM_METAL_DENSE_DECODE` | `0` disables complete dense Metal decode for eligible Ministral/Qwen models (enabled by default) |
+| `GOPHERLLM_METAL_DENSE_DECODE` | `0` restores selective offload for eligible models, including Muse Glimmer 1.5 and MiniCPM5 |
 | `GOPHERLLM_METAL_WHOLE_PREFILL` | `0` disables complete GPU-resident dense prefill chunks (enabled by default for eligible shapes) |
 | `GOPHERLLM_METAL_DENSE_VECTOR` | `0` uses legacy matvec kernels within complete Metal decode for comparison |
-| `GOPHERLLM_METAL_QWEN3_DECODE` | Use `0` for the previous resident Q4_1 schedule or `1` to force the compact schedule. Enabled automatically for Qwen3-0.6B Q4_1. |
-| `GOPHERLLM_METAL_DENSE_ROWS_PER_GROUP` | Override dense Metal SIMD groups per threadgroup (`2`, `4`, or `8`). The uncalibrated default is `2` for compact Qwen3 Q4_1 and `4` elsewhere. |
+| `GOPHERLLM_METAL_QWEN3_DECODE` | Use `0` for the generic resident Q4_1 schedule or `1` to force the compact schedule. Enabled automatically for Qwen3-0.6B Q4_1. |
+| `GOPHERLLM_METAL_DENSE_ROWS_PER_GROUP` | Override dense Metal SIMD groups per threadgroup (`2`, `4`, or `8`). Defaults to `2` for compact Qwen3 Q4_1 and specialized Ministral kernels with a Q6_K output head, `4` otherwise. |
 | `GOPHERLLM_METAL_DENSE_Q4_SPLIT_SUM` | `0` restores the previous FP32 addition order in dense Q4_K decode; default uses independent low/high sums |
 | `GOPHERLLM_METAL_DENSE_FUSED_GATE` | `0` uses separate gate/up projections and SiLU in dense Metal decode; default fuses matching Q4_K, Q6_K, Q8_0 and compact Qwen3 Q4_1 projections |
 | `GOPHERLLM_METAL_DENSE_CONCURRENT` | `0` serializes all dispatches within complete Metal decode |
+| `GOPHERLLM_METAL_DENSE_OVERLAP` | `0` limits early GPU submission to the original Ministral Q6_K and compact Qwen3 schedules |
+| `GOPHERLLM_METAL_DENSE_UNROLL` | `0` limits unrolled short FP32 attention and fixed-width residual RMSNorm to the compact Qwen3 schedule |
 | `GOPHERLLM_METAL_DENSE_PARALLEL_ARGMAX` | `0` restores single-threadgroup vocabulary selection in dense Metal greedy decode for A/B measurements |
 | `GOPHERLLM_METAL_DENSE_SHARED_KV` | `0` uses staged F32 KV and disables the resident FP16 path |
 | `GOPHERLLM_METAL_DENSE_F16_KV` | `0` disables the resident dense Metal path with FP16 KV while retaining the selected cache format |
@@ -1535,6 +1539,10 @@ nemotron_h, nemotron_h_moe, mamba2, bert, nomic-bert,
 inkling2_loop,
 gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, command-r, minicpm
 ```
+
+**Muse Glimmer 1.5, MiniCPM5 MoE, Matilda Quokka and Relic Y2K** have
+experimental native text decoders. See the [December model guide](docs/december-models.md)
+for weight sizes, pinned downloads, chat support and validation limits.
 
 **Qwen4-35B-A3B** has a native experimental text path for the split
 `qwen4exp` GGUF. See the [Qwen4 guide](docs/qwen4.md) for both shards,

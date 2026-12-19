@@ -9,6 +9,8 @@ import (
 	"strings"
 )
 
+func MetalAllocatedBytes() uint64 { return 0 }
+
 func DiskReadBytes() (uint64, bool) {
 	if runtime.GOOS != "linux" {
 		return 0, false

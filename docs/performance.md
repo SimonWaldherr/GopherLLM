@@ -180,6 +180,16 @@ GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
   override this choice. An eligible, explicitly enabled Q8_0 KV cache
   takes precedence. [Ministral measurements](../benchmarks/metal/ministral-decode.md#shared-fp16-kv-cache)
 
+  The [Muse and MiniCPM5 Metal paths](../benchmarks/metal/muse-minicpm5-2026-12-19.md)
+  also run prompt batches and single-token steps in the complete decoder.
+  Muse Glimmer 1.5 INT4 Q4_K uses local RoPE, unrotated global attention,
+  a sigmoid gate and post-projection RMS norms. MiniCPM5 Q4_K_M keeps
+  corrected sigmoid routing, the shared expert, and the selected Q4_K/Q6_K
+  expert planes on the GPU. It borrows the expert banks from the GGUF
+  mapping and reuses one scratch area for up to 32 tokens at a time.
+  Expert cache, prefetch and telemetry modes that need CPU routing keep the
+  standard path.
+
   The complete decoder requires 128-dimensional heads and at
   most 16,384 allocated KV slots. It supports both a uniform window and
   Ministral 8B's interleaved sliding-window and full-attention layers.
@@ -331,7 +341,13 @@ GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
 - Dense Metal decode reads scheduling overrides once per token, skips shared-KV
   transfer calls and omits the second Q/K barrier when neither head is normalized.
   Auto mode measures two, four and eight SIMD groups per threadgroup for the
-  loaded dense graph, retaining four until calibration shows a sufficient gain.
+  loaded dense graph. Without a calibration or an explicit override, the
+  specialized Ministral and MiniCPM5 graphs with Q6_K output and the compact
+  Qwen3 Q4_1 graph use two groups. The generic default remains four.
+  Q8_0 matvec and fused gate/up kernels unroll two iterations per lane.
+  The same FP32 addition order applies to the final unpaired block.
+  The specialized residual RMSNorm also covers the 5,120-channel width
+  of Ministral 14B and Mistral Small 24B.
   Each row keeps its previous lane assignment and floating-point reduction order.
   The mapped-weight savings remain 448.8 MiB (3B) and 1150.8 MiB (14B), with no
   copied weights in the dense decoder. On the same M2 Max, host command encoding

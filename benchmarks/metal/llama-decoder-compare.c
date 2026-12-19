@@ -12,6 +12,9 @@
 #include <sys/resource.h>
 #include <time.h>
 #ifdef __APPLE__
+#ifdef __OBJC__
+#include "../../internal/benchmetrics/metal_darwin.h"
+#endif
 #include <libproc.h>
 #include <unistd.h>
 #endif
@@ -203,6 +206,9 @@ int main(int argc, char **argv) {
         printf("COMPARE_JSON {\"phase\":\"sample\",\"rep\":%" PRId32 ",\"prefill_ns\":%" PRIu64
                ",\"decode_ns\":%" PRIu64, rep, prefill, generation);
         report_usage();
+#if defined(__APPLE__) && defined(__OBJC__)
+        if (metal) printf(",\"metal_allocated_bytes\":%" PRIu64, benchmark_metal_allocated_bytes());
+#endif
         fputs(",\"predictions\":[", stdout);
         for (int32_t i = 0; i <= decode; i++) printf("%s%" PRId32, i ? "," : "", predicted[i]);
         puts("]}");

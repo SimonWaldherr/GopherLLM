@@ -3,6 +3,9 @@
 package benchmetrics
 
 /*
+#cgo CFLAGS: -x objective-c
+#cgo LDFLAGS: -framework Metal -framework Foundation
+#include "metal_darwin.h"
 #include <libproc.h>
 #include <unistd.h>
 
@@ -16,6 +19,11 @@ static int benchmark_disk_read_bytes(uint64_t *read_bytes) {
 }
 */
 import "C"
+
+// MetalAllocatedBytes samples the default device on Apple Silicon.
+func MetalAllocatedBytes() uint64 {
+	return uint64(C.benchmark_metal_allocated_bytes())
+}
 
 func DiskReadBytes() (uint64, bool) {
 	var read C.uint64_t
