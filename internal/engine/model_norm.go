@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"sync"
 )
 
 func normalizeDecoderInto(config Config, x, weight, bias []float32, out *[]float32) {
@@ -26,6 +27,32 @@ func softcapF32(v []float32, cap float32) {
 	for i, x := range v {
 		v[i] = cap * fastTanhF32(x*inv)
 	}
+}
+
+type logitSoftcapTask struct {
+	logits []float32
+	cap    float32
+}
+
+func (t *logitSoftcapTask) runRows(start, end int) {
+	softcapF32(t.logits[start:end], t.cap)
+}
+
+var logitSoftcapPool = sync.Pool{New: func() any { return new(logitSoftcapTask) }}
+
+// Gemma and Inkling produce hundreds of thousands of logits per token.
+// Once the CPU or Metal projection has finished, each worker can apply the
+// same scalar transform to a disjoint range, preserving the exact scores.
+func softcapLogits(logits []float32, cap float32) {
+	if len(logits) < 32*1024 || numThreads() == 1 {
+		softcapF32(logits, cap)
+		return
+	}
+	task := logitSoftcapPool.Get().(*logitSoftcapTask)
+	task.logits, task.cap = logits, cap
+	parallelRowsBatchedTask(len(logits), task)
+	task.logits = nil
+	logitSoftcapPool.Put(task)
 }
 
 // perHeadRMSNormInPlace RMS-normalizes each head's headDim-wide slice of vec

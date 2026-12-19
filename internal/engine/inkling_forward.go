@@ -209,7 +209,6 @@ type inklingScratch struct {
 	forget, mixScores        []float32
 	rel, sinks, tapsK, tapsV []float32
 	attention                inklingAttentionTask
-	logitSoftcap             inklingLogitSoftcapTask
 }
 
 func (s *inklingScratch) prepare(dim, blockCount int) {
@@ -440,7 +439,7 @@ func (r *Runner) forwardInklingToken(cache *KVCache, buf *DecodeBuffer, token ui
 func (r *Runner) forwardInklingTokenContext(ctx context.Context, cache *KVCache, buf *DecodeBuffer, token uint32, pos int, logits *[]float32) (bool, error) {
 	resident, err := r.forwardInklingRawLogits(ctx, cache, buf, token, pos, logits)
 	if err == nil && r.inkling.LogitSoftcap > 0 {
-		buf.inkling.softcapLogits(*logits, r.inkling.LogitSoftcap)
+		softcapLogits(*logits, r.inkling.LogitSoftcap)
 	}
 	return resident, err
 }
@@ -474,7 +473,7 @@ func (r *Runner) forwardInklingGreedyContext(ctx context.Context, cache *KVCache
 	}
 	next, selected = argmaxInklingSoftcap(*logits, cap, recent, penalty)
 	if !selected {
-		buf.inkling.softcapLogits(*logits, cap)
+		softcapLogits(*logits, cap)
 	}
 	return next, selected, resident, nil
 }
@@ -498,7 +497,7 @@ func (r *Runner) finishInklingBody(buf *DecodeBuffer, x []float32, blocks [][]fl
 func (r *Runner) projectInklingLogits(buf *DecodeBuffer, logits *[]float32) {
 	r.projectInklingRawLogits(buf, logits)
 	if r.inkling.LogitSoftcap > 0 {
-		buf.inkling.softcapLogits(*logits, r.inkling.LogitSoftcap)
+		softcapLogits(*logits, r.inkling.LogitSoftcap)
 	}
 }
 
@@ -554,25 +553,4 @@ func inklingSoftcapCutoff(cap, inv, score float32) float32 {
 		}
 	}
 	return math.Float32frombits(lo)
-}
-
-type inklingLogitSoftcapTask struct {
-	logits []float32
-	cap    float32
-}
-
-func (t *inklingLogitSoftcapTask) runRows(start, end int) {
-	softcapF32(t.logits[start:end], t.cap)
-}
-
-func (s *inklingScratch) softcapLogits(logits []float32, cap float32) {
-	if len(logits) < 32*1024 {
-		softcapF32(logits, cap)
-		return
-	}
-	// The published Inkling vocabulary has about 200k output rows. Each
-	// worker transforms a contiguous disjoint slice with the scalar kernel.
-	s.logitSoftcap = inklingLogitSoftcapTask{logits: logits, cap: cap}
-	parallelRowsBatchedTask(len(logits), &s.logitSoftcap)
-	s.logitSoftcap = inklingLogitSoftcapTask{}
 }

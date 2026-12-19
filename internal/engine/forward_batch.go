@@ -933,13 +933,7 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 		}
 		if logits != nil {
 			weights.Output.MatvecInto(buf.XN, logits)
-			addInPlace(*logits, weights.OutputBias)
-			if config.LogitScale != 1 {
-				ScaleF32(*logits, 1/config.LogitScale)
-			}
-			if config.FinalLogitSoftcap > 0 {
-				softcapF32(*logits, config.FinalLogitSoftcap)
-			}
+			finishLogits(config, weights, logits)
 		}
 	}
 	return ctx.Err()

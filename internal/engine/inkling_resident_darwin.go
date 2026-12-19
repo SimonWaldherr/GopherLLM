@@ -148,7 +148,7 @@ func (r *Runner) tryPrefillInklingResident(ctx context.Context, cache *KVCache, 
 		}
 		d.tokens = append(d.tokens, part...)
 		if w.LogitSoftcap > 0 && out != nil {
-			buf.inkling.softcapLogits(out, w.LogitSoftcap)
+			softcapLogits(out, w.LogitSoftcap)
 		}
 	}
 	return true, nil

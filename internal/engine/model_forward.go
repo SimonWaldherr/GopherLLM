@@ -37,7 +37,7 @@ func finishLogits(config Config, weights ModelWeights, logits *[]float32) {
 		ScaleF32(*logits, 1/config.LogitScale)
 	}
 	if config.FinalLogitSoftcap > 0 {
-		softcapF32(*logits, config.FinalLogitSoftcap)
+		softcapLogits(*logits, config.FinalLogitSoftcap)
 	}
 }
 

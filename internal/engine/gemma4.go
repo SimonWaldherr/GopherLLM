@@ -838,7 +838,7 @@ func projectNativeGemma4Logits(config Config, weights Gemma4Weights, buf *Decode
 		ScaleF32(*logits, 1/config.LogitScale)
 	}
 	if config.FinalLogitSoftcap > 0 {
-		softcapF32(*logits, config.FinalLogitSoftcap)
+		softcapLogits(*logits, config.FinalLogitSoftcap)
 	}
 }
 

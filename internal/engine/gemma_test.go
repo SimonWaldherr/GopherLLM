@@ -288,6 +288,43 @@ func TestGeluTanhValues(t *testing.T) {
 	}
 }
 
+func BenchmarkGemmaLogitSoftcap(b *testing.B) {
+	benchmarkLogitSoftcap(b, 256000)
+}
+
+func TestGemmaLogitSoftcapAfterProjection(t *testing.T) {
+	setPerformanceThreads(t, 4)
+	cfg := Config{Arch: "gemma4", Dim: 1, VocabSize: 32*1024 + 1, LogitScale: 2, FinalLogitSoftcap: 30}
+	output := Weight{F32: make([]float32, cfg.VocabSize)}
+	bias := make([]float32, cfg.VocabSize)
+	for i := range output.F32 {
+		output.F32[i] = float32(i%101 - 50)
+		bias[i] = float32(i%7 - 3)
+	}
+	buf := &DecodeBuffer{XN: []float32{1}}
+	var got []float32
+	for _, native := range []bool{false, true} {
+		if native {
+			projectNativeGemma4Logits(cfg, Gemma4Weights{Output: output}, buf, &got)
+		} else {
+			ProjectLogitsInto(cfg, ModelWeights{Output: output, OutputBias: bias}, buf, &got)
+		}
+		want := make([]float32, cfg.VocabSize)
+		for i, x := range output.F32 {
+			if !native {
+				x += bias[i]
+			}
+			want[i] = x / cfg.LogitScale
+		}
+		softcapF32(want, cfg.FinalLogitSoftcap)
+		for i, v := range want {
+			if math.Float32bits(got[i]) != math.Float32bits(v) {
+				t.Fatalf("native=%v logit %d: got %g, want %g", native, i, got[i], v)
+			}
+		}
+	}
+}
+
 func TestSoftcapF32Bounds(t *testing.T) {
 	v := []float32{-1000, -30, 0, 30, 1000}
 	softcapF32(v, 30)
