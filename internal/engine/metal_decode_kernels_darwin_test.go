@@ -11,6 +11,88 @@ import (
 	metalbackend "github.com/SimonWaldherr/GopherLLM/internal/metal"
 )
 
+// Compare the previous single submission and generic loops with the default
+// schedule on the same weights, including the 32/128/256 attention boundaries.
+func TestMetalDenseScheduleExact(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip(MetalError())
+	}
+	t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_ATTENTION", "1")
+	t.Setenv("GOPHERLLM_METAL_DENSE_SINGLE_ATTENTION_TILE", "1")
+	t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_RESIDUAL_NORM", "1")
+	for _, dim := range []int{768, 1024, 2560, 3072, 4096, 5120} {
+		t.Run(fmt.Sprint(dim), func(t *testing.T) {
+			c, _, w := metalResidualNormFixture(t, "qwen3", dim)
+			// Reuse the two layer fixtures to exercise early submission.
+			w.Layers = slices.Repeat(w.Layers, 4)
+			c.NLayers = len(w.Layers)
+			cache, buf := metalPrefillBuffer(t, c, 257)
+			for i := range cache.K {
+				copy(cache.K[i], metalTestVector(len(cache.K[i])))
+				copy(cache.V[i], metalTestVector(len(cache.V[i])))
+			}
+			for _, pos := range []int{7, 8, 31, 32, 127, 128, 255, 256, 129} {
+				var logits, want []float32
+				for _, mode := range []string{"0", ""} {
+					t.Setenv("GOPHERLLM_METAL_DENSE_UNROLL", mode)
+					t.Setenv("GOPHERLLM_METAL_DENSE_OVERLAP", mode)
+					var next uint32
+					if !tryMetalDenseStep(c, w, cache, buf, uint32(pos%16), pos, &logits, nil, 1, &next) {
+						t.Fatal("dense decode unavailable:", MetalError())
+					}
+					if next != argmaxFiniteToken(logits) {
+						t.Fatalf("greedy token differs from logits at position %d", pos)
+					}
+					state := append(slices.Clone(logits), buf.X...)
+					state = append(state, buf.XN...)
+					for i := range cache.K {
+						state = append(state, cache.K[i][pos*c.KVDim:(pos+1)*c.KVDim]...)
+						state = append(state, cache.V[i][pos*c.KVDim:(pos+1)*c.KVDim]...)
+					}
+					if mode == "0" {
+						want = state
+					} else {
+						metalDenseMemoryExact(t, fmt.Sprintf("position %d", pos), state, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Each lane visits three blocks at 768 columns, so its last block has no
+// partner. The wider cases exercise the two Ministral input widths.
+func TestMetalDenseQ8GateExact(t *testing.T) {
+	if !MetalAvailable() {
+		t.Skip(MetalError())
+	}
+	t.Setenv("GOPHERLLM_METAL_DENSE_VECTOR", "1")
+	for _, dim := range []int{768, 3072, 5120} {
+		t.Run(fmt.Sprint(dim), func(t *testing.T) {
+			c, _, w := metalResidualNormFixture(t, "ministral", dim)
+			gate, g := metalQ8Fixture(t, c.HiddenDim, dim, 124)
+			up, u := metalQ8Fixture(t, c.HiddenDim, dim, 125)
+			gate.Metal, up.Metal = &MetalWeight{q8: g}, &MetalWeight{q8: u}
+			w.Layers[0].W1, w.Layers[0].W3 = gate, up
+			run := func(fused string) []float32 {
+				t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_GATE", fused)
+				cache, buf := metalPrefillBuffer(t, c, 4)
+				var logits, state []float32
+				for _, pos := range []int{0, 1, 2, 1, 2, 3} {
+					if !tryMetalDenseDecodeOutput(c, w, cache, buf, uint32(pos), pos, &logits) {
+						t.Fatal("dense Q8_0 decode inactive:", MetalError())
+					}
+					state = append(state, logits...)
+					state = append(state, buf.X...)
+					state = append(state, buf.XN...)
+				}
+				return state
+			}
+			metalDenseMemoryExact(t, "fused Q8_0 gate", run("1"), run("0"))
+		})
+	}
+}
+
 func TestMetalMinistralDecode(t *testing.T) {
 	if !MetalAvailable() {
 		t.Skip(MetalError())
@@ -37,6 +119,13 @@ func TestMetalMinistralDecode(t *testing.T) {
 				t.Setenv("GOPHERLLM_METAL_DENSE_FUSED_GATE", fused)
 				t.Setenv("GOPHERLLM_METAL_DENSE_CONCURRENT", concurrent)
 				cache, buf := metalPrefillBuffer(t, c, 16)
+				wantRows := 4
+				if mode == "1" {
+					wantRows = 2
+				}
+				if got := metalDenseDefaultRows(c, w, cache, buf); got != wantRows {
+					t.Fatalf("default SIMD groups = %d, want %d", got, wantRows)
+				}
 				var logits, state []float32
 				for _, pos := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 6, 7} {
 					var next uint32

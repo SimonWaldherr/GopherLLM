@@ -65,7 +65,12 @@ func prepareDenseBatchInputs(c Config, w ModelWeights, buf *DecodeBuffer, tokens
 		} else if c.EmbeddingScale != 1 {
 			ScaleF32(x[i], c.EmbeddingScale)
 		}
-		prepareRopeScratch(start+i, c.HeadDim, c.RopeDimensionCount, buf.RopeInvFreq, buf.RopeMscale, &sn[i], &cs[i])
+		freq, scale := buf.RopeInvFreq, buf.RopeMscale
+		if c.Arch == museArch {
+			rmsNormInto(x[i], nil, c.RMSNormEps, &x[i])
+			freq, scale = buf.RopeSWAInvFreq, buf.RopeSWAMscale
+		}
+		prepareRopeScratch(start+i, c.HeadDim, c.RopeDimensionCount, freq, scale, &sn[i], &cs[i])
 		b.RopeTemperature[i] = attentionTemperatureAt(c, start+i)
 	}
 }
@@ -851,6 +856,21 @@ func forwardBatchGraphIntoContext(ctx context.Context, config Config, weights Mo
 			} else {
 				normalizeDecoderInto(config, X[t], layer.FFNNorm, layer.FFNNormBias, &XN[t])
 			}
+		}
+		// A failed or disabled whole-chunk Metal submission must still
+		// route each MiniCPM5 token through its own selected experts.
+		if config.Arch == miniCPM5Arch && layer.MoE != nil {
+			for t := range X {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				sparseMoEForward(layer.MoE, XN[t], buf)
+				if config.ResidualScale != 1 {
+					ScaleF32(buf.Proj, config.ResidualScale)
+				}
+				addInPlace(X[t], buf.Proj)
+			}
+			continue
 		}
 		// In the ordinary CPU batch graph, the FFN's three large intermediate
 		// slabs (Gate, Up, Hidden) cross several kernel boundaries. The Metal

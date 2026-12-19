@@ -36,6 +36,11 @@ GLLM_METAL_KV_SOURCE
 "  values[tid]=x*scale*(key?knorm:qnorm)[tid];\n"
 "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
 " }\n"
+" if((p.flags&8u)!=0) {\n"
+"  float value=normalize?values[tid]:row[tid];\n"
+"  if(key)gllm_kv_store(pendingK,base+tid,value);else rotatedQ[base+tid]=value*temperature[token];\n"
+"  return;\n"
+" }\n"
 " uint j=p.interleaved?tid/2:tid%64;\n"
 " uint a=p.interleaved?2*j:j,b=p.interleaved?2*j+1:j+64;\n"
 " float s=sn[token*64+j],c=cs[token*64+j];\n"
@@ -204,7 +209,7 @@ static void gllm_prefill_add_norm(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,
 // One threadgroup per head keeps the normalized row local until rotation.
 static void gllm_prefill_rope_kv(id<MTLComputeCommandEncoder> e,GLLMDecoder* d,GLLMDecodeLayer* l,GLLMPrefill* p,int layer,int batch,bool interleaved,bool kv_only) {
  NSUInteger offset=(NSUInteger)layer*batch*d->kvheads*128*(d->halfKV?sizeof(uint16_t):sizeof(float));
- uint32_t flags=(l->qNorm!=nil?1u:0u)|(l->kNorm!=nil?2u:0u)|(kv_only?4u:0u);
+ uint32_t flags=(l->qNorm!=nil?1u:0u)|(l->kNorm!=nil?2u:0u)|(kv_only?4u:0u)|(l->noRoPE?8u:0u);
  GLLMPrefillRope rp={(uint32_t)d->heads,(uint32_t)d->kvheads,(uint32_t)interleaved,flags,d->eps};
  [e setComputePipelineState:gllm_prefill_pipes[d->halfKV][0]];
  [e setBuffer:p->b[PF_Q] offset:0 atIndex:0];[e setBuffer:p->b[PF_K] offset:0 atIndex:1];
@@ -308,7 +313,7 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
  GLLMPrefillProjection projection={single_schedule,short_matrix,GLLMDecDefault};
  // A cached prompt can leave a single token. Use the same packed
  // projections as decode while retaining prefill's staged KV writes.
- if(single_schedule>=0 && !verify && gllm_mistral_projection_shape(d) &&
+ if(single_schedule>=0 && !verify && gllm_ministral_kernel_shape(d) &&
     gllm_decode_projection(d,single_schedule,gllm_decode_split_sum())==GLLMDecMinistral)
   projection.mode=GLLMDecMinistral;
  // Q4_1 benefits from concurrent projections at the six-token crossover.
@@ -322,7 +327,7 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
  // LittleBit shares latent scratch, and verification uses its serial graph.
  concurrent=concurrent && !verify && !littleBit;
  const char* no_split=getenv("GOPHERLLM_NO_METAL_SPLIT_K");
- bool split=!verify && !littleBit && gllm_metal_matrix_split_shape(d->dim,d->hidden,batch) &&
+ bool split=!verify && !littleBit && d->layer[0].attentionGate==NULL && gllm_metal_matrix_split_shape(d->dim,d->hidden,batch) &&
   matrix_enabled && (no_split==NULL || strcmp(no_split,"1")!=0);
  if(split){
   split=false;
@@ -353,6 +358,8 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   bool final=layer+1==d->layers;
   bool kv_only=final && output_mode==GLLM_PREFILL_KV_ONLY;
   bool last_only=final && output_mode==GLLM_PREFILL_LAST_ROW;
+  if(l->attentionGate!=NULL && !kv_only)
+   gllm_prefill_quantized(e,l->attentionGate,l->gateQuant,p->b[PF_XN],p->b[PF_GATE],batch,projection);
   if(!kv_only)gllm_prefill_project(e,l,0,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_Q],batch,projection);
   gllm_prefill_project(e,l,1,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_K],batch,projection);
   gllm_prefill_project(e,l,2,p->b[PF_XN],p->b[PF_LBZ],p->b[PF_V],batch,projection);
@@ -364,9 +371,17 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   int rows=last_only?1:batch;
   NSUInteger x_offset=last_only?(NSUInteger)(batch-1)*d->dim*sizeof(float):0;
   gllm_decode_barrier(e,concurrent);
+  if(l->attentionGate!=NULL) {
+   NSUInteger offset=last_only?(NSUInteger)(batch-1)*d->heads*128*sizeof(float):0;
+   gllm_decode_attention_gate(e,p->b[PF_ATTN],p->b[PF_GATE],offset,d->heads,rows);
+   gllm_decode_barrier(e,concurrent);
+  }
   gllm_prefill_project(e,l,3,p->b[PF_ATTN],p->b[PF_LBZ],p->b[PF_PROJ],rows,projection);
   gllm_decode_barrier(e,concurrent);
-  gllm_prefill_add_norm(e,d,p->b[PF_X],p->b[PF_PROJ],l->ffnNorm,p->b[PF_XN],d->dim,rows,d->eps,false,x_offset);
+  id<MTLBuffer> update=p->b[PF_PROJ];
+  if(l->postAttention!=nil)
+   gllm_decode_post_add_norm(e,d,p->b[PF_X],x_offset,update,l->postAttention,l->ffnNorm,p->b[PF_XN],rows);
+  else gllm_prefill_add_norm(e,d,p->b[PF_X],update,l->ffnNorm,p->b[PF_XN],d->dim,rows,d->eps,false,x_offset);
   gllm_decode_barrier(e,concurrent);
   if(littleBit){
    gllm_encode_littlebit_gate_up(e,l->littleBit[4],l->littleBit[5],p->b[PF_XN],p->b[PF_LBZ],(NSUInteger)rows*d->littleBitStride,p->b[PF_HID],rows,false);
@@ -374,7 +389,7 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
    gllm_prefill_quantized(e,l->w[4],l->quant[4],p->b[PF_XN],p->b[PF_GATE],rows,projection);
    gllm_prefill_quantized(e,l->w[5],l->quant[5],p->b[PF_XN],p->b[PF_UP],rows,projection);
    gllm_decode_barrier(e,concurrent);
-   gllm_metal_encode_silu(e,p->b[PF_GATE],p->b[PF_UP],p->b[PF_HID],(uint32_t)rows*d->hidden);
+   gllm_metal_encode_silu(e,p->b[PF_GATE],p->b[PF_UP],p->b[PF_HID],(uint32_t)rows*l->w[4]->rows);
   }
   gllm_decode_barrier(e,concurrent);
   bool split_down=split && gllm_metal_encode_matrix_split(e,l->w[6],p->b[PF_HID],p->b[PF_SPLIT],rows,l->quant[6]);
@@ -383,8 +398,13 @@ static bool gllm_prefill_batch(void* ptr,const float* input,const float* sn,cons
   gllm_decode_barrier(e,concurrent);
   id<MTLBuffer> nextNorm=layer+1<d->layers?d->layer[layer+1].norm:d->outputNorm;
   // Merge split down outputs during the normal residual and RMSNorm dispatch.
-  id<MTLBuffer> update=p->b[split_down?PF_SPLIT:PF_PROJ];
-  gllm_prefill_add_norm(e,d,p->b[PF_X],update,nextNorm,p->b[PF_XN],d->dim,rows,d->eps,split_down,x_offset);
+  update=p->b[split_down?PF_SPLIT:PF_PROJ];
+  if(l->moe!=NULL && !gllm_decode_experts(e,d,l,p->b[PF_XN],update,rows)) {
+   [e endEncoding];return false;
+  }
+  if(l->postFFN!=nil)
+   gllm_decode_post_add_norm(e,d,p->b[PF_X],x_offset,update,l->postFFN,nextNorm,p->b[PF_XN],rows);
+  else gllm_prefill_add_norm(e,d,p->b[PF_X],update,nextNorm,p->b[PF_XN],d->dim,rows,d->eps,split_down,x_offset);
   if(layer+1<d->layers)gllm_decode_barrier(e,concurrent);
  }
  if(verify){

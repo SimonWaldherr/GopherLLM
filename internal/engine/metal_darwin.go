@@ -57,8 +57,15 @@ func qwen35OverlapDeltaInputs(w Qwen35DeltaNetWeights, x []float32, buf *DecodeB
 
 func applyMetalDenseRows(rows int) { metalbackend.SetDenseRowsPerGroup(rows) }
 
-func metalDenseTuningReady(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer) bool {
-	return metalDenseFor(c, w, k, b) != nil
+func metalDenseDefaultRows(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer) int {
+	if state := metalDenseFor(c, w, k, b); state != nil {
+		// The output is normally bound lazily on the first logits request.
+		// Its quantization selects the default for the whole graph. A
+		// decoder with a CPU output still has a tunable Metal body.
+		state.bindOutput(c, w)
+		return state.decoder.DefaultRowsPerGroup()
+	}
+	return 0
 }
 
 func prepareMetalWeight(data []byte, typ GGMLType, rows, cols int, borrow bool) *MetalWeight {

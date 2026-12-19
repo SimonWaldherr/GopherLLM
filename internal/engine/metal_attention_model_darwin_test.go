@@ -47,12 +47,17 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		t.Setenv("GOPHERLLM_METAL_MINISTRAL_DECODE", "0")
 	} else if os.Getenv("GOPHERLLM_MINISTRAL_DECODE_AB") == "1" {
 		axis, setting = "ministral", "GOPHERLLM_METAL_MINISTRAL_DECODE"
+		// Isolate the original Ministral projection and submission changes.
+		t.Setenv("GOPHERLLM_METAL_DENSE_OVERLAP", "0")
+		t.Setenv("GOPHERLLM_METAL_DENSE_UNROLL", "0")
 	} else if os.Getenv("GOPHERLLM_ATTENTION_MID_AB") == "1" {
 		axis, setting = "mid", "GOPHERLLM_METAL_DENSE_MID_ATTENTION"
 	} else if os.Getenv("GOPHERLLM_ATTENTION_WIDE_AB") == "1" {
 		axis, setting = "wide", "GOPHERLLM_METAL_DENSE_WIDE_ATTENTION"
 	} else if os.Getenv("GOPHERLLM_ATTENTION_SINGLE_AB") == "1" {
 		axis, setting = "single", "GOPHERLLM_METAL_DENSE_SINGLE_ATTENTION_TILE"
+	} else if os.Getenv("GOPHERLLM_DENSE_SCHEDULE_AB") == "1" {
+		axis, setting = "schedule", "GOPHERLLM_METAL_DENSE_UNROLL"
 	}
 	wideTiles := axis == "wide"
 	reordered := wideTiles || axis == "mid" || axis == "ministral"
@@ -104,12 +109,14 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 		t.Setenv("GOPHERLLM_METAL_DENSE_PAIRED_ATTENTION", "")
 	}
 	modes := [2]string{"0", "1"}
-	if reordered || axis == "kernels" || axis == "single" || (axis == "paired" && depth >= 4096 && r.config.NHeads == 32 && r.config.NKVHeads == 8) {
+	if reordered || axis == "kernels" || axis == "schedule" || axis == "single" || (axis == "paired" && depth >= 4096 && r.config.NHeads == 32 && r.config.NKVHeads == 8) {
 		modes[1] = "" // Exercise the runtime default.
 	}
 	setMode := func(mode int) {
 		t.Setenv(setting, modes[mode])
-		if axis == "kernels" {
+		if axis == "schedule" {
+			t.Setenv("GOPHERLLM_METAL_DENSE_OVERLAP", modes[mode])
+		} else if axis == "kernels" {
 			t.Setenv("GOPHERLLM_METAL_DENSE_PARALLEL_MAX", modes[mode])
 		}
 	}
@@ -130,7 +137,9 @@ func TestMetalConfiguredAttentionBenchmark(t *testing.T) {
 			t.Fatal("dense warmup declined:", MetalError())
 		}
 	}
-	if buffer.metalDense == nil || buffer.metalDense.copiedWeightBytes != 0 || buffer.metalDense.borrowedWeightBytes == 0 {
+	// LittleBit binds its own handles outside the quantized weight counters.
+	if buffer.metalDense == nil || buffer.metalDense.copiedWeightBytes != 0 ||
+		(!buffer.metalDense.littleBit && buffer.metalDense.borrowedWeightBytes == 0) {
 		t.Fatal("mapped dense decoder required")
 	}
 	var timings [2][]time.Duration

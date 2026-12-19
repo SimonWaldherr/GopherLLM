@@ -25,6 +25,7 @@ type metalDenseState struct {
 	dim, hidden, heads, kvheads, layers, window int
 	eps, scale                                  float32
 	refs, owned                                 []*metalbackend.Weight
+	expertBanks                                 []*metalbackend.InklingExperts
 	borrowedWeightBytes, copiedWeightBytes      int64
 	littleBit                                   bool
 }
@@ -41,6 +42,10 @@ func (s *metalDenseState) close() {
 	for _, w := range s.owned {
 		metalbackend.Release(w)
 	}
+	for _, bank := range s.expertBanks {
+		metalbackend.ReleaseInklingExperts(bank)
+	}
+	s.expertBanks = nil
 	s.owned = nil
 	s.refs = nil
 	s.output = nil
@@ -90,9 +95,16 @@ func metalDenseF16KVEnabled() bool {
 }
 
 func metalDenseModelEligible(c Config, w ModelWeights) bool {
+	muse, mini := c.Arch == museArch, c.Arch == miniCPM5Arch
+	if (muse || mini) && (w.Output.Metal == nil || c.HiddenDim < max(c.NHeads*128, c.Dim)) {
+		return false
+	}
+	if muse && (c.SlidingWindow < 2 || len(c.SWAPattern) != c.NLayers || c.RopeThetaSWA <= 0) {
+		return false
+	}
 	if !metalDenseDecodeEnabled ||
-		(c.Arch != "mistral" && c.Arch != "mistral3" && c.Arch != "ministral" && c.Arch != "qwen3" && c.Arch != "llama") ||
-		c.HeadDim != 128 || c.ValueDim != 128 || c.RopeDimensionCount != 128 || c.RopeThetaSWA != 0 ||
+		(c.Arch != "mistral" && c.Arch != "mistral3" && c.Arch != "ministral" && c.Arch != "qwen3" && c.Arch != "llama" && !muse && !mini) ||
+		c.HeadDim != 128 || c.ValueDim != 128 || c.RopeDimensionCount != 128 || (!muse && c.RopeThetaSWA != 0) ||
 		c.UseLayerNorm || c.ParallelResidual || c.UseGELU || c.UsesMLA || c.AttnLogitSoftcap != 0 ||
 		c.ResidualScale != 1 || c.usesAbsolutePositionEmbd() || c.usesALiBi() ||
 		c.NLayers <= 0 || len(w.Layers) != c.NLayers || len(w.OutputNorm) != c.Dim || !metalDenseZero(w.OutputNormBias) ||
@@ -105,9 +117,22 @@ func metalDenseModelEligible(c Config, w ModelWeights) bool {
 	}
 	for i := range w.Layers {
 		l := &w.Layers[i]
-		if l.HasQKV || l.HasGateUp || l.MoE != nil || l.MLA != nil ||
+		if (l.attnGate != nil) != (muse || mini) || (l.MoE != nil) != (mini && i >= c.LeadingDenseBlockCount) {
+			return false
+		}
+		if muse {
+			if len(l.PostAttnNorm) != c.Dim || len(l.PostFFNNorm) != c.Dim || len(l.AttnQNorm) != 128 || len(l.AttnKNorm) != 128 {
+				return false
+			}
+		} else if len(l.PostAttnNorm)+len(l.PostFFNNorm) != 0 {
+			return false
+		}
+		if l.MoE != nil && !miniCPM5MetalExperts(c, l.MoE) {
+			return false
+		}
+		if l.HasQKV || l.HasGateUp || l.MLA != nil ||
 			len(l.AttnNorm) != c.Dim || len(l.FFNNorm) != c.Dim ||
-			!metalDenseZero(l.AttnNormBias, l.FFNNormBias, l.BQ, l.BK, l.BV, l.BO, l.FFNUpBias, l.FFNDownBias) || len(l.PostAttnNorm)+len(l.PostFFNNorm)+len(l.AttnSinks) != 0 ||
+			!metalDenseZero(l.AttnNormBias, l.FFNNormBias, l.BQ, l.BK, l.BV, l.BO, l.FFNUpBias, l.FFNDownBias) || len(l.AttnSinks) != 0 ||
 			(len(l.AttnQNorm) != 0 && len(l.AttnQNorm) != 128) || (len(l.AttnKNorm) != 0 && len(l.AttnKNorm) != 128) {
 			return false
 		}
@@ -115,7 +140,7 @@ func metalDenseModelEligible(c Config, w ModelWeights) bool {
 			if _, ok := metalDenseLittleBitLayer(l); !ok {
 				return false
 			}
-		} else if l.W1.Metal == nil || l.WQ.LittleBit != nil || l.WK.LittleBit != nil || l.WV.LittleBit != nil || l.WO.LittleBit != nil ||
+		} else if (l.MoE == nil && l.W1.Metal == nil) || l.WQ.LittleBit != nil || l.WK.LittleBit != nil || l.WV.LittleBit != nil || l.WO.LittleBit != nil ||
 			l.W1.LittleBit != nil || l.W2.LittleBit != nil || l.W3.LittleBit != nil {
 			return false
 		}
@@ -200,7 +225,7 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte, sh
 		// Per-layer windows can differ on models with interleaved SWA.
 		window := 0
 		if c.layerUsesSWA(i) {
-			window = c.SlidingWindow
+			window = c.windowLookback()
 		}
 		if s.littleBit {
 			handles, ok := metalDenseLittleBitLayer(l)
@@ -217,8 +242,16 @@ func newMetalDenseState(c Config, w ModelWeights, k *KVCache, mapping []byte, sh
 
 func metalDenseLayerProjections(c Config, l *LayerWeights) ([7]Weight, bool) {
 	matrices := [7]Weight{l.WQ, l.WK, l.WV, l.WO, l.W1, l.W3, l.W2}
-	rows := [7]int{c.NHeads * 128, c.NKVHeads * 128, c.NKVHeads * 128, c.Dim, c.HiddenDim, c.HiddenDim, c.Dim}
-	cols := [7]int{c.Dim, c.Dim, c.Dim, c.NHeads * 128, c.Dim, c.Dim, c.HiddenDim}
+	hidden := c.HiddenDim
+	if l.MoE != nil {
+		if c.Arch != miniCPM5Arch || !miniCPM5MetalExperts(c, l.MoE) {
+			return matrices, false
+		}
+		matrices[4], matrices[5], matrices[6] = *l.MoE.SharedGate, *l.MoE.SharedUp, *l.MoE.SharedDown
+		hidden = c.ExpertFeedForwardDim
+	}
+	rows := [7]int{c.NHeads * 128, c.NKVHeads * 128, c.NKVHeads * 128, c.Dim, hidden, hidden, c.Dim}
+	cols := [7]int{c.Dim, c.Dim, c.Dim, c.NHeads * 128, c.Dim, c.Dim, hidden}
 	for j, m := range matrices {
 		if m.Rows != rows[j] || m.Cols != cols[j] || m.F32 != nil || m.Cols%256 != 0 {
 			return matrices, false
@@ -232,6 +265,76 @@ func metalDenseLayerProjections(c Config, l *LayerWeights) ([7]Weight, bool) {
 	return matrices, true
 }
 
+func miniCPM5MetalExperts(c Config, m *SparseMoEWeights) bool {
+	// Keep CPU telemetry/paging and unusual router or tensor layouts on
+	// the ordinary path. The resident kernels consume separate packed banks.
+	fullBank := func(w ExpertWeight, input, output int) bool {
+		return w.Input == input && w.Output == output && w.Experts == c.ExpertCount &&
+			w.StorageOutput == 0 && w.RowOffset == 0
+	}
+	return m.activity == nil && !m.OAIActivation && m.SituGateCap == 0 && m.SituUpCap == 0 && m.SharedAlways && m.SharedGateIn == nil && m.SharedGate != nil && m.SharedUp != nil && m.SharedDown != nil &&
+		m.NormalizeTopK && m.RoutingSigmoid && m.GroupCount == 1 && m.GroupUsed == 1 && m.ExpertUsed > 0 && m.ExpertUsed <= 32 &&
+		len(m.Router.F32) == c.Dim*c.ExpertCount && len(m.RouterCorrectionBias) == c.ExpertCount && len(m.RouterBias) == 0 &&
+		len(m.GateBias.Values)+len(m.UpBias.Values)+len(m.DownBias.Values)+len(m.GateUpScale)+len(m.DownScale) == 0 &&
+		fullBank(m.Gate, c.Dim, c.ExpertFeedForwardDim) && fullBank(m.Up, c.Dim, c.ExpertFeedForwardDim) &&
+		fullBank(m.Down, c.ExpertFeedForwardDim, c.Dim) && m.Gate.Weight.Type == GGMLTypeQ4_K && m.Up.Weight.Type == GGMLTypeQ4_K &&
+		(m.Down.Weight.Type == GGMLTypeQ4_K || m.Down.Weight.Type == GGMLTypeQ6_K)
+}
+
+func (s *metalDenseState) projection(m Weight, mapping []byte, shards [][]byte) (*metalbackend.Weight, uint32) {
+	var quant uint32
+	var p *metalbackend.Weight
+	switch m.Type {
+	case GGMLTypeQ4_1:
+		quant = metalbackend.DecodeQ4_1
+		if m.Metal != nil {
+			p = m.Metal.packed
+		}
+	case GGMLTypeQ4_K:
+		quant = 4
+		if m.Metal != nil {
+			p = m.Metal.q4
+		}
+	case GGMLTypeQ6_K:
+		quant = 6
+		if m.Metal != nil {
+			p = m.Metal.q6
+		}
+	case GGMLTypeQ8_0:
+		quant = 8
+		if m.Metal != nil {
+			p = m.Metal.q8
+		}
+	}
+	if p == nil {
+		borrow := weightBytesInMetalMappings(m.Raw, mapping, shards)
+		switch quant {
+		case metalbackend.DecodeQ4_1:
+			p = metalbackend.PrepareQ4_1(m.Raw, m.Rows, m.Cols, borrow)
+		case 4:
+			p = metalbackend.PrepareQ4K(m.Raw, m.Rows, m.Cols, borrow)
+		case 6:
+			p = metalbackend.PrepareQ6K(m.Raw, m.Rows, m.Cols, borrow)
+		case 8:
+			p = metalbackend.PrepareQ8_0(m.Raw, m.Rows, m.Cols, borrow)
+		}
+		if p == nil {
+			return nil, 0
+		}
+		s.owned = append(s.owned, p)
+		rowBytes, _ := m.Type.DataSize(m.Cols)
+		weightBytes := int64(m.Rows) * int64(rowBytes)
+		if borrow {
+			s.borrowedWeightBytes += weightBytes
+		} else {
+			s.copiedWeightBytes += weightBytes
+		}
+	}
+
+	s.refs = append(s.refs, p)
+	return p, quant
+}
+
 func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, window int, mapping []byte, shards [][]byte) bool {
 	matrices, ok := metalDenseLayerProjections(c, l)
 	if !ok {
@@ -240,57 +343,43 @@ func (s *metalDenseState) bindQuantizedLayer(c Config, l *LayerWeights, i, windo
 	var refs [7]*metalbackend.Weight
 	var quant [7]uint32
 	for j, m := range matrices {
-		var p *metalbackend.Weight
-		switch m.Type {
-		case GGMLTypeQ4_1:
-			quant[j] = metalbackend.DecodeQ4_1
-			if m.Metal != nil {
-				p = m.Metal.packed
-			}
-		case GGMLTypeQ4_K:
-			quant[j] = 4
-			if m.Metal != nil {
-				p = m.Metal.q4
-			}
-		case GGMLTypeQ6_K:
-			quant[j] = 6
-			if m.Metal != nil {
-				p = m.Metal.q6
-			}
-		case GGMLTypeQ8_0:
-			quant[j] = 8
-			if m.Metal != nil {
-				p = m.Metal.q8
-			}
+		refs[j], quant[j] = s.projection(m, mapping, shards)
+		if refs[j] == nil {
+			return false
 		}
-		if p == nil {
-			borrow := weightBytesInMetalMappings(m.Raw, mapping, shards)
-			switch quant[j] {
-			case metalbackend.DecodeQ4_1:
-				p = metalbackend.PrepareQ4_1(m.Raw, m.Rows, m.Cols, borrow)
-			case 4:
-				p = metalbackend.PrepareQ4K(m.Raw, m.Rows, m.Cols, borrow)
-			case 6:
-				p = metalbackend.PrepareQ6K(m.Raw, m.Rows, m.Cols, borrow)
-			case 8:
-				p = metalbackend.PrepareQ8_0(m.Raw, m.Rows, m.Cols, borrow)
-			}
-			if p == nil {
+	}
+	if !s.decoder.BindLayer(i, refs, quant, l.AttnNorm, l.FFNNorm, l.AttnQNorm, l.AttnKNorm, window) {
+		return false
+	}
+	if l.attnGate != nil {
+		m := *l.attnGate
+		if m.Rows != c.NHeads*128 || m.Cols != c.Dim || m.F32 != nil || (m.Type != GGMLTypeQ4_K && m.Type != GGMLTypeQ6_K) {
+			return false
+		}
+		gate, kind := s.projection(m, mapping, shards)
+		if !s.decoder.BindAttentionGate(i, gate, kind, !c.layerUsesRoPE(i), l.PostAttnNorm, l.PostFFNNorm) {
+			return false
+		}
+	}
+	if m := l.MoE; m != nil {
+		g, u, d := m.Gate.Weight, m.Up.Weight, m.Down.Weight
+		// Avoid duplicating entire expert banks when mmap borrowing isn't safe.
+		for _, raw := range [][]byte{g.Raw, u.Raw, d.Raw} {
+			if !weightBytesInMetalMappings(raw, mapping, shards) {
 				return false
 			}
-			s.owned = append(s.owned, p)
-			rowBytes, _ := m.Type.DataSize(m.Cols)
-			weightBytes := int64(m.Rows) * int64(rowBytes)
-			if borrow {
-				s.borrowedWeightBytes += weightBytes
-			} else {
-				s.copiedWeightBytes += weightBytes
-			}
 		}
-		refs[j] = p
-		s.refs = append(s.refs, p)
+		bank := metalbackend.PrepareQwen4Experts(g.Raw, u.Raw, d.Raw, uint32(g.Type), uint32(d.Type), c.Dim, c.ExpertFeedForwardDim, c.ExpertCount, true)
+		if bank == nil {
+			return false
+		}
+		s.expertBanks = append(s.expertBanks, bank)
+		s.borrowedWeightBytes += int64(len(g.Raw) + len(u.Raw) + len(d.Raw))
+		if !s.decoder.BindRoutedExperts(i, bank, m.Router.F32, m.RouterCorrectionBias, m.ExpertUsed, m.Scale, moeWeightFloor) {
+			return false
+		}
 	}
-	return s.decoder.BindLayer(i, refs, quant, l.AttnNorm, l.FFNNorm, l.AttnQNorm, l.AttnKNorm, window)
+	return true
 }
 
 func tryMetalDenseDecode(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, token uint32, pos int) bool {
@@ -404,7 +493,11 @@ func tryMetalDenseStep(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, to
 	if logits != nil {
 		projected = *logits
 	}
-	_, pairs := prepareRopeScratch(pos, 128, c.RopeDimensionCount, b.RopeInvFreq, b.RopeMscale, &b.RopeSin, &b.RopeCos)
+	freq, scale := b.RopeInvFreq, b.RopeMscale
+	if c.Arch == museArch {
+		freq, scale = b.RopeSWAInvFreq, b.RopeSWAMscale
+	}
+	_, pairs := prepareRopeScratch(pos, 128, c.RopeDimensionCount, freq, scale, &b.RopeSin, &b.RopeCos)
 	if pairs != 64 {
 		return false
 	}
@@ -413,6 +506,9 @@ func tryMetalDenseStep(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, to
 		copy(b.X, image)
 	} else if c.EmbeddingScale != 1 {
 		ScaleF32(b.X, c.EmbeddingScale)
+	}
+	if c.Arch == museArch {
+		rmsNormInto(b.X, nil, c.RMSNormEps, &b.X)
 	}
 	ensureLenNoClear(&b.XN, c.Dim)
 	// CPU cache remains authoritative. Page-aligned pinned caches are shared
@@ -592,7 +688,7 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 			metalDenseFor(c, w, k, b) != nil
 	} else if shortVerifier && batch >= 2 && batch <= 8 {
 		eligible = os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil
-	} else if !allRows && batch > 0 && batch < 16 && (c.Arch == "mistral" || c.Arch == "mistral3" || c.Arch == "ministral" || c.Arch == "qwen3" || metalMistralSmall(c) || (c.Arch == "llama" && len(w.Layers) > 0 && w.Layers[0].WQ.Type == GGMLTypeQ4_1)) {
+	} else if !allRows && batch > 0 && batch < 16 && (c.Arch == museArch || c.Arch == miniCPM5Arch || c.Arch == "mistral" || c.Arch == "mistral3" || c.Arch == "ministral" || c.Arch == "qwen3" || metalMistralSmall(c) || (c.Arch == "llama" && len(w.Layers) > 0 && w.Layers[0].WQ.Type == GGMLTypeQ4_1)) {
 		// Chat cache hits and the last slab of a long prompt can leave
 		// only a few tokens. Keep those projections in one submission too.
 		eligible = os.Getenv("GOPHERLLM_METAL_DENSE_PREFILL") != "0" && metalDenseFor(c, w, k, b) != nil
@@ -604,6 +700,10 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 	}
 	s := b.metalDense
 	work := &b.batch
+	sin, cos := work.RopeSinFlat, work.RopeCosFlat
+	if c.Arch == museArch {
+		sin, cos = work.RopeSWASinFlat, work.RopeSWACosFlat
+	}
 	ensureLenNoClear(&work.RopeTemperature, batch)
 	for i := range work.RopeTemperature {
 		work.RopeTemperature[i] = attentionTemperatureAt(c, start+i)
@@ -612,13 +712,13 @@ func tryMetalDensePrefill(ctx context.Context, c Config, w ModelWeights, k *KVCa
 	var err error
 	switch {
 	case s.format == kvF16 && generation:
-		ok, err = s.decoder.PrefillGenerationF16(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat, last)
+		ok, err = s.decoder.PrefillGenerationF16(ctx, work.XFlat, sin, cos, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat, last)
 	case s.format == kvF16:
-		ok, err = s.decoder.PrefillBatchF16(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat)
+		ok, err = s.decoder.PrefillBatchF16(ctx, work.XFlat, sin, cos, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K16, k.V16, work.XFlat, work.XNFlat)
 	case generation:
-		ok, err = s.decoder.PrefillGeneration(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat, last)
+		ok, err = s.decoder.PrefillGeneration(ctx, work.XFlat, sin, cos, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat, last)
 	default:
-		ok, err = s.decoder.PrefillBatch(ctx, work.XFlat, work.RopeSinFlat, work.RopeCosFlat, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat)
+		ok, err = s.decoder.PrefillBatch(ctx, work.XFlat, sin, cos, work.RopeTemperature, start, batch, ropeInterleaved(c.Arch), metalBatchAttentionTiled, k.K, k.V, work.XFlat, work.XNFlat)
 	}
 	runtime.KeepAlive(s)
 	return ok, err

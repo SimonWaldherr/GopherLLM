@@ -71,17 +71,29 @@ static inline float4 inkling_tile_dots(float4 low, float4 high, const device flo
     uint index, uint delta, uint count) {
     offsets += index;
     return float4(dot(low, input[offsets.x]) + dot(high, input[offsets.x + delta]),
-        dot(low, input[offsets.y]) + dot(high, input[offsets.y + delta]),
+        count > 1 ? dot(low, input[offsets.y]) + dot(high, input[offsets.y + delta]) : 0.0f,
         count > 2 ? dot(low, input[offsets.z]) + dot(high, input[offsets.z + delta]) : 0.0f,
         count > 3 ? dot(low, input[offsets.w]) + dot(high, input[offsets.w + delta]) : 0.0f);
 }
 
 static inline float4 inkling_group_dots(const device uchar* row, const device float* input, const device uchar* table,
     uint cols, uint type, uint lane, uint4 offsets, uint count) {
-    if (count == 1) return float4(packed_row_dot(row, input + offsets.x, table, cols, type, lane), 0, 0, 0);
+    if (count == 1 && type != 12 && type != 14) return float4(packed_row_dot(row, input + offsets.x, table, cols, type, lane), 0, 0, 0);
     float4 acc = 0.0f;
     const device float4* x4 = reinterpret_cast<const device float4*>(input);
-    if (type == 20) { // IQ4_NL
+    if (type == 12 || type == 14) {
+        const uint quarter = lane & 7;
+        for (uint b = lane / 16; b < cols / 256; b += 2) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint pair = 2 * j + ((lane / 8) & 1);
+                float4 low, high;
+                if (type == 12) q4_k_pair(row + b * 144, pair, quarter, low, high);
+                else q6_k_pair(row + b * 210, pair, quarter, low, high);
+                acc += inkling_tile_dots(low, high, x4, offsets / 4, b * 64 + pair * 16 + quarter, 8, count);
+            }
+        }
+    } else if (type == 20) { // IQ4_NL
         uint quarter = lane & 3u;
         for (uint b = lane / 4; b < cols / 32; b += 8) {
             const device uchar* block = row + b * 18;
@@ -176,15 +188,17 @@ static inline void inkling_group_row_pair_tile(const device uchar* first, const 
 kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], const device float* x [[buffer(1)]],
     device float* hidden [[buffer(2)]], constant InklingExpertsParams& p [[buffer(3)]],
     const device InklingExpertChoice* choices [[buffer(4)]], const device uchar* table [[buffer(5)]],
-    const device InklingExpertGroup* groups [[buffer(6)]], uint2 group [[threadgroup_position_in_grid]],
+    const device InklingExpertGroup* groups [[buffer(6)]], const device uchar* up_bank [[buffer(7)]],
+    uint2 group [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     uint row = group.x * 4 + simd;
     if (row >= p.hidden) return;
     InklingExpertGroup work = groups[group.y];
     choices += work.first;
-    ulong expert_row = ulong(choices[0].expert) * p.hidden * 2 + row;
+    ulong expert_row = ulong(choices[0].expert) * p.hidden * (p.minicpm5 ? 1 : 2) + row;
     const device uchar* gate_row = weights + expert_row * p.gate_up_row_bytes;
-    const device uchar* up_row = gate_row + ulong(p.hidden) * p.gate_up_row_bytes;
+    const device uchar* up_row = p.minicpm5 ? up_bank + expert_row * p.gate_up_row_bytes
+                                              : gate_row + ulong(p.hidden) * p.gate_up_row_bytes;
     uint4 offsets = 0;
     for (uint i = 0; i < work.count; ++i) offsets[i] = (choices[i].slot / p.count) * p.dim;
     uint type = inkling_expert_type == 0 ? p.gate_up_type : inkling_expert_type;
@@ -204,8 +218,8 @@ kernel void inkling_group_gate_up(const device uchar* weights [[buffer(0)]], con
             float g = gate[i] * choices[i].gate_up_scale, u = up[i] * choices[i].gate_up_scale;
             float e = precise::exp(-abs(g));
             float sigmoid = (g >= 0.0f ? 1.0f : e) / (1.0f + e);
-            float clipped_g = p.gate_cap * tanh(g / p.gate_cap);
-            float clipped_u = p.up_cap * tanh(u / p.up_cap);
+            float clipped_g = p.minicpm5 ? g : p.gate_cap * tanh(g / p.gate_cap);
+            float clipped_u = p.minicpm5 ? u : p.up_cap * tanh(u / p.up_cap);
             hidden[(work.first + i) * p.hidden + row] = clipped_g * sigmoid * clipped_u;
         }
     }

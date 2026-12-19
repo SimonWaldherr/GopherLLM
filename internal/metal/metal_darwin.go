@@ -3243,7 +3243,7 @@ func SetDenseRowsPerGroup(rows int) {
 	C.gllm_decode_set_rows_per_group(C.int(rows))
 }
 
-// DenseRowsPerGroup reports the resolved dense-vector schedule, including
+// DenseRowsPerGroup reports the generic dense-vector schedule, including
 // environment overrides. Zero means the legacy vector path is selected.
 // Reading it does not initialize Metal or allocate device buffers.
 func DenseRowsPerGroup() int {
@@ -3685,6 +3685,15 @@ func (d *Decoder) Close() {
 	}
 }
 
+// DefaultRowsPerGroup returns the bound graph's uncalibrated SIMD group
+// count. Calibration uses this as the incumbent when no override is set.
+func (d *Decoder) DefaultRowsPerGroup() int {
+	if d == nil || d.ptr == nil {
+		return 0
+	}
+	return int(C.gllm_decode_default_rows(d.ptr))
+}
+
 // DecodeQ4_1 identifies affine Q4_1 in Decoder.BindLayer and BindOutput.
 const DecodeQ4_1 = C.GLLMDecodeQ41
 
@@ -3692,8 +3701,14 @@ func (d *Decoder) BindLayer(index int, w [7]*Weight, quant [7]uint32, norm, ffn,
 	if d == nil || d.ptr == nil || index < 0 || index >= d.layers || len(norm) != d.dim || len(ffn) != d.dim || (len(qnorm) != 0 && len(qnorm) != 128) || (len(knorm) != 0 && len(knorm) != 128) {
 		return false
 	}
-	rows := [7]int{d.heads * 128, d.kvheads * 128, d.kvheads * 128, d.dim, d.hidden, d.hidden, d.dim}
-	cols := [7]int{d.dim, d.dim, d.dim, d.heads * 128, d.dim, d.dim, d.hidden}
+	// A shared expert can be narrower than the dense prefix. The
+	// decoder's hidden width is the capacity of the common scratch.
+	if w[4] == nil || w[4].rows <= 0 || w[4].rows > d.hidden {
+		return false
+	}
+	width := w[4].rows
+	rows := [7]int{d.heads * 128, d.kvheads * 128, d.kvheads * 128, d.dim, width, width, d.dim}
+	cols := [7]int{d.dim, d.dim, d.dim, d.heads * 128, d.dim, d.dim, width}
 	for i, v := range w {
 		if v == nil || v.ptr == nil || v.rows != rows[i] || v.cols != cols[i] || (quant[i] != 4 && quant[i] != 6 && quant[i] != 8 && quant[i] != DecodeQ4_1) {
 			return false
@@ -3708,6 +3723,31 @@ func (d *Decoder) BindLayer(index int, w [7]*Weight, quant [7]uint32, norm, ffn,
 	}
 	ok := bool(C.gllm_decode_layer(d.ptr, C.int(index), w[0].ptr, w[1].ptr, w[2].ptr, w[3].ptr, w[4].ptr, w[5].ptr, w[6].ptr, (*C.uint32_t)(unsafe.Pointer(&quant[0])), (*C.float)(unsafe.Pointer(&norm[0])), (*C.float)(unsafe.Pointer(&ffn[0])), qn, kn, C.int(window)))
 	runtime.KeepAlive(w)
+	return ok
+}
+
+// BindAttentionGate adds a sigmoid projection and optional Muse post norms.
+// As with BindLayer the caller owns the projection for the decoder lifetime.
+func (d *Decoder) BindAttentionGate(index int, w *Weight, quant uint32, noRoPE bool, postAttention, postFFN []float32) bool {
+	if d == nil || d.ptr == nil || index < 0 || index >= d.layers || w == nil || w.ptr == nil ||
+		w.rows != d.heads*128 || w.cols != d.dim || (quant != 4 && quant != 6) ||
+		len(postAttention) != len(postFFN) || (len(postAttention) != 0 && len(postAttention) != d.dim) {
+		return false
+	}
+	ok := bool(C.gllm_decode_bind_gate(d.ptr, C.int(index), w.ptr, C.uint32_t(quant), C.bool(noRoPE), floatPtr(postAttention), floatPtr(postFFN)))
+	runtime.KeepAlive(w)
+	return ok
+}
+
+// BindRoutedExperts adds a corrected sigmoid router and packed experts to
+// the layer's always-on SwiGLU. The caller retains the bank.
+func (d *Decoder) BindRoutedExperts(index int, bank *InklingExperts, router, correction []float32, topK int, scale, minSum float32) bool {
+	if d == nil || d.ptr == nil || index < 0 || index >= d.layers || bank == nil || bank.ptr == nil || bank.dim != d.dim ||
+		len(router) != bank.experts*d.dim || len(correction) != bank.experts || topK < 1 || topK > min(bank.experts, 32) || !(minSum > 0) {
+		return false
+	}
+	ok := bool(C.gllm_decode_bind_experts(d.ptr, C.int(index), bank.ptr, floatPtr(router), floatPtr(correction), C.uint32_t(topK), C.float(scale), C.float(minSum)))
+	runtime.KeepAlive(bank)
 	return ok
 }
 

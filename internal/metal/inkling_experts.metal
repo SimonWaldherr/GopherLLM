@@ -7,6 +7,7 @@ struct InklingExpertsParams {
     float gate_cap, up_cap;
     uint shared_gate_up;
     uint paired_down;
+    uint minicpm5;
 };
 
 struct InklingExpertChoice {
@@ -18,6 +19,7 @@ struct InklingRouterParams {
     uint dim, experts, count;
     float scale;
     uint batch, raw_logits;
+    float min_sum;
 };
 
 kernel void inkling_router_scores(const device float* weights [[buffer(0)]],
@@ -92,6 +94,42 @@ kernel void inkling_router_choices(const device float* weights [[buffer(0)]],
         float weight = ((p.raw_logits ? ranking[i] : scores[expert]) * inverse) * p.scale;
         choices[first + i] = {expert, first + i, weight,
             p.raw_logits ? 1.0f : gate_scales[expert], p.raw_logits ? 1.0f : down_scales[expert]};
+    }
+}
+
+// MiniCPM5 selects 16 of 160 experts. Keep one slot per SIMD lane. Walk
+// candidates in input order and replace the first minimum on strict wins,
+// preserving the CPU's tie handling and the order of the final reduction.
+kernel void minicpm5_router_choices(const device float* weights [[buffer(0)]],
+    const device float* scores [[buffer(1)]], device InklingExpertChoice* choices [[buffer(2)]],
+    constant InklingRouterParams& p [[buffer(3)]], uint token [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    scores += token * p.experts;
+    const device float* correction = weights + ulong(p.experts) * p.dim;
+    uint expert = lane;
+    float rank = lane < p.count ? scores[lane] + correction[lane] : INFINITY;
+    float minimum = simd_min(rank);
+    for (uint base = p.count; base < p.experts; base += 32) {
+        uint i = base + lane;
+        float candidate = i < p.experts ? scores[i] + correction[i] : -INFINITY;
+        // The cutoff only rises. Skip an entire block if no candidate wins.
+        if (simd_max(candidate) <= minimum) continue;
+        for (uint j = 0; j < min(32u, p.experts - base); ++j) {
+            float score = simd_shuffle(candidate, ushort(j));
+            if (score > minimum) {
+                uint replace = simd_min(rank == minimum ? lane : 32u);
+                if (lane == replace) { rank = score; expert = base + j; }
+                minimum = simd_min(rank);
+            }
+        }
+    }
+    float probability = lane < p.count ? scores[expert] : 0.0f;
+    float sum = 0.0f;
+    for (uint i = 0; i < p.count; ++i) sum += simd_shuffle(probability, ushort(i));
+    if (lane < p.count) {
+        uint slot = token * p.count + lane;
+        float weight = (probability * (1.0f / max(sum, p.min_sum))) * p.scale;
+        choices[slot] = {expert, slot, weight, 1.0f, 1.0f};
     }
 }
 
@@ -332,7 +370,7 @@ kernel void inkling_gate_up(
 
 // Eight lanes share the scales for two Q4_K groups, each reading the two
 // weights packed into the same byte. One SIMD group covers a full superblock.
-static inline float q4_k_pair_dot(const device uchar* block, uint pair, uint quarter, float4 x0, float4 x1) {
+static inline void q4_k_pair(const device uchar* block, uint pair, uint quarter, thread float4& lo, thread float4& hi) {
     const uint j = (pair & 1u) * 2;
     const device uchar* scales = block + 4;
     uchar2 scale, minimum;
@@ -347,9 +385,31 @@ static inline float q4_k_pair_dot(const device uchar* block, uint pair, uint qua
     const float2 d = read_scale(block) * float2(scale);
     const float2 m = read_scale(block + 2) * float2(minimum);
     uchar4 packed = *reinterpret_cast<const device packed_uchar4*>(block + 16 + pair * 32 + quarter * 4);
-    float4 lo = d.x * float4(packed & uchar4(15)) - m.x;
-    float4 hi = d.y * float4(packed >> uchar4(4)) - m.y;
+    lo = d.x * float4(packed & uchar4(15)) - m.x;
+    hi = d.y * float4(packed >> uchar4(4)) - m.y;
+}
+
+static inline float q4_k_pair_dot(const device uchar* block, uint pair, uint quarter, float4 x0, float4 x1) {
+    float4 lo, hi;
+    q4_k_pair(block, pair, quarter, lo, hi);
     return dot(lo, x0) + dot(hi, x1);
+}
+
+// Q6_K uses a separate pair of high bits for each quarter of 128
+// values. Keep the same two 32-value activation tiles as Q4_K.
+static inline void q6_k_pair(const device uchar* block, uint pair, uint quarter, thread float4& lo, thread float4& hi) {
+    const uint halfBlock = pair / 2, side = pair & 1;
+    const device uchar* low = block + halfBlock * 64 + quarter * 4;
+    uchar4 a = *reinterpret_cast<const device packed_uchar4*>(low);
+    uchar4 b = *reinterpret_cast<const device packed_uchar4*>(low + 32);
+    uchar4 high = *reinterpret_cast<const device packed_uchar4*>(block + 128 + halfBlock * 32 + quarter * 4);
+    a = (a >> uchar4(4 * side)) & uchar4(15);
+    b = (b >> uchar4(4 * side)) & uchar4(15);
+    high >>= uchar4(4 * side);
+    const device char* sc = reinterpret_cast<const device char*>(block + 192 + 4 * pair + quarter / 4);
+    float d = read_scale(block + 208);
+    lo = (float4(a | ((high & uchar4(3)) << uchar4(4))) - 32.0f) * (d * float(sc[0]));
+    hi = (float4(b | ((high & uchar4(12)) << uchar4(2))) - 32.0f) * (d * float(sc[2]));
 }
 
 // Qwen4 stores gate and up as independent expert-major tensors. Reuse each
@@ -368,7 +428,20 @@ kernel void qwen4_gate_up(
     const device uchar* up_row = up_bank + offset;
     const device float4* x4 = reinterpret_cast<const device float4*>(x + (choice.slot / p.count) * p.dim);
     float gate = 0.0f, up = 0.0f;
-    if (inkling_expert_type == 12) { // Q4_K
+    if (p.minicpm5) {
+        // Eight lanes per block let each lane reuse the scale header for
+        // four activation pairs. MiniCPM5's gate and up are both Q4_K.
+        const uint quarter = lane & 7;
+        for (uint b = lane / 8; b < p.dim / 256; b += 4) {
+            #pragma clang loop unroll(full)
+            for (uint pair = 0; pair < 4; ++pair) {
+                uint i = b * 64 + pair * 16 + quarter;
+                float4 x0 = x4[i], x1 = x4[i + 8];
+                gate += q4_k_pair_dot(gate_row + b * 144, pair, quarter, x0, x1);
+                up += q4_k_pair_dot(up_row + b * 144, pair, quarter, x0, x1);
+            }
+        }
+    } else if (inkling_expert_type == 12) { // Q4_K
         const uint pair = lane / 8, quarter = lane & 7u;
         for (uint b = 0; b < p.dim / 256; b++) {
             const uint i = b * 64 + pair * 16 + quarter;
@@ -406,7 +479,24 @@ kernel void qwen4_down(
     const device uchar* data = weights + (ulong(choice.expert) * p.dim + row) * p.down_row_bytes;
     const device float* x = hidden + group.y * p.hidden;
     float sum = 0.0f;
-    if (inkling_expert_type == 12) { // Q4_K
+    if (p.minicpm5) {
+        // A 512-wide row has just two blocks. Use half a SIMD group per
+        // block, with the same unpacking as the grouped prompt kernel.
+        const device float4* x4 = reinterpret_cast<const device float4*>(x);
+        const uint quarter = lane & 7;
+        for (uint b = lane / 16; b < p.hidden / 256; b += 2) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0; j < 2; ++j) {
+                uint pair = 2 * j + ((lane / 8) & 1);
+                uint i = b * 64 + pair * 16 + quarter;
+                float4 low, high;
+                if (inkling_expert_type == 12) q4_k_pair(data + b * 144, pair, quarter, low, high);
+                else q6_k_pair(data + b * 210, pair, quarter, low, high);
+                sum += dot(low, x4[i]) + dot(high, x4[i+8]);
+            }
+        }
+        sum = simd_sum(sum);
+    } else if (inkling_expert_type == 12) { // Q4_K
         const device float4* x4 = reinterpret_cast<const device float4*>(x);
         const uint pair = lane / 8, quarter = lane & 7u;
         for (uint b = 0; b < p.hidden / 256; b++) {
@@ -442,5 +532,8 @@ kernel void inkling_reduce(const device float* down [[buffer(0)]], device float*
     uint start = pos.y * p.count;
     float sum = 0.0f;
     for (uint i = 0; i < p.count; ++i) sum += down[(start + i) * p.dim + pos.x];
-    out[pos.y * p.dim + pos.x] = sum;
+    uint index = pos.y * p.dim + pos.x;
+    // MiniCPM5's always-on expert has already written its contribution.
+    if (p.minicpm5) sum += out[index];
+    out[index] = sum;
 }

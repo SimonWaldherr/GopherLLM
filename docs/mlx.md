@@ -219,7 +219,8 @@ in the current binary, run
 model=/path/to/Qwen3-0.6B-4bit
 for round in 1 2 3 4; do
   for mode in 0 1 1 0; do
-    GOPHERLLM_METAL_QWEN3_DECODE=$mode bin/gopherllm-metal "$model" \
+    GOPHERLLM_METAL_DENSE_OVERLAP=0 GOPHERLLM_METAL_DENSE_UNROLL=0 \
+      GOPHERLLM_METAL_QWEN3_DECODE=$mode bin/gopherllm-metal "$model" \
       --metal --threads 8 --prompt 'List the integers from 1 to 200 in order.' \
       --temp 0 --max-tokens 96
   done

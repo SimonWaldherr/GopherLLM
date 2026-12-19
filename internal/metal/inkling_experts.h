@@ -8,6 +8,7 @@ typedef struct {
     float gate_cap, up_cap;
     uint32_t shared_gate_up;
     uint32_t paired_down;
+    uint32_t minicpm5; // Separate up projection, unclipped SwiGLU, add to shared output.
 } GLLMInklingParams;
 
 typedef struct {
@@ -33,6 +34,7 @@ static id<MTLComputePipelineState> gllm_inkling_specialized[2][2][41];
 static id<MTLComputePipelineState> gllm_inkling_reduce = nil;
 static id<MTLComputePipelineState> gllm_inkling_router_scores = nil;
 static id<MTLComputePipelineState> gllm_inkling_router_choices = nil;
+static id<MTLComputePipelineState> gllm_minicpm5_router_choices = nil;
 static id<MTLComputePipelineState> gllm_inkling_router_scores_batch = nil;
 static id<MTLComputePipelineState> gllm_inkling_group_choices = nil;
 static id<MTLComputePipelineState> gllm_inkling_group_gate_up = nil;
@@ -65,10 +67,10 @@ static bool gllm_metal_init_inkling(const char* source) {
         [options release];
         if (lib == nil) { gllm_set_error(@"failed to compile Inkling Metal kernels", error); return false; }
         NSString* names[] = {@"inkling_gate_up", @"inkling_down", @"inkling_reduce", @"inkling_router_scores", @"inkling_router_choices",
-            @"inkling_router_scores_batch", @"inkling_group_choices", @"inkling_group_gate_up", @"inkling_group_down"};
+            @"inkling_router_scores_batch", @"inkling_group_choices", @"minicpm5_router_choices", @"inkling_group_gate_up", @"inkling_group_down"};
         id<MTLComputePipelineState> states[sizeof(names) / sizeof(names[0])] = {nil};
         for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-            id<MTLFunction> function = i < 2 || i >= 7 ? gllm_inkling_new_expert_function(lib, names[i], 0, &error)
+            id<MTLFunction> function = i < 2 || i >= 8 ? gllm_inkling_new_expert_function(lib, names[i], 0, &error)
                                              : [lib newFunctionWithName:names[i]];
             if (function != nil) states[i] = [gllm_device newComputePipelineStateWithFunction:function error:&error];
             [function release];
@@ -87,8 +89,9 @@ static bool gllm_metal_init_inkling(const char* source) {
         gllm_inkling_router_choices = states[4];
         gllm_inkling_router_scores_batch = states[5];
         gllm_inkling_group_choices = states[6];
-        gllm_inkling_group_gate_up = states[7];
-        gllm_inkling_group_down = states[8];
+        gllm_minicpm5_router_choices = states[7];
+        gllm_inkling_group_gate_up = states[8];
+        gllm_inkling_group_down = states[9];
         return true;
     }
 }
@@ -98,6 +101,10 @@ static id<MTLComputePipelineState> gllm_inkling_expert_pipeline(uint32_t type, b
         ? (down ? gllm_inkling_group_down : gllm_inkling_group_gate_up)
         : (down ? gllm_inkling_down : gllm_inkling_gate_up);
     switch (type) {
+        case 12: // Q4_K
+        case 14: // Q6_K
+            if (!grouped) return generic;
+            break;
         case 8: // Q8_0
         case 17: // IQ2_XS
         case 18: // IQ3_XXS

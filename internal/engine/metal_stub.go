@@ -22,7 +22,7 @@ func (*Runner) metalKVAutoEligible() bool { return false }
 
 func applyMetalDenseRows(int) {}
 
-func metalDenseTuningReady(Config, ModelWeights, *KVCache, *DecodeBuffer) bool { return false }
+func metalDenseDefaultRows(Config, ModelWeights, *KVCache, *DecodeBuffer) int { return 0 }
 
 func matvecMetalQ8_0Into(_ *MetalWeight, _ []float32, _, _ int, _ *[]float32) bool { return false }
 
@@ -117,6 +117,8 @@ func (r *Runner) metalBatchFFNPrefillChunk() int { return 0 }
 func releaseMetalWeight(_ *MetalWeight) {}
 
 type metalDenseState struct{}
+
+func metalDenseModelEligible(Config, ModelWeights) bool { return false }
 
 func tryMetalDenseVerify(context.Context, Config, ModelWeights, *KVCache, *DecodeBuffer, []uint32, int, [][]uint32, float32, *[]uint32) ([][]float32, bool, error) {
 	return nil, false, nil

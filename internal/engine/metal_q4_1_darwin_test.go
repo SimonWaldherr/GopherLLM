@@ -462,6 +462,10 @@ func TestMetalQwen3AffineCheckpoint(t *testing.T) {
 		buf[i].metalMapping = r.metalMapping
 	}
 	var token uint32
+	// Keep the control on the original resident schedule. The compact
+	// Qwen3 route selects its own three-layer split and unrolled loops.
+	t.Setenv("GOPHERLLM_METAL_DENSE_OVERLAP", "0")
+	t.Setenv("GOPHERLLM_METAL_DENSE_UNROLL", "0")
 	for pos := 0; pos < len(prompt)+steps; pos++ {
 		if pos < len(prompt) {
 			token = prompt[pos]

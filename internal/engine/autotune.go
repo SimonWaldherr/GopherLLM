@@ -890,26 +890,24 @@ func (t *autoTuner) tuneMetalDenseRows() {
 	cache, buf := t.workspace()
 	// A prepared FFN alone does not imply that the complete dense graph is
 	// usable. Only calibrate a decoder that could actually be constructed.
-	if !metalDenseTuningReady(t.r.config, t.r.standard, cache, buf) {
-		return
+	if defaults := metalDenseDefaultRows(t.r.config, t.r.standard, cache, buf); defaults != 0 {
+		t.chooseMetalDenseRows(defaults)
 	}
-	t.chooseMetalDenseRows()
 }
 
-func (t *autoTuner) chooseMetalDenseRows() {
+func (t *autoTuner) chooseMetalDenseRows(defaultRows int) {
 	cur := metalDenseRowsOverrideValue()
 	rows := []int{2, 4, 8}
 	values := []string{"2", "4", "8"}
-	incumbent := 1 // The uncalibrated schedule is four rows per group.
+	incumbent := 1
 	for i, n := range rows {
-		if n == cur {
+		if n == cur || (cur == 0 && n == defaultRows) {
 			incumbent = i
 		}
 	}
 	t.choose("metal-dense-rows", values, incumbent, func(i int) { setMetalDenseRows(rows[i]) })
-	// A tie must preserve the raw default, so capture/restore does not turn an
-	// uncalibrated runner into a pinned four-row configuration.
-	if cur == 0 && metalDenseRowsOverrideValue() == 4 {
+	// Keep an uncalibrated runner unpinned if its graph default won.
+	if cur == 0 && metalDenseRowsOverrideValue() == defaultRows {
 		setMetalDenseRows(0)
 	}
 }

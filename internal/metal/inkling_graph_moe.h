@@ -4,6 +4,7 @@ typedef struct {
     uint32_t dim, experts, count;
     float scale;
     uint32_t batch, raw_logits;
+    float min_sum;
 } GLLMInklingRouterParams;
 
 typedef struct {
@@ -12,6 +13,7 @@ typedef struct {
     NSUInteger routing_offset;
     id<MTLComputePipelineState> group_gate_up, group_down; // Borrowed from the expert pipeline cache.
     GLLMInklingRouterParams params;
+    bool minicpm5;
 } GLLMInklingGraphMoE;
 
 typedef struct {
@@ -35,7 +37,7 @@ static GLLMInklingGraphMoE* gllm_inkling_graph_moe_new(const GLLMInklingExperts*
         moe->bank = bank;
         moe->group_gate_up = gllm_inkling_expert_pipeline(bank->params.gate_up_type, false, true);
         moe->group_down = gllm_inkling_expert_pipeline(bank->params.down_type, true, true);
-        moe->params = (GLLMInklingRouterParams){bank->params.dim, bank->experts, top_k, scale, 1, 0};
+        moe->params = (GLLMInklingRouterParams){bank->params.dim, bank->experts, top_k, scale, 1, 0, 0};
         float* packed = [moe->routing contents];
         memcpy(packed, router, router_elems * sizeof(float));
         float* corr = packed + router_elems;
@@ -63,7 +65,7 @@ static GLLMInklingGraphMoE* gllm_qwen4_graph_moe_new(const GLLMInklingExperts* b
         moe->routing = gllm_metal_new_weight_buffer(router, bytes, borrow, &moe->routing_offset);
         if (moe->routing == nil) { free(moe); return NULL; }
         moe->bank = bank;
-        moe->params = (GLLMInklingRouterParams){bank->params.dim, bank->experts, top_k, scale, 1, 1};
+        moe->params = (GLLMInklingRouterParams){bank->params.dim, bank->experts, top_k, scale, 1, 1, 0};
         return moe;
     }
 }
@@ -161,6 +163,7 @@ static void gllm_inkling_encode_grouped_experts(id<MTLComputeCommandEncoder> enc
     uint32_t threads = ((p->count * p->batch + 31) / 32) * 32;
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setBuffer:w->separate_up ?: input offset:w->separate_up_offset atIndex:7];
     gllm_inkling_encode_grouped_projection(enc, moe->group_gate_up, s, w->gate_up, w->gate_up_offset,
         input, input_offset, s->hidden, w->gate_up_table, p, 0);
     gllm_inkling_encode_grouped_projection(enc, moe->group_down, s, w->down, w->down_offset,
@@ -189,19 +192,26 @@ static bool gllm_inkling_graph_moe_encode_rows(id<MTLComputeCommandEncoder> enc,
     [enc setBytes:&route length:sizeof(route) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake((route.experts + 3) / 4, (batch+3)/4, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [enc setComputePipelineState:gllm_inkling_router_choices];
+    [enc setComputePipelineState:moe->minicpm5 ? gllm_minicpm5_router_choices : gllm_inkling_router_choices];
     [enc setBuffer:moe->routing offset:moe->routing_offset atIndex:0];
     [enc setBuffer:s->scores offset:0 atIndex:1];
     [enc setBuffer:s->choices offset:0 atIndex:2];
     [enc setBytes:&route length:sizeof(route) atIndex:3];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch, 1, 1)];
+    if (moe->minicpm5) {
+        [enc dispatchThreadgroups:MTLSizeMake(batch, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    } else {
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(batch, 1, 1)];
+    }
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     experts.count = route.count;
+    experts.minicpm5 = moe->minicpm5;
     experts.batch = batch;
     experts.shared_gate_up = shared_gate_up;
     experts.paired_down = paired_down && batch > 1 && experts.dim % 2 == 0 &&
         (experts.down_type == 20 || experts.down_type == 40);
-    if (batch == 1 || route.raw_logits != 0) {
+    // MiniCPM5 amortizes packed weight loads across tokens sharing an
+    // expert. Very short tails cost less without the grouping dispatch.
+    if (batch == 1 || route.raw_logits != 0 || (moe->minicpm5 && batch < 8)) {
         gllm_inkling_encode_packed_experts(enc, moe->bank, &experts, input, input_offset, s->choices, s->hidden,
             s->down, output, output_offset);
     } else {

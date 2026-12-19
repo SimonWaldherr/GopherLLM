@@ -222,9 +222,11 @@ func (r *Runner) canBatchPrefill() bool {
 		return false
 	}
 	// The batched graph implements RMSNorm, LayerNorm, QK norm, post norm, and
-	// StableLM's parallel attention/FFN residual. Sparse experts retain the
-	// per-token path because their token-dependent routing needs a separate
-	// batched execution strategy.
+	// StableLM's parallel attention/FFN residual. MiniCPM5 has a resident
+	// expert graph and a per-token fallback for unsupported batches.
+	if r.arch == miniCPM5Arch {
+		return metalDenseModelEligible(r.config, weights)
+	}
 	for _, l := range weights.Layers {
 		if l.MoE != nil {
 			return false

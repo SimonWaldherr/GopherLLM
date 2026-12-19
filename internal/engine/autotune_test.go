@@ -367,15 +367,17 @@ func TestChooseMetalDenseRows(t *testing.T) {
 	before := CaptureRuntimeTuning()
 	defer before.Apply()
 	for _, tc := range []struct {
-		name            string
-		current, winner int
-		timings         map[int][]float64
+		name                         string
+		defaultRows, current, winner int
+		timings                      map[int][]float64
 	}{
-		{"two", 0, 2, map[int][]float64{2: {80, 80, 80}, 4: {100, 100, 100}, 8: {110, 110, 110}}},
-		{"eight", 2, 8, map[int][]float64{2: {100, 100, 100}, 4: {100, 100, 100}, 8: {80, 80, 80}}},
-		{"default-tie", 0, 0, map[int][]float64{2: {100, 100, 100}, 4: {100, 100, 100}, 8: {100, 100, 100}}},
-		{"explicit-tie", 8, 8, map[int][]float64{2: {100, 100, 100}, 4: {100, 100, 100}, 8: {100, 100, 100}}},
-		{"noise", 0, 0, map[int][]float64{2: {70, 105, 105}, 4: {100, 100, 100}, 8: {99, 99, 99}}},
+		{"two", 4, 0, 2, map[int][]float64{2: {80, 80, 80}, 4: {100, 100, 100}, 8: {110, 110, 110}}},
+		{"eight", 4, 2, 8, map[int][]float64{2: {100, 100, 100}, 4: {100, 100, 100}, 8: {80, 80, 80}}},
+		{"default-tie", 4, 0, 0, map[int][]float64{2: {100, 100, 100}, 4: {100, 100, 100}, 8: {100, 100, 100}}},
+		{"explicit-tie", 4, 8, 8, map[int][]float64{2: {100, 100, 100}, 4: {100, 100, 100}, 8: {100, 100, 100}}},
+		{"noise", 4, 0, 0, map[int][]float64{2: {70, 105, 105}, 4: {100, 100, 100}, 8: {99, 99, 99}}},
+		{"ministral-default", 2, 0, 0, map[int][]float64{2: {80, 80, 80}, 4: {100, 100, 100}, 8: {110, 110, 110}}},
+		{"ministral-four", 2, 0, 4, map[int][]float64{2: {100, 100, 100}, 4: {80, 80, 80}, 8: {110, 110, 110}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setMetalDenseRows(tc.current)
@@ -387,7 +389,7 @@ func TestChooseMetalDenseRows(t *testing.T) {
 				next[rows]++
 				return value
 			}
-			tn.chooseMetalDenseRows()
+			tn.chooseMetalDenseRows(tc.defaultRows)
 			if got := metalDenseRowsOverrideValue(); got != tc.winner {
 				t.Fatalf("selected rows=%d, want %d", got, tc.winner)
 			}
