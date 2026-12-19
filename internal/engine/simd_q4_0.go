@@ -32,6 +32,16 @@ func MatvecQ4_0Into(data []byte, x []float32, rows, cols int, out *[]float32) {
 }
 
 func DotQ4_0F32(row []byte, x []float32, cols int) float32 {
+	blocks := min(cols/32, len(row)/18)
+	if blocks > 0 && blocks <= len(x)/32 {
+		if dot, ok := dotQ4_0F32SIMD(row, x, blocks); ok {
+			return dot
+		}
+	}
+	return dotQ4_0F32Scalar(row, x, cols)
+}
+
+func dotQ4_0F32Scalar(row []byte, x []float32, cols int) float32 {
 	var sum float32
 	blocks := cols / 32
 	for b := 0; b < blocks; b++ {

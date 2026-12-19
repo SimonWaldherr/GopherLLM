@@ -3,6 +3,7 @@ package engine
 import (
 	"math"
 	"os"
+	"runtime"
 	"sync"
 )
 
@@ -224,7 +225,7 @@ func ForwardBodyInto(config Config, weights ModelWeights, cache *KVCache, buf *D
 		// so the shared cacheline is fetched once, then parallelize across KV
 		// groups at contexts long enough to amortize dispatch.
 		groupedGQA := useGroupedGQAAttention && kvMul > 1 && config.NKVHeads > 0 && len(layer.AttnSinks) == 0 && !config.usesALiBi()
-		if attnLen := pos - attnStart + 1; groupedGQA && shouldParallelGroupedGQAAttention(cache, kvMul, config.NKVHeads, attnLen) {
+		if attnLen := pos - attnStart + 1; groupedGQA && shouldParallelGroupedGQAAttention(cache, &config, attnLen) {
 			parallelAttendHeadGroups(config, cache, buf, l, pos, attnStart, scale, kvMul)
 		} else if groupedGQA && attnLen < 128 {
 			attendHeadGroupsRange(&config, cache, buf, l, pos, attnStart, scale, kvMul, 0, config.NKVHeads)
@@ -489,28 +490,29 @@ func ForwardHiddenGemma4(config Config, weights Gemma4Weights, cache *KVCache, b
 // can A/B the legacy path in one process without changing model state.
 var useGroupedGQAAttention = os.Getenv("GOPHERLLM_NO_GROUPED_GQA") == ""
 
-// Below this point, 32-way head scheduling beats the lower data movement of
-// eight grouped jobs on the M2 Max. At long context the KV bandwidth saved by
-// the NEON x4 kernels dominates. Prefill has independent token-level
-// parallelism and therefore uses grouping without this decode-only threshold.
+// Retain the conservative crossover for layouts without a measured short-
+// context schedule. Prefill can group heads regardless of the visible span
+// because it has independent token-level parallelism.
 const groupedGQADecodeMinContext = 4096
 
-// shouldParallelGroupedGQAAttention selects the long-context grouped GQA
-// schedule. The f32 crossover stays conservative: on an M2 Max, its eight
-// Ministral KV groups leave enough cores idle that independent heads win below
-// 4k context. With f16 KV rows, though, the arm64 four-way kernels load and
-// convert each shared K/V row once. The reduced group cost moves that
-// crossover down to the existing 128-token parallel-attention threshold. At
-// shorter contexts, ForwardBodyInto keeps the serial grouped path to avoid
-// worker dispatch overhead entirely.
-func shouldParallelGroupedGQAAttention(cache *KVCache, kvMul, nKVHeads, attnLen int) bool {
-	if nKVHeads <= 1 || attnLen < 128 {
+func shouldParallelGroupedGQAAttention(cache *KVCache, config *Config, attnLen int) bool {
+	if config.NKVHeads <= 1 || attnLen < 96 {
 		return false
 	}
 	if attnLen >= groupedGQADecodeMinContext {
 		return true
 	}
-	return hasFastF16GQA4 && kvMul == 4 && cache != nil && cache.kvFormat() == kvF16
+	if config.KVMul != 4 || cache == nil {
+		return false
+	}
+	// On Apple Silicon the tiled 128-channel kernel shares each FP32 KV
+	// row across four queries. On the M2 Max eight such groups consistently
+	// amortized dispatch from 96 visible positions, including sliding windows.
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" && cache.kvFormat() == kvF32 &&
+		config.NHeads == 32 && config.NKVHeads == 8 && config.HeadDim == 128 && config.ValueDim == 128 {
+		return true
+	}
+	return attnLen >= 128 && hasFastF16GQA4 && cache.kvFormat() == kvF16
 }
 
 func addInPlace(dst, src []float32) {

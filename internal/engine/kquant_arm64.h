@@ -31,22 +31,19 @@
 	VUXTL2 LO.H8, HI.S4 \
 	VUXTL LO.H4, LO.S4
 
-// Move the high plane directly into bits 4..5 before masking, avoiding
-// separate field extraction and left shifts for each of the four groups.
+// Insert just bits 4..5 from the shifted high plane into the low nibble.
+// VBIT preserves the remaining bits, including the zeroed upper two.
 // V20 and V21 hold the masks 15 and 48. V16 is the result, V17 scratch.
 #define ROWQ6LO(Vql, Vqh, SHIFT) \
 	VAND V20.B16, Vql.B16, V16.B16 \
 	VSHL $SHIFT, Vqh.B16, V17.B16 \
-	VAND V21.B16, V17.B16, V17.B16 \
-	VORR V17.B16, V16.B16, V16.B16
+	VBIT V21.B16, V17.B16, V16.B16
 
 #define ROWQ6HI(Vql, Vqh) \
 	VUSHR $4, Vql.B16, V16.B16 \
-	VAND V21.B16, Vqh.B16, V17.B16 \
-	VORR V17.B16, V16.B16, V16.B16
+	VBIT V21.B16, Vqh.B16, V16.B16
 
 #define ROWQ6HILAST(Vql, Vqh) \
 	VUSHR $4, Vql.B16, V16.B16 \
 	VUSHR $2, Vqh.B16, V17.B16 \
-	VAND V21.B16, V17.B16, V17.B16 \
-	VORR V17.B16, V16.B16, V16.B16
+	VBIT V21.B16, V17.B16, V16.B16

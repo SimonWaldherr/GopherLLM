@@ -550,7 +550,12 @@ Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
   1–8% lower time. These are kernel measurements, not end-to-end model gains.
   Audited `noescape` declarations also keep local caller arrays on the stack
   for these float operations on ARM64 and dot products on x86-64.
-- ARM64 CPUs with SDOT use full-row Q4_K, Q6_K and Q8_0 decode kernels.
+- ARM64 CPUs with SDOT use full-row Q4_K, Q6_K, Q8_0, Q4_0 and Q4_1 decode kernels.
+  Q4_K and Q6_K load activation sums in pairs and start the ordered
+  offset reduction before unpacking the weights. This lets independent
+  integer dot products run while the floating-point sum is in progress.
+  The Q4_0 projections that use FP32 inputs also have a NEON path. It keeps
+  the scalar four-lane sum and the order of the fused multiply-adds.
   Prefill shares Q6_K unpacking across four tokens and packs Q8_0 activations
   once per batch for four-token SIMD dot products. Decode workers claim fine
   row partitions through a shared cursor, reducing channel dispatch overhead.
@@ -572,9 +577,11 @@ Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
   32-Q/8-KV layout in Ministral 3B) has dedicated shared-row NEON dot and AXPY
   kernels: every K/V row is loaded once for all four queries. The isolated
   attention path measured about 2.1x faster at 4k and 1.9x at 32k context on an
-  M2 Max. Decode dispatch retains the more parallel per-head path below 4k,
-  where it won end-to-end, and switches to grouped GQA at 4k; the complete
-  3B forward improved about 3-4% there. Batched prefill already has token-level
+  M2 Max. On macOS ARM64, 32 query heads and 8 KV heads with 128 channels
+  each use parallel grouped attention from 96 visible FP32 KV positions.
+  This applies to both Q4_K_M and Q8_0. Sliding windows count only visible
+  rows. Other FP32 shapes retain the 4,096-position crossover.
+  Batched prefill already has token-level
   parallelism and uses grouped GQA directly. Set `GOPHERLLM_NO_GROUPED_GQA=1`
   for an A/B rollback.
   For 128-channel F32 heads, weighted-V accumulation keeps 16 channels from

@@ -17,11 +17,9 @@ import (
 // unpacked nibble to float first, so the int8 path removes both the conversion
 // and roughly three quarters of the multiply instructions.
 //
-// The split of work is deliberate and uniform across all seven formats:
-// assembly does the unpack and the integer dots (see q8k_dot_arm64.s), Go
-// decodes the scales and does the float combination. Scale decode runs 8 or
-// 16 times per 256 elements against 32-64 SDOTs, so keeping it in Go costs
-// almost nothing and keeps each kernel small enough to review by eye.
+// Q4_K, Q6_K, Q8_0, Q4_0 and Q4_1 have full-row kernels that keep
+// integer dots and ordered FP32 reductions in registers. The single-block
+// kernels below are also used as fallbacks and numerical references.
 //
 // SDOT is optional before ARMv8.4, so these kernels are reachable only after
 // hasDotProd (dotprod_arm64.go) confirms the CPU has it. On a part without
@@ -543,6 +541,13 @@ func q4_0DotQ8KRow(row []byte, q8 []int8, xscales, xsums []float32, blocks int) 
 	if !q4_0DotAsmOK {
 		return q4_0DotQ8KRowPortable(row, q8, xscales, xsums, blocks)
 	}
+	if q4_01DecodeAsmOK {
+		return q4_01RowDecode(GGMLTypeQ4_0, row, q8, xscales, xsums, blocks)
+	}
+	return q4_0DotQ8KRowBlock(row, q8, xscales, xsums, blocks)
+}
+
+func q4_0DotQ8KRowBlock(row []byte, q8 []int8, xscales, xsums []float32, blocks int) float32 {
 	var qdots [8]int32
 	var sum float32
 	for b := range blocks {
@@ -563,6 +568,13 @@ func q4_1DotQ8KRow(row []byte, q8 []int8, xscales, xsums []float32, blocks int) 
 	if !q4_1DotAsmOK {
 		return q4_1DotQ8KRowPortable(row, q8, xscales, xsums, blocks)
 	}
+	if q4_01DecodeAsmOK {
+		return q4_01RowDecode(GGMLTypeQ4_1, row, q8, xscales, xsums, blocks)
+	}
+	return q4_1DotQ8KRowBlock(row, q8, xscales, xsums, blocks)
+}
+
+func q4_1DotQ8KRowBlock(row []byte, q8 []int8, xscales, xsums []float32, blocks int) float32 {
 	var qdots [8]int32
 	var sum float32
 	for b := range blocks {

@@ -16,17 +16,12 @@
 	VUSHR $4, V1.B16, V5.B16 \
 	VLD1.P 32(R1), [V6.B16, V7.B16] \
 	VLD1.P 32(R1), [V8.B16, V9.B16] \
-	VEOR A.B16, A.B16, A.B16 \
-	VEOR B.B16, B.B16, B.B16 \
+	VMOVI $0, A.B16 \
+	VMOVI $0, B.B16 \
 	SDOT(AN, 2, 6) \
 	SDOT(AN, 3, 7) \
 	SDOT(BN, 4, 8) \
 	SDOT(BN, 5, 9)
-
-// Keep the eight minimum terms in their original scalar FMA order.
-#define ROWQ4MIN(MINS, SUMS, LANE) \
-	VDUP MINS.S[LANE], V14.S4 \
-	FMLAS_LANE(24, 14, SUMS, LANE)
 
 // func q4kRowDecodeAsm(row *byte, q8 *int8, scales, sums, lut *float32, blocks int) float32
 // Scalar arithmetic deliberately matches the Go ARM64 compiler's reduction:
@@ -48,20 +43,26 @@ rowblock:
 	MOVWU 4(R0), R14
 	MOVWU 8(R0), R15
 	MOVWU 12(R0), R16
-	ROWQ4UNPACK(R14, R16, F10, V10, V11)
-	LSRW $4, R16, R16
-	ROWQ4UNPACK(R15, R16, F12, V12, V13)
+	// Start the ordered minimum reduction before unpacking the dot scales.
+	LSRW $4, R16, R17
+	ROWQ4UNPACK(R15, R17, F12, V12, V13)
 	WORD $0x4e21d98c // scvtf v12.4s, v12.4s
 	WORD $0x4e21d9ad // scvtf v13.4s, v13.4s
-	VLD1.P 32(R3), [V26.S4, V27.S4]
-	FMLAS_LANE(24, 12, 26, 0)
-	ROWQ4MIN(V12, 26, 1)
-	ROWQ4MIN(V12, 26, 2)
-	ROWQ4MIN(V12, 26, 3)
-	FMLAS_LANE(24, 13, 27, 0)
-	ROWQ4MIN(V13, 27, 1)
-	ROWQ4MIN(V13, 27, 2)
-	ROWQ4MIN(V13, 27, 3)
+	// Load the activation sums in pairs, using the scale lanes directly.
+	// This keeps the original eight ordered scalar FMAs without shuffles.
+	FLDPS 8(R3), (F2, F3)
+	FLDPS 16(R3), (F4, F5)
+	FLDPS 24(R3), (F6, F7)
+	FLDPS.P 32(R3), (F0, F1)
+	FMLAS_LANE(24, 0, 12, 0)
+	FMLAS_LANE(24, 1, 12, 1)
+	FMLAS_LANE(24, 2, 12, 2)
+	FMLAS_LANE(24, 3, 12, 3)
+	FMLAS_LANE(24, 4, 13, 0)
+	FMLAS_LANE(24, 5, 13, 1)
+	FMLAS_LANE(24, 6, 13, 2)
+	FMLAS_LANE(24, 7, 13, 3)
+	ROWQ4UNPACK(R14, R16, F10, V10, V11)
 	ROWQ4DOTS(V16, 16, V17, 17)
 	ROWQ4DOTS(V18, 18, V19, 19)
 	ROWQ4DOTS(V20, 20, V21, 21)
