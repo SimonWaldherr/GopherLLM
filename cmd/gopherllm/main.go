@@ -3,6 +3,7 @@ package main
 import (
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
 	"github.com/SimonWaldherr/GopherLLM/agentos"
+	"github.com/SimonWaldherr/GopherLLM/internal/chatstream"
 	"github.com/SimonWaldherr/GopherLLM/internal/huggingface"
 	"github.com/SimonWaldherr/GopherLLM/server"
 
@@ -606,7 +607,7 @@ func run() error {
 		promptMessage = gopherllm.UserMessageWithImages(cfg.prompt, gopherllm.ImageContent{Bytes: imgBytes})
 	}
 	result, err := runWithTimeout(cfg.timeout, func() (gopherllm.GenerationResult, error) {
-		return gopherllm.RunAgenticChat(runner, []gopherllm.ChatMessage{promptMessage}, cfg.options, skills, printChatStream(runner, cfg.options, skills))
+		return printChatStream(runner, promptMessage, cfg.options, skills)
 	})
 	if err != nil {
 		return err
@@ -760,37 +761,18 @@ func autoTuneOptions(effort string) gopherllm.AutoTuneOptions {
 	return gopherllm.AutoTuneOptionsForEffort(effort)
 }
 
-func printChatStream(r *gopherllm.Runner, options gopherllm.GenerationOptions, skills []gopherllm.Skill) func(string) bool {
-	printText := func(text string) bool {
-		fmt.Print(text)
+func printChatStream(r *gopherllm.Runner, message gopherllm.ChatMessage, options gopherllm.GenerationOptions, skills []gopherllm.Skill) (gopherllm.GenerationResult, error) {
+	stream := chatstream.New(r.Architecture(), options, skills, nil, func(reasoning bool, text string) bool {
+		if !reasoning {
+			fmt.Print(text)
+		}
 		return true
+	})
+	result, err := gopherllm.RunAgenticChat(r, []gopherllm.ChatMessage{message}, options, skills, stream.Push)
+	if err == nil {
+		stream.Flush()
 	}
-	arch := r.Architecture()
-	if options.JSONObject && arch != "inkling2_loop" {
-		return printText
-	}
-	var push func(string, func(bool, string) bool) bool
-	switch arch {
-	case "inkling2_loop":
-		var inkling gopherllm.InklingStreamSplitter
-		push = inkling.Push
-	case "ergo":
-		var ergo gopherllm.ErgoStreamSplitter
-		push = ergo.Push
-	case "qwen4exp":
-		think := gopherllm.NewThinkStreamSplitter(true)
-		push = think.Push
-	default:
-		return printText
-	}
-	if _, buffered := gopherllm.AgenticOptionsForTools(options, skills, nil); buffered {
-		return printText
-	}
-	return func(text string) bool {
-		return push(text, func(reasoning bool, content string) bool {
-			return reasoning || content == "" || printText(content)
-		})
-	}
+	return result, err
 }
 
 // printReasoningAndToolCalls sends reasoning and any unanswered tool calls to
@@ -1563,7 +1545,7 @@ func runREPL(r *gopherllm.Runner, options gopherllm.GenerationOptions, skills []
 		if prompt == "" {
 			return nil
 		}
-		result, err := gopherllm.RunAgenticChat(r, []gopherllm.ChatMessage{gopherllm.UserMessage(prompt)}, options, skills, printChatStream(r, options, skills))
+		result, err := printChatStream(r, gopherllm.UserMessage(prompt), options, skills)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 		}

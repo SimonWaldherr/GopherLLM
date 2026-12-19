@@ -7,6 +7,7 @@ import (
 	"time"
 
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
+	"github.com/SimonWaldherr/GopherLLM/internal/chatstream"
 )
 
 // registerOllamaRoutes registers the Ollama-compatible endpoints:
@@ -36,7 +37,7 @@ func registerOllamaRoutes(mux *http.ServeMux, state *runnerState, embedder *embe
 				return
 			}
 			resp := map[string]any{"model": model, "created_at": time.Now().Format(time.RFC3339Nano), "response": result.Text, "done": true, "done_reason": finishReasonOrDefault(result.FinishReason)}
-			if r.Architecture() == "inkling2_loop" && result.ReasoningText != "" {
+			if result.ReasoningText != "" && chatstream.Native(r.Architecture()) != nil {
 				resp["thinking"] = result.ReasoningText
 			}
 			for k, v := range ollamaDurations(result.Stats) {
@@ -67,7 +68,7 @@ func registerOllamaRoutes(mux *http.ServeMux, state *runnerState, embedder *embe
 				return
 			}
 			message := map[string]any{"role": "assistant", "content": result.Text}
-			if r.Architecture() == "inkling2_loop" && result.ReasoningText != "" {
+			if result.ReasoningText != "" && chatstream.Native(r.Architecture()) != nil {
 				message["thinking"] = result.ReasoningText
 			}
 			if len(result.ToolCalls) > 0 {

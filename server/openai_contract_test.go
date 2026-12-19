@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	gopherllm "github.com/SimonWaldherr/GopherLLM"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	gopherllm "github.com/SimonWaldherr/GopherLLM"
+	"github.com/SimonWaldherr/GopherLLM/internal/chatstream"
 )
 
 // /v1/completions' "suffix" field (OpenAI's legacy fill-in-the-middle shape)
@@ -175,6 +177,45 @@ func TestStreamInklingBufferedAnswerPreservesLiteralMarkers(t *testing.T) {
 	quoted, _ := json.Marshal(answer)
 	if !strings.Contains(body, `"content":`+string(quoted)) || !strings.Contains(body, `"reasoning_content":"reasoning"`) {
 		t.Fatalf("expected the agent's classified literal answer and reasoning, got %s", body)
+	}
+}
+
+func TestGlimmerQuokkaRelicChatStreams(t *testing.T) {
+	for arch, raw := range map[string]string{
+		"muse-glimmer": " to=self<|message|>draft<|eom|><|start|>assistant to=user<|message|>answer",
+		"quokka":       "draft</think>answer",
+		"aion":         "<think>draft</think>answer",
+		"relic":        "<think>draft</think>answer",
+		"minicpm5_moe": "<think>draft</think>answer",
+	} {
+		t.Run(arch, func(t *testing.T) {
+			opts := gopherllm.DefaultGenerationOptions()
+			w := httptest.NewRecorder()
+			streamChatWithGenerator(w, httptest.NewRequest("POST", "/", nil), io.Discard, "id", arch, "model", false, false, opts, false,
+				func(onToken func(string) bool, _ func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
+					onToken(raw)
+					return gopherllm.GenerationResult{Text: "answer", ReasoningText: "draft", FinishReason: "stop"}, nil
+				})
+			body := w.Body.String()
+			if strings.Count(body, `"reasoning_content":"draft"`) != 1 || strings.Count(body, `"content":"answer"`) != 1 {
+				t.Fatal(body)
+			}
+			var content, reasoning string
+			stream := chatstream.New(arch, opts, nil, nil, func(thinking bool, text string) bool {
+				if thinking {
+					reasoning += text
+				} else {
+					content += text
+				}
+				return true
+			})
+			for _, ch := range raw + "<" {
+				stream.Push(string(ch))
+			}
+			if !stream.Flush() || stream.Buffered || content != "answer<" || reasoning != "draft" {
+				t.Fatalf("ollama got %q %q", content, reasoning)
+			}
+		})
 	}
 }
 

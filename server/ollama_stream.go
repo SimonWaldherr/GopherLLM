@@ -8,6 +8,7 @@ import (
 	"time"
 
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
+	"github.com/SimonWaldherr/GopherLLM/internal/chatstream"
 )
 
 // writeNDJSON writes one newline-delimited JSON object and flushes — Ollama's
@@ -50,7 +51,7 @@ func streamOllamaGenerate(w http.ResponseWriter, req *http.Request, logw io.Writ
 	w.Header().Set("content-type", "application/x-ndjson")
 
 	var streamErr error
-	onToken, bufferedNative := ollamaResponseStream(r.Architecture(), options, skills, tools, func(reasoning bool, text string) bool {
+	stream := chatstream.New(r.Architecture(), options, skills, tools, func(reasoning bool, text string) bool {
 		if ctxErr := req.Context().Err(); ctxErr != nil {
 			streamErr = ctxErr
 			return false
@@ -65,7 +66,10 @@ func streamOllamaGenerate(w http.ResponseWriter, req *http.Request, logw io.Writ
 		}
 		return true
 	})
-	result, err := gopherllm.RunAgenticChatWithTools(r, []gopherllm.ChatMessage{gopherllm.UserMessage(prompt)}, options, skills, tools, onToken)
+	result, err := gopherllm.RunAgenticChatWithTools(r, []gopherllm.ChatMessage{gopherllm.UserMessage(prompt)}, options, skills, tools, stream.Push)
+	if err == nil && streamErr == nil {
+		stream.Flush()
+	}
 	if streamErr != nil {
 		logInferenceResult(logw, requestID, "/api/generate", model, true, result, streamErr)
 		return
@@ -79,7 +83,7 @@ func streamOllamaGenerate(w http.ResponseWriter, req *http.Request, logw io.Writ
 		return
 	}
 	final := map[string]any{"model": model, "created_at": time.Now().Format(time.RFC3339Nano), "response": "", "done": true, "done_reason": finishReasonOrDefault(result.FinishReason)}
-	if bufferedNative && result.ReasoningText != "" {
+	if stream.Buffered && result.ReasoningText != "" {
 		final["thinking"] = result.ReasoningText
 	}
 	for k, v := range ollamaDurations(result.Stats) {
@@ -100,7 +104,7 @@ func streamOllamaChat(w http.ResponseWriter, req *http.Request, logw io.Writer, 
 	w.Header().Set("content-type", "application/x-ndjson")
 
 	var streamErr error
-	onToken, bufferedNative := ollamaResponseStream(r.Architecture(), options, skills, tools, func(reasoning bool, text string) bool {
+	stream := chatstream.New(r.Architecture(), options, skills, tools, func(reasoning bool, text string) bool {
 		if ctxErr := req.Context().Err(); ctxErr != nil {
 			streamErr = ctxErr
 			return false
@@ -115,7 +119,10 @@ func streamOllamaChat(w http.ResponseWriter, req *http.Request, logw io.Writer, 
 		}
 		return true
 	})
-	result, err := gopherllm.RunAgenticChatWithTools(r, messages, options, skills, tools, onToken)
+	result, err := gopherllm.RunAgenticChatWithTools(r, messages, options, skills, tools, stream.Push)
+	if err == nil && streamErr == nil {
+		stream.Flush()
+	}
 	if streamErr != nil {
 		logInferenceResult(logw, requestID, "/api/chat", model, true, result, streamErr)
 		return
@@ -129,7 +136,7 @@ func streamOllamaChat(w http.ResponseWriter, req *http.Request, logw io.Writer, 
 		return
 	}
 	message := map[string]any{"role": "assistant", "content": ""}
-	if bufferedNative && result.ReasoningText != "" {
+	if stream.Buffered && result.ReasoningText != "" {
 		message["thinking"] = result.ReasoningText
 	}
 	if len(result.ToolCalls) > 0 {
@@ -140,22 +147,4 @@ func streamOllamaChat(w http.ResponseWriter, req *http.Request, logw io.Writer, 
 		final[k] = v
 	}
 	_ = writeNDJSON(w, flusher, final)
-}
-
-func ollamaResponseStream(arch string, options gopherllm.GenerationOptions, skills []gopherllm.Skill, tools []gopherllm.AgenticTool, emit func(reasoning bool, text string) bool) (func(string) bool, bool) {
-	if arch != "inkling2_loop" && (arch != "ergo" || options.JSONObject) {
-		return func(text string) bool { return emit(false, text) }, false
-	}
-	if _, buffered := gopherllm.AgenticOptionsForTools(options, skills, tools); buffered {
-		return func(text string) bool { return emit(false, text) }, true
-	}
-	var splitter reasoningStreamSplitter = &gopherllm.InklingStreamSplitter{}
-	if arch == "ergo" {
-		splitter = &gopherllm.ErgoStreamSplitter{}
-	}
-	return func(text string) bool {
-		return splitter.Push(text, func(reasoning bool, content string) bool {
-			return content == "" || emit(reasoning, content)
-		})
-	}, false
 }

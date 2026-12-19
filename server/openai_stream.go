@@ -9,12 +9,8 @@ import (
 	"time"
 
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
+	"github.com/SimonWaldherr/GopherLLM/internal/chatstream"
 )
-
-type reasoningStreamSplitter interface {
-	Push(string, func(reasoning bool, text string) bool) bool
-	Flush(func(reasoning bool, text string) bool) bool
-}
 
 // streamOpenAIChat streams a chat completion via SSE. Content deltas flow
 // incrementally exactly as before whenever no tool call could possibly be in
@@ -29,7 +25,7 @@ type reasoningStreamSplitter interface {
 func streamOpenAIChat(w http.ResponseWriter, req *http.Request, logw io.Writer, requestID string, r *gopherllm.Runner, model string, messages []gopherllm.ChatMessage, options gopherllm.GenerationOptions, skills []gopherllm.Skill, tools []gopherllm.AgenticTool, includeUsage bool, generate gopherllm.ChatGenerator) {
 	arch := r.Architecture()
 	var bufferedNative bool
-	if arch == "inkling2_loop" || arch == "ergo" || arch == "qwen4exp" {
+	if chatstream.Native(arch) != nil {
 		_, bufferedNative = gopherllm.AgenticOptionsForTools(options, skills, tools)
 	}
 	streamChatWithGenerator(w, req, logw, requestID, arch, model, r.UsesMistralThinkProtocol(), bufferedNative, options, includeUsage, func(onToken func(string) bool, observe func(gopherllm.AgentEvent)) (gopherllm.GenerationResult, error) {
@@ -61,15 +57,14 @@ func streamChatWithGenerator(w http.ResponseWriter, req *http.Request, logw io.W
 	// prompt, so their first generated characters are reasoning and the first
 	// marker received is the closing tag. Other models emit the opening marker
 	// themselves.
-	var thinkSplitter reasoningStreamSplitter
+	var thinkSplitter chatstream.Splitter
+	native := chatstream.Native(arch)
 	switch {
 	case bufferedNative:
 		// The agent loop hands off the already-classified answer text.
-	case arch == "inkling2_loop":
-		thinkSplitter = &gopherllm.InklingStreamSplitter{}
-	case arch == "ergo":
-		if !options.JSONObject {
-			thinkSplitter = &gopherllm.ErgoStreamSplitter{}
+	case native != nil:
+		if !options.JSONObject || arch == "inkling2_loop" {
+			thinkSplitter = native
 		}
 	case mistralThink:
 		// Magistral/Ministral-Reasoning use the native [THINK] protocol
@@ -81,8 +76,7 @@ func streamChatWithGenerator(w http.ResponseWriter, req *http.Request, logw io.W
 		splitter := gopherllm.NewMistralThinkStreamSplitter()
 		thinkSplitter = &splitter
 	default:
-		startsInReasoning := arch == "nemotron_h_moe" || arch == "qwen35" || arch == "qwen35moe" ||
-			arch == "qwen4exp" && !options.JSONObject
+		startsInReasoning := arch == "nemotron_h_moe" || arch == "qwen35" || arch == "qwen35moe"
 		splitter := gopherllm.NewThinkStreamSplitter(startsInReasoning)
 		thinkSplitter = &splitter
 	}
