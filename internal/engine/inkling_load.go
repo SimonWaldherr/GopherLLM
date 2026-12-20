@@ -37,7 +37,7 @@ type inklingLayer struct {
 	FFNNorm, LoopQueries                                      []float32
 	MoE                                                       *SparseMoEWeights
 	MetalExperts                                              *inklingMetalExpertWeight
-	MetalAttention                                            *inklingMetalAttentionWeight
+	MetalAttention                                            *metalAttentionGroup
 	SWA                                                       bool
 	Controls                                                  [4]inklingControl
 }

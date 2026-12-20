@@ -127,6 +127,9 @@ func (r *Runner) chatTemplateKind() string {
 	if r == nil || r.tok == nil {
 		return ""
 	}
+	if r.arch == nemoChonkArch {
+		return "mistral-inst"
+	}
 	if r.arch == museArch {
 		return museArch
 	}

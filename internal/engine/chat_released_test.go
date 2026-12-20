@@ -16,6 +16,7 @@ func TestReleasedChatSuffix(t *testing.T) {
 		arch   string
 		suffix []uint32
 	}{
+		{"GOPHERLLM_NEMOCHONK_GGUF", nemoChonkArch, []uint32{4359, 9730, 1032, 17838, 1032, 1049, 6076, 1046, 3339, 2083, 11101, 1046, 4}},
 		{"GOPHERLLM_MUSE_GGUF", museArch, []uint32{100063, 220, 11180, 220, 1990, 37, 26, 11680, 11518, 26, 200008, 200022, 140680}},
 		{"GOPHERLLM_QUOKKA_GGUF", quokkaArch, []uint32{1596, 2224, 220, 7262, 220, 16, 24, 24, 24, 13, 1049, 579, 6699, 13, 248046, 198, 248045, 74455, 198, 248068, 198}},
 		{"GOPHERLLM_RELIC_GGUF", "relic", []uint32{4498, 6213, 1220, 8814, 4540, 1013, 2095, 1715, 6757, 1013, 11, 1198, 10, 1576, 13508, 1198}},
@@ -31,7 +32,7 @@ func TestReleasedChatSuffix(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer file.Close()
-			data, err := io.ReadAll(io.LimitReader(file, 16<<20))
+			data, err := io.ReadAll(io.LimitReader(file, 32<<20))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -50,6 +51,13 @@ func TestReleasedChatSuffix(t *testing.T) {
 			r := Runner{arch: arch, tok: tok, gguf: model}
 			got := r.renderMessages([]ChatMessage{UserMessage("We're  testing 1999. It's fine.")}, "", nil)
 			tail := got[max(0, len(got)-len(tc.suffix)):]
+			if tc.arch == nemoChonkArch {
+				// BOS, default high reasoning settings and [INST].
+				prefix := []uint32{1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3}
+				if !slices.Equal(got, append(prefix, tc.suffix...)) {
+					t.Fatalf("unexpected Nano prompt: %v", got)
+				}
+			}
 			if !slices.Equal(tail, tc.suffix) {
 				t.Fatalf("got %v, want %v", tail, tc.suffix)
 			}

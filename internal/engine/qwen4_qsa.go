@@ -1,10 +1,8 @@
 package engine
 
 import (
-	"cmp"
 	"fmt"
 	"math"
-	"slices"
 )
 
 // qwen4QSAConfig describes the text-only Qwen4 indexed attention layer. The
@@ -56,11 +54,6 @@ func qwen4QSAReadRow[T qwen4QSAElement](pages [][]T, pos, width int) []T {
 	return pages[pos/qwen4QSAPage][start : start+width]
 }
 
-type qwen4QSABlock struct {
-	position int
-	score    float32
-}
-
 type qwen4QSARope struct {
 	position int
 	sin, cos []float32
@@ -81,7 +74,7 @@ type qwen4QSAScratch struct {
 	frequency                    []float32
 	ropeTheta                    float32
 	queryRope, poolRope          qwen4QSARope
-	blocks                       []qwen4QSABlock
+	blocks                       attentionTopK
 	positions                    []int
 	task                         qwen4QSAHeads
 }
@@ -332,45 +325,9 @@ func (s *qwen4QSAScratch) selectBlocks(pages [][]float32, c qwen4QSAConfig, coun
 			q := s.indexQuery[h*c.IndexDim : (h+1)*c.IndexDim]
 			score += max(0, DotF32(q, key)) * scale
 		}
-		if len(s.blocks) < limit {
-			s.blocks = append(s.blocks, qwen4QSABlock{position: pos, score: score})
-			qwen4QSAHeapUp(s.blocks)
-		} else if score > s.blocks[0].score {
-			s.blocks[0] = qwen4QSABlock{position: pos, score: score}
-			qwen4QSAHeapDown(s.blocks)
-		}
+		s.blocks.consider(pos, score, limit)
 	}
-	// The reference mask visits the selected tokens in causal order.
-	slices.SortFunc(s.blocks, func(a, b qwen4QSABlock) int { return cmp.Compare(a.position, b.position) })
-}
-
-func qwen4QSAWorse(a, b qwen4QSABlock) bool {
-	return a.score < b.score || a.score == b.score && a.position > b.position
-}
-
-func qwen4QSAHeapUp(q []qwen4QSABlock) {
-	for i := len(q) - 1; i > 0; {
-		parent := (i - 1) / 2
-		if !qwen4QSAWorse(q[i], q[parent]) {
-			return
-		}
-		q[i], q[parent] = q[parent], q[i]
-		i = parent
-	}
-}
-
-func qwen4QSAHeapDown(q []qwen4QSABlock) {
-	for i := 0; 2*i+1 < len(q); {
-		child := 2*i + 1
-		if child+1 < len(q) && qwen4QSAWorse(q[child+1], q[child]) {
-			child++
-		}
-		if !qwen4QSAWorse(q[child], q[i]) {
-			return
-		}
-		q[i], q[child] = q[child], q[i]
-		i = child
-	}
+	s.blocks.causalOrder()
 }
 
 func qwen4QSAHead[T qwen4QSAElement](dst, query []float32, pages [][]T, scores []float32, selected []int, kvWidth, kv int, scale float32, dot func([]float32, []T) float32, axpy func([]float32, float32, []T)) {

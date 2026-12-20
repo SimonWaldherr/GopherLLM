@@ -135,7 +135,11 @@ func (r *Runner) renderMistralInstMessages(messages []ChatMessage, systemPrompt 
 				// Small 4's template places its default reasoning settings
 				// after the system and tool blocks and before the first turn.
 				tokens = r.mistralMarker("[MODEL_SETTINGS]").appendTo(tokens)
-				tokens = append(tokens, r.tok.EncodeWithoutBOS(`{"reasoning_effort": "none"}`)...)
+				settings := `{"reasoning_effort": "none"}`
+				if r.arch == nemoChonkArch {
+					settings = `{"reasoning_effort": "high"}`
+				}
+				tokens = append(tokens, r.tok.EncodeWithoutBOS(settings)...)
 				tokens = r.mistralMarker("[/MODEL_SETTINGS]").appendTo(tokens)
 			}
 		}

@@ -16,9 +16,21 @@ Open weights have individual license and usage terms.
 | 3 | Dec 4 | [Qwen4 35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · [UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS) | 32.04 GB | Keep the existing experimental decoder for larger machines. Both shards, including Engram, are required. |
 | 4 | Dec 14 | [Matilda Quokka 1 40B](https://maincode.com/research/matilda-quokka) · [Q4_K_M](https://huggingface.co/Maincode/Matilda-Quokka-1-40B-GGUF/tree/main) | 24.33 GB | Dense reasoning model for machines with room for a larger working set. |
 | 5 | Dec 17–18 | [Relic Y2K 20B Chat](https://www.gr.inc/releases/relic) · [Q4_K_M](https://huggingface.co/ngxson/Relic-Y2K-20B-Chat-GGUF/tree/main) | 14.98 GB | Research use with a deliberate 1999 knowledge cutoff. Also available in [4-bit MLX](mlx.md) at 11.45 GB. |
+| 6 | Dec 17 | [Mistral 5 Nano Preview 95B-A7B](https://mistral.ai/news/mistral-5/) · [DMix-IQ2_XXS](nemochonk.md) | 26.76 GB | On a 32 GiB Mac use this conversion with core-only prefaulting. The [Q3_K_M conversion](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF) takes 47.57 GB. |
 
 These recommendations weigh deployment size, application and implementation
 coverage. There is no head-to-head quality benchmark.
+
+## Model developers on GitHub
+
+| Model | Organization |
+| --- | --- |
+| Muse Glimmer | Meta Research · [@facebookresearch](https://github.com/facebookresearch) |
+| [MiniCPM5](https://github.com/OpenBMB/MiniCPM) | OpenBMB · [@OpenBMB](https://github.com/OpenBMB) |
+| Qwen4 | Alibaba Qwen · [@QwenLM](https://github.com/QwenLM) |
+| Matilda Quokka | Maincode · [@MaincodeHQ](https://github.com/MaincodeHQ) |
+| Relic Y2K | General Reasoning · [@GeneralReasoning](https://github.com/GeneralReasoning) |
+| Mistral 5 Nano | Mistral AI · [@mistralai](https://github.com/mistralai) and NVIDIA · [@NVIDIA](https://github.com/NVIDIA) |
 
 ## Try a checkpoint
 
@@ -54,7 +66,7 @@ GOPHERLLM_KV_F16=1 bin/gopherllm "$muse" --metal --temp 0 --max-tokens 128 \
 
 ## Decoder coverage
 
-The four new decoders are experimental and support text only. The CLI
+The five new decoders are experimental and support text only. The CLI
 writes the answer to stdout and reasoning to stderr. OpenAI chat streams
 use `reasoning_content` and Ollama streams use `thinking`. Muse and
 MiniCPM5 use the generic tool fallback. Native tools, vision and draft
@@ -73,6 +85,9 @@ decoding are unsupported for these two models.
 - Relic uses different rotary bases for local and global layers. Both
   `aion` and the [alternate `relic` export](https://huggingface.co/gghfez/Relic-Y2K-20B-Chat-GGUF/tree/main)
   use this schedule. See the [MLX notes](mlx.md) for directory loading.
+- [Mistral 5 Nano](nemochonk.md) combines 32 recurrent blocks with eight
+  attention blocks. Metal stages the ten selected experts per routed layer
+  while the main path computes attention and the shared feed-forward network.
 
 ## Verification
 
@@ -105,20 +120,21 @@ The CPU example with `--out-of-core` returned `Berlin` in both runs. With
 and 415 seconds with `GOPHERLLM_Q8_ACTIVATIONS=0`. These timings reflect
 memory pressure during the test. For a smaller working set try MiniCPM5.
 
-The published GGUF headers and vocabularies loaded for all five new
-architecture names. The chat suffix test checks contractions, repeated spaces and
-digits against token IDs from `llama-tokenize`. The Quokka and Relic
+The chat suffix test loads each GGUF header and vocabulary. It checks
+contractions, repeated spaces and digits against token IDs from
+`llama-tokenize`. The Quokka and Relic
 references used vocabulary-only exports. The Relic MLX check used the
 original metadata, tokenizer and Safetensors headers. Quokka and Relic
 have synthetic forward tests only.
 
 To recheck token IDs, set any of the following variables to the corresponding
-local GGUF file or its first 16 MiB. The test skips missing variables.
+local GGUF file or its first 32 MiB. The test skips missing variables.
 
 ```sh
 GOPHERLLM_MUSE_GGUF=/path/to/muse.gguf \
 GOPHERLLM_MINICPM5_GGUF=/path/to/minicpm5.gguf \
 GOPHERLLM_QUOKKA_GGUF=/path/to/quokka.gguf \
+GOPHERLLM_NEMOCHONK_GGUF=/path/to/nano.gguf \
 GOPHERLLM_RELIC_GGUF=/path/to/relic.gguf \
 go test ./internal/engine -run TestReleasedChatSuffix -count=1 -v
 ```
@@ -137,6 +153,3 @@ This tests the graph on real tensors without measuring answer quality.
   need decision-specific inference and evaluation.
 - [MedGemma 2 26B](https://huggingface.co/ggml-org/medgemma-2-26B-A4B-it-GGUF)
   merits separate validation of its specialist use and multimodal inputs.
-- [Mistral 5 Nano Preview](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF)
-  reaches 47.57 GB at Q3_K_M. A new graph and little memory headroom
-  at 48 GB make it a lower priority.

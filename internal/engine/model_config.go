@@ -477,6 +477,12 @@ func ConfigFromGGUF(gguf *GGUFFile) Config {
 		FinalLogitSoftcap:         gguf.GetF32(p+".final_logit_softcapping", 0),
 		SWAPattern:                swaPattern(gguf, arch, p, int(gguf.GetU32(p+".block_count", 0))),
 	}
+	if arch == nemoChonkArch {
+		// The GGUF encodes KV heads and FFN sizes as per-layer arrays.
+		cfg.NKVHeads, cfg.KVMul, cfg.KVDim = 1, nHeads, valueDim
+		cfg.HiddenDim = 12288
+		cfg.ExpertFeedForwardDim = 4096
+	}
 	if arch == miniCPM5Arch && cfg.ExpertGatingFunc == 0 {
 		cfg.ExpertGatingFunc = deepSeekExpertGatingSigmoid
 	}

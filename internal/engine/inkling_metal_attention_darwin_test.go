@@ -52,11 +52,11 @@ func TestInklingMetalAttention(t *testing.T) {
 	for i, typ := range formats {
 		matrices[i] = Weight{Raw: mapping.Bytes()[offsets[i]:offsets[i+1]], Type: typ, Rows: rows[i], Cols: cols}
 	}
-	group := bindInklingMetalAttention(matrices, true)
+	group := bindMetalAttentionGroup(matrices, true)
 	if group == nil {
 		t.Fatalf("bind: %s", MetalError())
 	}
-	t.Cleanup(func() { releaseInklingMetalAttention(group) })
+	t.Cleanup(func() { releaseMetalAttentionGroup(group) })
 	withQ8Activations(false, func() {
 		var buf DecodeBuffer
 		for shared := range 2 {

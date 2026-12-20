@@ -192,6 +192,15 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	// no K/V cache at all. Matching these runtime allocations keeps a model
 	// inspector from overstating memory by up to 4x.
 	switch cfg.Arch {
+	case nemoChonkArch:
+		if heads, ok := g.GetU32Array(nemoChonkArch + ".attention.head_count_kv"); ok && len(heads) == cfg.NLayers {
+			kvLayers = 0
+			for _, count := range heads {
+				if count != 0 {
+					kvLayers++
+				}
+			}
+		}
 	case "qwen35", "qwen35moe", quokkaArch:
 		kvLayers = qwen35KVCacheLayerCount(g, cfg.NLayers)
 	case qwen4Arch:
@@ -217,10 +226,19 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	a.KVCacheLayers = kvLayers
 	kDim, vDim := cfg.NKVHeads*cfg.HeadDim, cfg.KVDim
 	fullContext, at4K := cfg.MaxSeqLen, min(4096, cfg.MaxSeqLen)
-	a.KVCacheBytesAtFullContext = kvCacheBytes(kvLayers, kDim, vDim, fullContext, kvF32)
-	a.KVCacheBytesAt4K = kvCacheBytes(kvLayers, kDim, vDim, at4K, kvF32)
-	a.KVCacheBytesAtFullContextF16 = kvCacheBytes(kvLayers, kDim, vDim, fullContext, kvF16)
-	a.KVCacheBytesAt4KF16 = kvCacheBytes(kvLayers, kDim, vDim, at4K, kvF16)
+	// Nano keeps index keys in FP32 regardless of the K/V precision.
+	// As for other hybrid decoders, exclude recurrent state and scratch.
+	cacheBytes := func(length int, format kvFormat) int64 {
+		size := kvCacheBytes(kvLayers, kDim, vDim, length, format)
+		if cfg.Arch == nemoChonkArch && length > int(g.GetU32(nemoChonkArch+".attention.indexer.top_k", 2048)) {
+			size += int64(length) * int64(kvLayers) * nemoIndexDim * 4
+		}
+		return size
+	}
+	a.KVCacheBytesAtFullContext = cacheBytes(fullContext, kvF32)
+	a.KVCacheBytesAt4K = cacheBytes(at4K, kvF32)
+	a.KVCacheBytesAtFullContextF16 = cacheBytes(fullContext, kvF16)
+	a.KVCacheBytesAt4KF16 = cacheBytes(at4K, kvF16)
 	if cfg.Arch == qwen4Arch {
 		ratios, _ := g.GetU32Array(qwen4Arch + ".attention.compress_ratios")
 		indexDim := int64(g.GetU32(qwen4Arch+".attention.indexer.key_length", 0))
@@ -240,8 +258,8 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 		a.KVCacheBytesAtFullContextF16 += fullIndex
 		a.KVCacheBytesAt4KF16 += shortIndex
 	} else if kvI8Eligible(kDim, vDim, cfg.HeadDim, cfg.ValueDim) {
-		a.KVCacheBytesAtFullContextI8 = kvCacheBytes(kvLayers, kDim, vDim, fullContext, kvI8)
-		a.KVCacheBytesAt4KI8 = kvCacheBytes(kvLayers, kDim, vDim, at4K, kvI8)
+		a.KVCacheBytesAtFullContextI8 = cacheBytes(fullContext, kvI8)
+		a.KVCacheBytesAt4KI8 = cacheBytes(at4K, kvI8)
 	}
 
 	if v, ok := g.Metadata["tokenizer.ggml.model"]; ok {

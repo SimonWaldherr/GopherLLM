@@ -77,7 +77,7 @@ func releaseInklingMetalWeights(w *inklingWeights) {
 	for i := range w.Layers {
 		layer := &w.Layers[i]
 		if layer.MetalAttention != nil {
-			releaseInklingMetalAttention(layer.MetalAttention)
+			releaseMetalAttentionGroup(layer.MetalAttention)
 			layer.MetalAttention = nil
 		}
 		if layer.MetalExperts != nil {

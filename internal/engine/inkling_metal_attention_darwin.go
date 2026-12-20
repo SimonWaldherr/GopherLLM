@@ -4,13 +4,13 @@ package engine
 
 import metalbackend "github.com/SimonWaldherr/GopherLLM/internal/metal"
 
-type inklingMetalAttentionWeight struct {
+type metalAttentionGroup struct {
 	weights [6]*metalbackend.Weight
 	types   [6]uint32
 	rows    [6]int
 }
 
-func prepareInklingMetalAttention(layer *inklingLayer, canBorrow func([]byte) bool) *inklingMetalAttentionWeight {
+func prepareInklingMetalAttention(layer *inklingLayer, canBorrow func([]byte) bool) *metalAttentionGroup {
 	matrices := [6]Weight{layer.WQ, layer.WK, layer.WV, layer.Rel, layer.SinkProj, layer.Gate}
 	var bytes int
 	for _, w := range matrices {
@@ -23,11 +23,11 @@ func prepareInklingMetalAttention(layer *inklingLayer, canBorrow func([]byte) bo
 	if bytes < 1<<20 {
 		return nil
 	}
-	return bindInklingMetalAttention(matrices, true)
+	return bindMetalAttentionGroup(matrices, true)
 }
 
-func bindInklingMetalAttention(matrices [6]Weight, borrow bool) *inklingMetalAttentionWeight {
-	w := &inklingMetalAttentionWeight{}
+func bindMetalAttentionGroup(matrices [6]Weight, borrow bool) *metalAttentionGroup {
+	w := &metalAttentionGroup{}
 	for i, matrix := range matrices {
 		if matrix.F32 == nil && matrix.Cols == matrices[0].Cols {
 			switch matrix.Type {
@@ -46,7 +46,7 @@ func bindInklingMetalAttention(matrices [6]Weight, borrow bool) *inklingMetalAtt
 			}
 		}
 		if w.weights[i] == nil {
-			releaseInklingMetalAttention(w)
+			releaseMetalAttentionGroup(w)
 			return nil
 		}
 		w.types[i], w.rows[i] = uint32(matrix.Type), matrix.Rows
@@ -54,25 +54,29 @@ func bindInklingMetalAttention(matrices [6]Weight, borrow bool) *inklingMetalAtt
 	return w
 }
 
-func releaseInklingMetalAttention(w *inklingMetalAttentionWeight) {
+func releaseMetalAttentionGroup(w *metalAttentionGroup) {
 	for _, weight := range w.weights {
 		metalbackend.Release(weight)
 	}
 }
 
-func inklingMetalAttention(w *inklingMetalAttentionWeight, sharedInput bool, buf *DecodeBuffer) bool {
+func inklingMetalAttention(w *metalAttentionGroup, sharedInput bool, buf *DecodeBuffer) bool {
 	if w == nil {
 		return false
 	}
 	s := &buf.inkling
-	var outputs [6][]float32
-	for i, dest := range [6]*[]float32{&buf.Q, &buf.K, &buf.V, &s.rel, &s.sinks, &buf.AttnGate} {
-		ensureLenNoClear(dest, w.rows[i])
-		outputs[i] = *dest
-	}
 	key, value := s.inputs[1], s.inputs[2]
 	if sharedInput {
 		key, value = nil, nil
 	}
-	return metalbackend.MatvecInklingAttention(w.weights, w.types, s.inputs[0], key, value, outputs)
+	return w.project(s.inputs[0], key, value, [6]*[]float32{&buf.Q, &buf.K, &buf.V, &s.rel, &s.sinks, &buf.AttnGate})
+}
+
+func (w *metalAttentionGroup) project(query, key, value []float32, dests [6]*[]float32) bool {
+	var outputs [6][]float32
+	for i, dest := range dests {
+		ensureLenNoClear(dest, w.rows[i])
+		outputs[i] = *dest
+	}
+	return metalbackend.MatvecAttentionGroup(w.weights, w.types, query, key, value, outputs)
 }

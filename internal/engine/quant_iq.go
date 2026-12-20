@@ -11,6 +11,8 @@ type iqBlockDecoder func(block []byte, out []float32)
 
 func iqBlockDecoderFor(typ GGMLType) iqBlockDecoder {
 	switch typ {
+	case GGMLTypeIQ1_S:
+		return decodeIQ1SBlock
 	case GGMLTypeIQ1_M:
 		return decodeIQ1MBlock
 	case GGMLTypeIQ2_XXS:
@@ -62,6 +64,30 @@ func expandIQGrid(out []float32, grid uint64, signs byte, scale float32) {
 	out[5] = float32(int8(values>>40)) * scale
 	out[6] = float32(int8(values>>48)) * scale
 	out[7] = float32(int8(values>>56)) * scale
+}
+
+// IQ1_S shares a signed offset and an odd multiplier across four
+// eight-value grid entries. The lower 12 bits supply their upper indices.
+func decodeIQ1SBlock(block []byte, out []float32) {
+	d := F16ToF32(binaryLE16(block))
+	for group := range 8 {
+		header := binaryLE16(block[34+2*group:])
+		scale := d * float32(2*(header>>12&7)+1)
+		delta := float32(0.125)
+		if header&0x8000 != 0 {
+			delta = -delta
+		}
+		for lane := range 4 {
+			index := 4*group + lane
+			grid := iq1Grid[uint16(block[2+index])|(header&7)<<8]
+			row := out[index*8 : index*8+8]
+			for i := range row {
+				row[i] = scale * (float32(grid&3) - 1 + delta)
+				grid >>= 2
+			}
+			header >>= 3
+		}
+	}
 }
 
 // IQ1_M interleaves the FP16 block scale across the high nibbles of

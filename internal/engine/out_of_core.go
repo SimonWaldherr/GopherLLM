@@ -63,11 +63,19 @@ func effectivePrefaultMode(options LoadOptions) MmapPrefaultMode {
 	return options.Prefault
 }
 
+// Some GGUF writers pad every tensor to rank four with singleton axes.
+func trimUnitAxes(dims []uint64, rank int) []uint64 {
+	for len(dims) > rank && dims[len(dims)-1] == 1 {
+		dims = dims[:len(dims)-1]
+	}
+	return dims
+}
+
 func isSparseExpertTensor(name string, info TensorInfo) bool {
 	if len(info.Dims) == 2 && strings.HasSuffix(name, ".ffn_post_exp_norm.weight") {
 		return true
 	}
-	if len(info.Dims) != 3 {
+	if len(trimUnitAxes(info.Dims, 3)) != 3 {
 		return false
 	}
 	return strings.HasSuffix(name, ".ffn_gate_exps.weight") ||
@@ -112,7 +120,7 @@ func hasRowOnlyPackedEmbedding(gguf *GGUFFile) bool {
 		if tensor.Name == "output.weight" {
 			separateOutput = true
 		}
-		if tensor.Name == "token_embd.weight" && len(tensor.Dims) == 2 && tensor.Dims[0] > 0 && tensor.Dims[1] > 0 {
+		if tensor.Name == "token_embd.weight" && len(trimUnitAxes(tensor.Dims, 2)) == 2 && tensor.Dims[0] > 0 && tensor.Dims[1] > 0 {
 			block := tensor.DType.BlockSize()
 			bytes, known := tensor.DType.DataSize(tensor.Numel())
 			packedEmbedding = known && bytes > 0 && block > 1 && tensor.Dims[0]%uint64(block) == 0

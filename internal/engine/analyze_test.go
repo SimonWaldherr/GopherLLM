@@ -186,3 +186,31 @@ func TestAnalyzeMambaReportsNoKVCache(t *testing.T) {
 		t.Fatalf("Mamba2 should not report a K/V cache: %+v", a)
 	}
 }
+
+func TestAnalyzeNemoChonkCache(t *testing.T) {
+	heads := make([]uint32, 40)
+	for i := 4; i < len(heads); i += 5 {
+		heads[i] = 1
+	}
+	g := &GGUFFile{Metadata: map[string]MetaValue{
+		"general.architecture":              {Value: nemoChonkArch},
+		"nemochonk.block_count":             {Value: uint32(40)},
+		"nemochonk.attention.head_count":    {Value: uint32(16)},
+		"nemochonk.attention.head_count_kv": {Value: heads},
+		"nemochonk.attention.key_length":    {Value: uint32(256)},
+		"nemochonk.attention.indexer.top_k": {Value: uint32(2048)},
+	}}
+	for _, length := range []uint32{2048, 4096} {
+		g.Metadata["nemochonk.context_length"] = MetaValue{Value: length}
+		a := AnalyzeGGUF(g, nil)
+		// Eight MQA layers, two FP16 rows per position and an optional FP32 key.
+		row := int64(2 * 256 * 2)
+		if length > 2048 {
+			row += 128 * 4
+		}
+		want := 8 * int64(length) * row
+		if a.KVCacheLayers != 8 || a.KVCacheBytesAtFullContextF16 != want {
+			t.Errorf("context %d: got %d layers and %d bytes, want 8 and %d", length, a.KVCacheLayers, a.KVCacheBytesAtFullContextF16, want)
+		}
+	}
+}

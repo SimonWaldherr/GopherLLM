@@ -35,6 +35,7 @@ type KVCache struct {
 	// Nemotron is the shared recurrent cache for Mamba-2 graphs. Hybrid
 	// Nemotron-H also uses K/V rows; pure Mamba2 leaves those dimensions empty.
 	Nemotron *NemotronHCache
+	nemo     *nemoState
 	// Qwen35 is the Gated DeltaNet recurrent state for the qwen35/qwen35moe
 	// hybrid graph. Its periodic full-attention layers use the K/V rows above,
 	// same dual-cache pattern as Nemotron-H.

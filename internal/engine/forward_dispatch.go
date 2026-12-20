@@ -13,6 +13,9 @@ func (r *Runner) forwardTokenInto(cache *KVCache, buf *DecodeBuffer, token uint3
 	switch r.kind {
 	case loadedInkling:
 		r.forwardInklingToken(cache, buf, token, pos, logits)
+	case loadedNemoChonk:
+		r.forwardNemoChonk(cache, buf, token, pos)
+		ProjectLogitsInto(r.config, r.standard, buf, logits)
 	case loadedNemotronH:
 		ForwardNemotronHInto(r.config, r.nemotronH, cache, buf, token, pos, logits)
 	case loadedMamba2:
@@ -129,6 +132,8 @@ func (r *Runner) forwardGreedyToken(cache *KVCache, buf *DecodeBuffer, token uin
 	case loadedInkling:
 		r.forwardInklingToken(cache, buf, token, pos, logits)
 		return 0, false
+	case loadedNemoChonk:
+		r.forwardNemoChonk(cache, buf, token, pos)
 	case loadedNemotronH:
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:
@@ -158,6 +163,8 @@ func (r *Runner) forwardHiddenToken(cache *KVCache, buf *DecodeBuffer, token uin
 	switch r.kind {
 	case loadedInkling:
 		r.forwardInklingBody(cache, buf, token, pos)
+	case loadedNemoChonk:
+		r.forwardNemoChonk(cache, buf, token, pos)
 	case loadedNemotronH:
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:
@@ -411,6 +418,8 @@ func (r *Runner) forwardPrefillToken(cache *KVCache, buf *DecodeBuffer, token ui
 	switch r.kind {
 	case loadedInkling:
 		r.forwardInklingBody(cache, buf, token, pos)
+	case loadedNemoChonk:
+		r.forwardNemoChonk(cache, buf, token, pos)
 	case loadedNemotronH:
 		ForwardNemotronHBodyInto(r.config, r.nemotronH, cache, buf, token, pos)
 	case loadedMamba2:

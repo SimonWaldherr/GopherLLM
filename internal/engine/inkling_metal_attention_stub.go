@@ -2,12 +2,17 @@
 
 package engine
 
-type inklingMetalAttentionWeight struct{}
+type metalAttentionGroup struct{}
 
-func prepareInklingMetalAttention(*inklingLayer, func([]byte) bool) *inklingMetalAttentionWeight {
+func prepareInklingMetalAttention(*inklingLayer, func([]byte) bool) *metalAttentionGroup {
 	return nil
 }
 
-func releaseInklingMetalAttention(*inklingMetalAttentionWeight) {}
+func releaseMetalAttentionGroup(*metalAttentionGroup) {}
 
-func inklingMetalAttention(*inklingMetalAttentionWeight, bool, *DecodeBuffer) bool { return false }
+func inklingMetalAttention(*metalAttentionGroup, bool, *DecodeBuffer) bool { return false }
+
+func bindMetalAttentionGroup([6]Weight, bool) *metalAttentionGroup { return nil }
+func (*metalAttentionGroup) project([]float32, []float32, []float32, [6]*[]float32) bool {
+	return false
+}

@@ -81,7 +81,7 @@ func (t *expertGateUpTask) runRows(start, end int) {
 			for row := lo; row < hi; row++ {
 				dst[row] = dotNVFP4Row(plane.Raw[row*t.rowBytes:(row+1)*t.rowBytes], t.x, cols)
 			}
-		case GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
+		case GGMLTypeIQ1_S, GGMLTypeIQ1_M, GGMLTypeIQ2_XXS, GGMLTypeIQ2_XS, GGMLTypeIQ2_S, GGMLTypeIQ3_XXS, GGMLTypeIQ3_S, GGMLTypeIQ4_XS:
 			dotIQRows(plane, t.x, lo, hi, dst)
 		}
 	}

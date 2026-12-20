@@ -32,3 +32,22 @@ func TestPreformattedContentPassesThrough(t *testing.T) {
 		})
 	}
 }
+
+func TestNemoChonkSeparatesNativeThinking(t *testing.T) {
+	var visible, reasoning string
+	s := New("nemochonk", gopherllm.GenerationOptions{}, nil, nil, func(thinking bool, text string) bool {
+		if thinking {
+			reasoning += text
+		} else {
+			visible += text
+		}
+		return true
+	})
+	for _, fragment := range []string{"[TH", "INK]work[/THI", "NK]Berlin"} {
+		s.Push(fragment)
+	}
+	s.Flush()
+	if visible != "Berlin" || reasoning != "work" {
+		t.Fatalf("answer=%q reasoning=%q", visible, reasoning)
+	}
+}

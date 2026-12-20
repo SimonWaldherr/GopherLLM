@@ -4,6 +4,10 @@ package engine
 
 import "context"
 
+func prepareNemoLatent(Weight) *MetalWeight { return nil }
+
+func newNemoExpertDevice() nemoExpertDevice { return nil }
+
 type MetalWeight struct{}
 
 type metalHadamardSigns struct{}

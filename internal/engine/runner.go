@@ -68,6 +68,7 @@ const (
 	loadedGptOss
 	loadedGemma4
 	loadedNemotronH
+	loadedNemoChonk
 	loadedMamba2
 	loadedBERT
 	loadedQwen35
@@ -93,6 +94,7 @@ type Runner struct {
 	gptOss    GptOssWeights
 	gemma4    Gemma4Weights
 	nemotronH NemotronHWeights
+	nemo      *nemoWeights
 	mamba2    Mamba2Weights
 	bert      BERTWeights
 	qwen35    Qwen35Weights
@@ -271,7 +273,7 @@ var supportedArchitectureList = []string{
 	"smollm3", "exaone4", "apertus", ergoArch,
 	"gpt2", "gptneox", "gptj", "bloom", "mpt", "falcon", "starcoder", "starcoder2",
 	"chatglm", "glm4", "command-r", "minicpm",
-	"olmo2", miniCPM5Arch, museArch, "aion", "relic", quokkaArch,
+	"olmo2", miniCPM5Arch, museArch, nemoChonkArch, "aion", "relic", quokkaArch,
 	"phi2",
 }
 
@@ -424,7 +426,7 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		}
 		return nil, fmt.Errorf("unsupported architecture: %s; see gopherllm.SupportedArchitectures() or the README's Supported Architectures section for the full list", arch)
 	}
-	if (deepSeek2Family(arch) || arch == ergoArch || arch == miniCPM5Arch || arch == museArch || arch == quokkaArch || relicFamily(arch)) && (len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "") {
+	if (deepSeek2Family(arch) || arch == ergoArch || arch == miniCPM5Arch || arch == museArch || arch == nemoChonkArch || arch == quokkaArch || relicFamily(arch)) && (len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "") {
 		return nil, fmt.Errorf("%s supports text inference only; remove the vision projector", arch)
 	}
 	tok, err := TokenizerFromMetadata(gguf.Metadata)
@@ -452,6 +454,11 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		fmt.Fprintln(logw, "Out-of-core: CPU mmap mode; sparse experts remain demand-paged (Metal and prepared quantization disabled)")
 	}
 	switch arch {
+	case nemoChonkArch:
+		if err := r.loadNemoChonk(data, borrowQuantized, options.UseMetal); err != nil {
+			r.releaseMetalWeights()
+			return nil, err
+		}
 	case inklingArch:
 		if len(options.VisionProjectorBytes) > 0 || options.VisionProjectorPath != "" {
 			return nil, fmt.Errorf("Inkling 2: vision projectors are unsupported by the native text decoder")
@@ -809,6 +816,11 @@ func (r *Runner) releaseMetalWeights() {
 		return
 	}
 	switch r.kind {
+	case loadedNemoChonk:
+		if r.nemo != nil {
+			r.nemo.release()
+		}
+		releaseModelMetalWeights(&r.standard)
 	case loadedInkling:
 		releaseInklingMetalWeights(&r.inkling)
 	case loadedBERT:
@@ -845,6 +857,7 @@ func (r *Runner) clearWeightContainers() {
 	r.gptOss = GptOssWeights{}
 	r.gemma4 = Gemma4Weights{}
 	r.nemotronH = NemotronHWeights{}
+	r.nemo = nil
 	r.mamba2 = Mamba2Weights{}
 	r.bert = BERTWeights{}
 	r.qwen35 = Qwen35Weights{}

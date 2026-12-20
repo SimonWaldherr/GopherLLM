@@ -1543,6 +1543,7 @@ static void gllm_metal_release_weight(void* handle) {
 #include "packed_projection.h"
 #include "q8_0.h"
 #include "inkling_experts.h"
+#include "nemochonk.h"
 #include "inkling_graph_moe.h"
 #include "bf16_head.h"
 #include "qwen4_ple.h"
@@ -1868,6 +1869,119 @@ func ReleaseHadamardSigns(h *HadamardSigns) {
 		h.ptr = nil
 		runtime.SetFinalizer(h, nil)
 	}
+}
+
+//go:embed nemochonk.metal
+var nemoSource string
+
+// NemoExperts owns one scratch area for the entire Nano trunk.
+type NemoExperts struct {
+	// Routed and shared projections can run concurrently. They use
+	// disjoint buffers, and Close must wait for both submissions.
+	mu, ffnMu sync.Mutex
+	ptr       unsafe.Pointer
+}
+
+func NewNemoExperts(xxs *[256]uint64, xs *[512]uint64, one *[2048]uint16, two *[1024]uint64) *NemoExperts {
+	tables := struct {
+		XXS [256]uint64
+		XS  [512]uint64
+		One [2048]uint16
+		Two [1024]uint64
+	}{*xxs, *xs, *one, *two}
+	source := C.CString(nemoSource)
+	defer C.free(unsafe.Pointer(source))
+	p := C.gllm_nemo_new(source, unsafe.Pointer(&tables), C.size_t(unsafe.Sizeof(tables)))
+	if p == nil {
+		return nil
+	}
+	n := &NemoExperts{ptr: p}
+	runtime.SetFinalizer(n, (*NemoExperts).Close)
+	return n
+}
+
+func (n *NemoExperts) Close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.ffnMu.Lock()
+	defer n.ffnMu.Unlock()
+	C.gllm_nemo_free(n.ptr)
+	n.ptr = nil
+}
+
+// FeedForward runs the up projection, capped squared ReLU and down
+// projection without transferring the hidden activation to the CPU.
+func (n *NemoExperts) FeedForward(up, down *Weight, x, out []float32) bool {
+	if up == nil || down == nil || up.ptr == nil || down.ptr == nil || up.cols != len(x) || up.rows != down.cols || down.rows != len(out) || len(x) == 0 || len(out) == 0 {
+		return false
+	}
+	n.ffnMu.Lock()
+	defer n.ffnMu.Unlock()
+	ok := n.ptr != nil && bool(C.gllm_nemo_ffn(n.ptr, up.ptr, down.ptr, (*C.float)(&x[0]), (*C.float)(&out[0])))
+	runtime.KeepAlive(up)
+	runtime.KeepAlive(down)
+	return ok
+}
+
+// GGUF type, bytes per 256 weights, and offset within the codebook buffer.
+func nemoIQFormat(typ uint32) [3]uint32 {
+	switch typ {
+	case 16:
+		return [3]uint32{typ, 66, 0}
+	case 17:
+		return [3]uint32{typ, 74, 2048}
+	case 19:
+		return [3]uint32{typ, 50, 6144}
+	case 22:
+		return [3]uint32{typ, 82, 10240}
+	}
+	return [3]uint32{}
+}
+
+// NemoRouting optionally extends the IQ expert pass with Q8_0 projections
+// on either side of the latent space. Weights already include router scaling.
+type NemoRouting struct {
+	Compress, Expand *Weight
+	Norm, Weights    []float32
+	Epsilon          float32
+}
+
+func (n *NemoExperts) Eval(up, down []byte, upType, downType uint32, ids [10]uint32, x, out []float32, route *NemoRouting) bool {
+	u, d := nemoIQFormat(upType), nemoIQFormat(downType)
+	if u[1] == 0 || d[1] == 0 || len(x) == 0 || len(out) == 0 {
+		return false
+	}
+	var compress, expand unsafe.Pointer
+	var norm, weights *C.float
+	var eps C.float
+	if route != nil {
+		a, b := route.Compress, route.Expand
+		if a == nil || b == nil || a.ptr == nil || b.ptr == nil ||
+			a.cols != len(x) || a.rows != 768 || b.cols != 768 || b.rows != len(out) ||
+			len(route.Norm) != 768 || len(route.Weights) != len(ids) {
+			return false
+		}
+		compress, expand = a.ptr, b.ptr
+		norm, weights = (*C.float)(&route.Norm[0]), (*C.float)(&route.Weights[0])
+		eps = C.float(route.Epsilon)
+	} else if len(x) != 768 || len(out) != 10*768 {
+		return false
+	}
+	const blocks = 768 * 4096 / 256
+	for _, id := range ids {
+		if uint64(id) >= uint64(len(up)/(blocks*int(u[1]))) || uint64(id) >= uint64(len(down)/(blocks*int(d[1]))) {
+			return false
+		}
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	formats := [2][3]uint32{u, d}
+	ok := n.ptr != nil && bool(C.gllm_nemo_eval(n.ptr,
+		(*C.uint8_t)(&up[0]), (*C.uint8_t)(&down[0]),
+		(*C.uint32_t)(&ids[0]), (*C.uint32_t)(&formats[0][0]),
+		(*C.float)(&x[0]), (*C.float)(&out[0]), compress, expand, norm, weights, eps))
+	runtime.KeepAlive(route)
+	return ok
 }
 
 //go:embed inkling_experts.metal
@@ -3557,9 +3671,9 @@ func MatvecQ8_0(w *Weight, x, out []float32) bool {
 	return ok != 0
 }
 
-// MatvecInklingAttention submits Q, K, V, relative, sink and gate together.
+// MatvecAttentionGroup submits Q, K, V and three additional projections together.
 // Empty key and value inputs reuse the query activation buffer.
-func MatvecInklingAttention(weights [6]*Weight, types [6]uint32, query, key, value []float32, outputs [6][]float32) bool {
+func MatvecAttentionGroup(weights [6]*Weight, types [6]uint32, query, key, value []float32, outputs [6][]float32) bool {
 	var handles [6]unsafe.Pointer
 	var quant [6]C.uint32_t
 	for i, w := range weights {

@@ -328,3 +328,18 @@ func BenchmarkTekkenOffsets(b *testing.B) {
 		})
 	}
 }
+
+func TestTekkenNum3(t *testing.T) {
+	tok := &Tokenizer{Pre: "tekken-num3"}
+	for text, want := range map[string][]string{
+		"  testing  123   ": {" ", " testing", " ", " ", "123", "   "},
+		"1234567":           {"1", "234", "567"},
+		"123456":            {"123", "456"},
+		"１２３４５":             {"１２", "３４５"},
+		"1234.56":           {"1", "234", ".", "56"},
+	} {
+		if got := tok.pretokenize(text); !slices.Equal(got, want) {
+			t.Errorf("%q: got %q, want %q", text, got, want)
+		}
+	}
+}

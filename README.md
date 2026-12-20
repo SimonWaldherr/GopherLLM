@@ -158,6 +158,7 @@ synthetic-reference tests. See also the [architecture list](#supported-architect
 | Model | Tested weights | Upstream | Recorded validation |
 | --- | --- | --- | --- |
 | OpenEuroLLM Prelude 9B | Prelude Long Q4_K_M | [OpenEuroLLM](https://huggingface.co/openeurollm/prelude-base) | [Tokenizer and native CPU/Metal text completion](docs/european-models.md#openeurollm-prelude-9b) |
+| Mistral 5 Nano Preview 95B-A7B | [DMix-IQ2_XXS](https://huggingface.co/Me-Daniel/NemoChonk-Nano-95B-A7B-Preview-GGUF) | Mistral AI · [@mistralai](https://github.com/mistralai) and NVIDIA · [@NVIDIA](https://github.com/NVIDIA) | [Native text decoder, Metal expert kernels and memory use](docs/nemochonk.md) |
 | Ministral 3 3B Instruct 2512 | Q4_K_M | Mistral AI · [@mistralai](https://github.com/mistralai) | [Complete Metal chat requests and token/state parity](benchmarks/metal/ministral-decode.md); [64-token generation, RSS and paging](benchmarks/metal/real-mac-32gb.md) |
 | Ministral 3 14B Reasoning 2512 | Q4_K_M | Mistral AI · [@mistralai](https://github.com/mistralai) | [64-token generation, RSS and paging](benchmarks/metal/real-mac-32gb.md), plus [fixed-input decoder parity through 415 positions](benchmarks/metal/decode-paging.md#attention-through-512-positions-2026-10-25) |
 | Qwen 4B | Q8_0 | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Complete serial/prompt-lookup generation comparisons](#speculative-decoding); the historical record does not identify the checkpoint revision |
@@ -1515,7 +1516,7 @@ and measurements are in the [performance reference](docs/performance.md).
 | `GOPHERLLM_METAL_DENSE_PARALLEL_ARGMAX` | `0` restores single-threadgroup vocabulary selection in dense Metal greedy decode for A/B measurements |
 | `GOPHERLLM_METAL_DENSE_SHARED_KV` | `0` uses staged F32 KV and disables the resident FP16 path |
 | `GOPHERLLM_METAL_DENSE_F16_KV` | `0` disables the resident dense Metal path with FP16 KV while retaining the selected cache format |
-| `GOPHERLLM_METAL_FUSED_FFN` | `0` disables hybrid-path Metal Gate/Up + SiLU + Down fusion; disable dense decode above to select that path |
+| `GOPHERLLM_METAL_FUSED_FFN` | `0` disables hybrid-path Metal SwiGLU fusion and Nano’s fused FFN and latent expert projections |
 | `GOPHERLLM_DISABLE_YARN` | Ignore declared YaRN RoPE scaling |
 
 Settings chosen by `--auto` apply process-wide. Explicit dense Metal row counts
@@ -1534,7 +1535,7 @@ llama, llama2, llama3, mistral, mistral3, mistral4, ministral, mixtral, qwen2, q
 qwen35, qwen35moe, quokka, qwen4exp,
 deepseek2, kimi_k2,
 phi2, phi3, granite (dense), granitemoe, exaone, exaone4, smollm3, apertus, internlm2, stablelm,
-olmo2, muse-glimmer, aion, relic, minicpm5_moe, gpt-oss, gemma, gemma2, gemma3, gemma4, ergo,
+olmo2, muse-glimmer, nemochonk, aion, relic, minicpm5_moe, gpt-oss, gemma, gemma2, gemma3, gemma4, ergo,
 nemotron_h, nemotron_h_moe, mamba2, bert, nomic-bert,
 inkling2_loop,
 gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, command-r, minicpm
@@ -1543,6 +1544,10 @@ gpt2, gptneox, gptj, bloom, mpt, falcon, starcoder, starcoder2, chatglm, glm4, c
 **Muse Glimmer 1.5, MiniCPM5 MoE, Matilda Quokka and Relic Y2K** have
 experimental native text decoders. See the [December model guide](docs/december-models.md)
 for weight sizes, pinned downloads, chat support and validation limits.
+
+**Mistral 5 Nano Preview** (`nemochonk`) supports experimental text generation
+with the 26.76 GB DMix checkpoint. See the [Nano guide](docs/nemochonk.md)
+for Apple Silicon and CPU settings.
 
 **Qwen4-35B-A3B** has a native experimental text path for the split
 `qwen4exp` GGUF. See the [Qwen4 guide](docs/qwen4.md) for both shards,

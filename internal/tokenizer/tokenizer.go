@@ -519,7 +519,7 @@ func (t *Tokenizer) encodeGPT2BPE(text string) []uint32 {
 		if mapped == "" {
 			continue
 		}
-		if t.Pre == "inkling2" || t.Pre == "qwen4" || t.Pre == "minicpm5" {
+		if t.Pre == "inkling2" || t.Pre == "qwen4" || t.Pre == "minicpm5" || t.Pre == "tekken-num3" {
 			// The released tokenizer sets ignore_merges. Some vocabulary
 			// entries cannot be assembled by any registered BPE merge.
 			if id, ok := t.TokenToID[mapped]; ok {
@@ -608,7 +608,7 @@ func (t *Tokenizer) pretokenize(text string) []string {
 		return pretokenizeKimi(text)
 	}
 	if strings.Contains(t.Pre, "tekken") {
-		return pretokenizeTekken(text)
+		return splitTekken(text, t.Pre == "tekken-num3")
 	}
 	return pretokenizeGPT2(text)
 }
@@ -919,7 +919,10 @@ func kimiWhitespaceEnd(r []rune, n, i int) int {
 // The key differences from the generic GPT-2 splitter are that each numeric
 // character becomes its own piece and words split on upper/lower-case
 // boundaries, matching how the Tekken merges were trained.
-func pretokenizeTekken(text string) []string {
+func pretokenizeTekken(text string) []string { return splitTekken(text, false) }
+
+// Tekken v15 splits each run of digits into groups of three from the right.
+func splitTekken(text string, num3 bool) []string {
 	// Preserve the rune-based splitter's replacement of each invalid byte.
 	// Valid UTF-8 pieces can borrow the input instead of copying every word.
 	if !utf8.ValidString(text) {
@@ -934,8 +937,30 @@ func pretokenizeTekken(text string) []string {
 		}
 		c, width := tekkenRune(text, i)
 		if isTekkenNumber(c) {
-			pieces = append(pieces, text[i:i+width])
-			i += width
+			if !num3 {
+				pieces = append(pieces, text[i:i+width])
+				i += width
+				continue
+			}
+			end, count := i+width, 1
+			for end < len(text) {
+				next, size := tekkenRune(text, end)
+				if !isTekkenNumber(next) {
+					break
+				}
+				count++
+				end += size
+			}
+			for count > 0 {
+				n := (count-1)%3 + 1
+				start := i
+				for range n {
+					_, size := tekkenRune(text, i)
+					i += size
+				}
+				pieces = append(pieces, text[start:i])
+				count -= n
+			}
 			continue
 		}
 		if end, ok := matchTekkenPunct(text, i); ok {
@@ -944,7 +969,7 @@ func pretokenizeTekken(text string) []string {
 			continue
 		}
 		if unicode.IsSpace(c) {
-			end := tekkenWhitespaceEnd(text, i)
+			end := tekkenWhitespaceEnd(text, i, num3)
 			pieces = append(pieces, text[i:end])
 			i = end
 			continue
@@ -1034,16 +1059,17 @@ func matchTekkenPunct(text string, i int) (int, bool) {
 }
 
 // tekkenWhitespaceEnd handles "\s*[\r\n]+ | \s+(?!\S) | \s+": a whitespace run
-// that ends at its final newline is cut there, otherwise the whole run is one
-// piece.
-func tekkenWhitespaceEnd(text string, i int) int {
-	k := i
+// ending before a word leaves the last space for that word in Tekken v15.
+// Keep the original Tekken splitter's whole-run behavior for older models.
+func tekkenWhitespaceEnd(text string, i int, num3 bool) int {
+	k, last := i, i
 	lastNL := -1
 	for k < len(text) {
 		c, width := tekkenRune(text, k)
 		if !unicode.IsSpace(c) {
 			break
 		}
+		last = k
 		k += width
 		if c == '\r' || c == '\n' {
 			lastNL = k
@@ -1051,6 +1077,9 @@ func tekkenWhitespaceEnd(text string, i int) int {
 	}
 	if lastNL >= 0 {
 		return lastNL
+	}
+	if num3 && k < len(text) && last > i {
+		return last
 	}
 	return k
 }

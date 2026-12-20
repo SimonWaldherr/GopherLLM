@@ -16,6 +16,9 @@ func Native(arch string) Splitter {
 		return &gopherllm.InklingStreamSplitter{}
 	case "ergo":
 		return &gopherllm.ErgoStreamSplitter{}
+	case "nemochonk":
+		think := gopherllm.NewMistralThinkStreamSplitter()
+		return &think
 	case "muse-glimmer":
 		return &gopherllm.MuseStreamSplitter{}
 	case "quokka", "qwen4exp", "aion", "relic", "minicpm5_moe":

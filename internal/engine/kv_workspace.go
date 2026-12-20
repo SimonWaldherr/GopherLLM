@@ -66,6 +66,9 @@ func (r *Runner) cacheDims() (int, int, int, int, int) {
 // K/V for every decoder layer wastes three quarters of the cache for the
 // standard every-fourth-layer schedule.
 func (r *Runner) kvCacheLayerCount() int {
+	if r.kind == loadedNemoChonk {
+		return r.nemo.attentionLayers
+	}
 	if r.kind == loadedQwen4 {
 		return 0 // The indexed attention owns paged K/V independently.
 	}
@@ -130,7 +133,15 @@ func kvCacheStorageBytes(cache *KVCache) int64 {
 			}
 		}
 	}
-	return positions * kvCacheBytes(1, cache.PerPosKDim, cache.PerPosVDim, 1, cache.kvFormat())
+	bytes := positions * kvCacheBytes(1, cache.PerPosKDim, cache.PerPosVDim, 1, cache.kvFormat())
+	if s := cache.nemo; s != nil {
+		bytes += int64(len(s.recurrent)+len(s.history)) * 4
+		for _, keys := range s.keys {
+			bytes += int64(cap(keys)) * 4
+		}
+		bytes += kvCacheStorageBytes(s.gather)
+	}
+	return bytes
 }
 
 func grownKVCacheLen(current, required, limit int, config Config) int {
@@ -226,7 +237,7 @@ func (r *Runner) prefixCacheSupportedWithMTP(cache *KVCache, useMTP bool) bool {
 	}
 	// Nemotron-H's recurrent state has no prefix snapshot yet. Reusing only
 	// its attention K/V rows (or none at all for pure Mamba2) would be wrong.
-	return r.kind != loadedNemotronH && r.kind != loadedMamba2 && r.kind != loadedInkling
+	return r.kind != loadedNemoChonk && r.kind != loadedNemotronH && r.kind != loadedMamba2 && r.kind != loadedInkling
 }
 
 // prefixReuse returns the exact number of resident KV positions that match.
@@ -318,7 +329,10 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 	old := r.workspaceCache
 	allowI8 := kvI8Eligible(kDim, vDim, maxHead, maxVal)
 	desiredFormat, autoF16 := r.generationKVFormat(cacheLen, allowI8)
-	mtpKVBytes := func(length int, format kvFormat) int64 {
+	extraKVBytes := func(length int, format kvFormat) int64 {
+		if r.kind == loadedNemoChonk {
+			return r.nemo.stateBytes(length, format)
+		}
 		if !useMTP {
 			return 0
 		}
@@ -347,14 +361,14 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 		// Geometric headroom is useful only while it stays within the same
 		// retention budget. Never make a one-off request allocate a larger
 		// temporary cache merely because the next growth step crossed 512 MiB.
-		if targetLen > cacheLen && kvCacheBytes(layers, kDim, vDim, targetLen, desiredFormat)+mtpKVBytes(targetLen, desiredFormat) > maxReusableKVCacheBytes {
+		if targetLen > cacheLen && kvCacheBytes(layers, kDim, vDim, targetLen, desiredFormat)+extraKVBytes(targetLen, desiredFormat) > maxReusableKVCacheBytes {
 			targetLen = cacheLen
 		}
 		cache = r.allocateGenerationKV(layers, kDim, vDim, targetLen, desiredFormat)
-		bytes := kvCacheStorageBytes(cache) + mtpKVBytes(targetLen, cache.kvFormat())
+		bytes := kvCacheStorageBytes(cache) + extraKVBytes(targetLen, cache.kvFormat())
 		if bytes <= maxReusableKVCacheBytes {
 			r.workspaceCache = cache
-			if shapeCompatible && r.prefixCache.cache == old && r.kind != loadedNemotronH && r.kind != loadedMamba2 {
+			if shapeCompatible && r.prefixCache.cache == old && r.kind != loadedNemoChonk && r.kind != loadedNemotronH && r.kind != loadedMamba2 {
 				if copied := copyKVPrefix(cache, old, len(r.prefixCache.tokens)); copied == len(r.prefixCache.tokens) {
 					// Qwen's recurrent state can migrate with these K/V rows.
 					// Keep their combined footprint within the prefix budget.
@@ -381,6 +395,16 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 	// would make an apparently warm MTP prefix incorrect.
 	if !useMTP && cache != old && r.kind == loadedQwen35 && r.prefixCache.cache == cache {
 		r.prefixCache.qwen35MTP = nil
+	}
+	if r.kind == loadedNemoChonk {
+		if cache != old && cache == r.workspaceCache && old != nil && shapeCompatible {
+			cache.nemo = old.nemo
+		}
+		if cache.nemo == nil {
+			cache.nemo = r.nemo.newState()
+		} else {
+			cache.nemo.reset()
+		}
 	}
 	if r.kind == loadedNemotronH || r.kind == loadedMamba2 {
 		if !cache.Nemotron.compatible(r.config) {
