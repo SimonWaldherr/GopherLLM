@@ -22,9 +22,8 @@ improvement and were left out of the runtime changes.
 Ministral runs complete 64-token autoregressive requests with temperature zero,
 seed 41 and repeat penalty 1.1. The 27-token prompt and boundary logits are
 cached for warm repetitions. Each variant has two processes and six warm
-samples. First requests and load times remain in the JSON but are excluded from
-warm summaries. No file-cache purge was performed: a fresh process does not
-imply a cold SSD read.
+samples. Warm summaries exclude the first request and model loading.
+The OS file cache remained in place between processes.
 
 Voxtral loads the complete real checkpoint, including prepared encoder weights,
 and measures its full Metal decoder with 32 teacher-forced token embeddings
@@ -50,7 +49,7 @@ The additional workload grows the prompt just beyond that budget and generates
 64 tokens. The 3B prompt has 2,552 tokens; 14B has 1,670. Four requests run per
 process and variant. Prefix reuse is disabled for these oversized caches.
 The control uses the same candidate code with only the two new deferred cleanup
-calls removed through a Go overlay; its exact patch is in the raw data.
+calls removed through a Go overlay.
 
 | Checkpoint | Baseline live Go heap after GC | Changed live Go heap after GC | Temporary KV retained by Metal, before → after |
 | --- | ---: | ---: | ---: |

@@ -41,3 +41,8 @@ DerivedData/
 scripts/__pycache__
 benchmarks/metal/__pycache__/
 littlebit-qwen3-8b
+
+# Keep local benchmark output out of source control.
+/benchmarks/**/*.csv
+/benchmarks/**/*-20??-??-??.txt
+/benchmarks/generative/*.png

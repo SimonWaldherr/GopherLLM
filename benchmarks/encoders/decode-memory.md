@@ -67,18 +67,17 @@ The current Voxtral harness reports separate `reference=true/false` subbenchmark
 with standard Go timing/allocation results and a `steps/s` metric. One operation
 is 32 teacher-forced steps. Each variant fills its sliding window before timing;
 setup, warmup and logging are excluded. This replaces the combined paired-log
-timing benchmark and the duplicate allocation benchmark. The linked historical
-JSON retains its original samples and method. New harness output should not be
-mixed with those samples. Repeat runs on an idle host and inspect the spread;
-running the two subbenchmarks in separate processes with alternating order can
-help identify host drift.
+timing benchmark and the duplicate allocation benchmark. Keep results from
+the two methods separate. Repeat runs on an idle host and inspect the spread.
+Alternating the order of the two subbenchmarks in separate processes can
+help identify changes in host load.
 
 Set `GOPHERLLM_MINISTRAL_MEMORY_MODELS` to a platform path-list of the 3B and
 14B GGUF files. The current harness applies the same tensor-shape inference as
 `LoadModel`, including 14B's resolved 128-wide query/value heads; its default
 geometry uses that width too. Tensor payloads are not loaded for the scratch
-benchmark. The historical JSON retains the earlier metadata-only configuration
-and samples, so do not mix its absolute allocation totals with current output.
+benchmark. Earlier tests used metadata alone, so their absolute allocation
+totals are not comparable with current output.
 Builds and tests run outside timing windows.
 
 The [current component harness](../../internal/engine/decode_memory_optimization_test.go)

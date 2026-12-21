@@ -149,9 +149,10 @@ and optionally runs Ministral for task suggestions and row explanations.
 
 ## Tested models
 
-Each recorded checkpoint test links to its evidence. Results apply to the
-recorded formats, backends and workloads. The final table lists component and
-synthetic-reference tests. See also the [architecture list](#supported-architectures).
+Each entry links to the test setup and results. Throughput and memory use
+depend on the checkpoint, workload and machine. Measurements on one M2 Max
+can differ substantially on Macs with other chips or memory capacities.
+See also the [architecture list](#supported-architectures).
 
 ### Text generation
 
@@ -185,10 +186,8 @@ synthetic-reference tests. See also the [architecture list](#supported-architect
 | Qwen-Image-2.1-Turbo, Q8_0 matrices | Text-to-image | Qwen / Alibaba · [@QwenLM](https://github.com/QwenLM) | [Pretrained 64×64 and 256×256 PNG generation, visual inspection and recorded hashes](benchmarks/generative/qwen-image21.md#pretrained-turbo-generation) |
 | FLUX 3 Image Klein distilled, Q8_0 matrices | Text-to-image | Black Forest Labs · [@black-forest-labs](https://github.com/black-forest-labs) | [Pretrained 256×256 generation, 16 steps, seed 42: 103.21 s including loading, 6.89 GiB maximum RSS](benchmarks/generative/flux3.md#pretrained-generation-2026-10-28) |
 
-The timing and RSS above describe one M2 Max run, not a speed guarantee or a
-swap-free memory budget. The linked reports retain workload, hardware and
-paging limitations. The repository includes the
-[generated FLUX image](benchmarks/generative/flux3-teapot-256.png).
+The FLUX timing and peak RSS cover one run on an M2 Max. RSS includes
+resident mapped pages and cannot predict whether a system will swap.
 
 ### Component and reference coverage
 
@@ -593,7 +592,7 @@ Minimum source-GGUF cosine was 0.9998955; the small multilingual retrieval
 fixture retained every source Top-1 hit and Top-3 neighbour set. These encoder
 measurements exclude model loading and do not establish faster chat decoding.
 The [benchmark methodology and results](benchmarks/coreml/README.md) include
-CPU/ANE comparisons, batch sizes, compression, memory limits and raw data.
+CPU/ANE comparisons, batch sizes, compression and memory limits.
 M4 throughput has not been measured.
 
 To repeat the encoder parity, compute-plan and warm-latency checks with the
@@ -1453,8 +1452,8 @@ throughput. See [Benchmarking and Profiling](#benchmarking-and-profiling).
   [Core ML prefill](#core-ml-prefill-for-qwen-and-ministral).
 
 [Performance and memory reference](docs/performance.md) documents backend
-limits, kernel behavior and historical measurements. For recent complete
-experiments, use the recorded methodology and raw data:
+limits, kernel behavior and historical measurements. The reports below
+describe the hardware, workload and method used in each test.
 
 | Workload | Measurement record |
 |---|---|

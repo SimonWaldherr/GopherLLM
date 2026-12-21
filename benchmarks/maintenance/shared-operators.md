@@ -39,7 +39,7 @@ are allocated before timing. Three 100 ms samples per implementation:
 
 This operation took **85.1% less time (6.71× throughput)**. It is a patch-copy
 benchmark, not full synthesis or decoding throughput. The callback dispatch is
-present in both benchmark variants. [Raw results](m2-max-patch-copy-2026-10-25.txt).
+present in both benchmark variants.
 
 ```sh
 go test -run '^$' -bench '^BenchmarkConvolutionPatchCopy$' \
@@ -74,10 +74,8 @@ Allocation measurements support the intended structural changes:
   TTS versus 1,566 for each changed run. Warm diffusion reports 125 versus zero.
   These are cumulative allocation counts, not retained memory or process RSS.
 
-[The model samples](m2-max-model-diagnostics-2026-10-25.csv) include the slow
-samples and the incomplete portable series. These binaries measure the shared
-GEMM, patch-copy and matrix-workspace changes; they precede the validation and
-WAV-reader consolidation described below.
+The model tests covered the shared GEMM, patch-copy and matrix-workspace
+changes. They preceded the validation and WAV-reader changes below.
 
 Reproduce the model measurements on an otherwise idle host with the local
 checkpoint paths set:
@@ -133,7 +131,6 @@ Apple M2 Max, `GOMAXPROCS=2`, zero allocations in every case:
 These are validation-only measurements on a busy host, not transcription
 throughput. Background applications were not paused. The ranges for 480,000
 samples were 3.013–4.276 ms and 0.148–0.219 ms respectively.
-[Raw measurements](m2-max-audio-validation-2026-10-25.txt).
 
 ```sh
 GOMAXPROCS=2 go test -run '^$' -bench '^BenchmarkAudioSampleValidation$' \
@@ -172,7 +169,7 @@ and an in-memory `bytes.Reader`; disk I/O and resampling are excluded. Three
 Both paths make two allocations per call. These figures measure allocation
 volume, not process RSS or paging. Timings varied substantially, including
 slower Float32 samples with bounded reads, so this run establishes no latency
-improvement. [Raw results](m2-max-wav-read-2026-10-25.txt).
+improvement.
 
 ```sh
 GOMAXPROCS=2 go test ./internal/wav -run '^$' -bench '^BenchmarkReadMono$' \

@@ -118,8 +118,8 @@ GOPHERLLM_MOE_READAHEAD=targeted bin/gopherllm /path/to/granite.gguf --out-of-co
   --max-tokens 64 --prompt 'Write a Go function that removes duplicates.'
 ```
 
-The [84 raw measurements](../benchmarks/generative/granite-memory-comparison-2026-12-16.csv)
-come from a second disposable VM using the original settings below.
+The comparison used 84 measurements from a second disposable VM with the
+original settings below.
 The original binary ran first (`old`), then the optimized binary (`new`).
 Both used the original three rounds and mode order. Nine extra runs
 isolated targeted hints, and three more used prefetch with kernel
@@ -128,7 +128,7 @@ runs at both 512 and 256 MiB matched the direct path bit for bit across
 all 24 sets of logits with cache, prefetch and both enabled.
 
 The table reports the median of three samples per cell. Original refers to
-the [first sweep](../benchmarks/generative/granite-memory-2026-12-16.csv).
+the [first sweep](#original-tests-with-a-hard-ram-limit).
 The final four columns compare the two binaries in the second VM.
 Read volume is MiB per token from the guest. The p95 column shows the
 median of the per-run 95th percentiles for one token, in milliseconds.
@@ -163,8 +163,8 @@ median of the per-run 95th percentiles for one token, in milliseconds.
 - At 512 MiB, prefetch reduced guest reads from 687 to 75 MiB/token.
   With targeted hints, the controller stayed at two layers and the median
   fraction of unfinished predictions at demand fell to zero. With
-  `GOPHERLLM_MOE_READAHEAD=os` and the `prefetch` benchmark
-  (CSV mode `prefetch_os`), it extended to four layers in all three runs,
+  `GOPHERLLM_MOE_READAHEAD=os` and the `prefetch` benchmark, it
+  extended to four layers in all three runs,
   with 67.57% late and 6.27 tokens/s. The `targeted` benchmark isolates
   the hints without workers or cache.
 - At 256 MiB, the combined mode reached 7.95 tokens/s and targeted hints
@@ -195,9 +195,9 @@ or controlled memory pressure.
 
 ## Original tests with a hard RAM limit
 
-The [Granite memory sweep](../benchmarks/generative/granite-memory-2026-12-16.csv)
-uses a disposable Alpine 3.24.4 Linux ARM64 guest on the same M2 Max, with
-eight virtual CPUs, 2 GiB of guest RAM and no swap. Linux cgroup v2 charges
+The Granite memory sweep used a disposable Alpine 3.24.4 Linux ARM64
+guest on the same M2 Max, with eight virtual CPUs, 2 GiB of guest RAM
+and no swap. Linux cgroup v2 charges
 both anonymous memory and the model's file-backed pages to the benchmark.
 The 64 MiB expert cache comes out of that same allowance. A Go heap limit
 alone would leave the mmap working set outside the limit.
@@ -226,10 +226,10 @@ mode=direct  # direct, cache, prefetch or both
 Each sample runs one 24-token sequence. The first round used descending
 budgets and the mode order above. The second reversed both orders. The
 third used descending budgets with cache, direct, both and prefetch.
-The CSV preserves execution order. Guest read bytes come from Linux
-`/proc/self/io` during the timed sequence. The host may satisfy virtual
-disk reads from its own cache. These figures cannot measure physical SSD
-traffic or predict native macOS throughput.
+Guest read bytes come from Linux `/proc/self/io` during the timed
+sequence. The host may satisfy virtual disk reads from its own cache.
+These figures cannot measure physical SSD traffic or predict native
+macOS throughput.
 
 Median tokens/s over three runs per cell, with no OOM events in 36 runs.
 

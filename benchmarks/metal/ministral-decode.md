@@ -389,9 +389,8 @@ used about 92% of one CPU core, simulator/rendering processes were active and
 14.6 GB of swap was occupied. Both selection modes slowed down. The load
 observations alone leave the cause uncertain.
 
-[All 48 request measurements](m2-max-ministral3b-generation-2026-10-24.csv)
-include token and state digests. Generated text, token IDs, residual vectors
-and resident KV values were bit-identical across both modes. The decoder still
+Across 48 requests, generated text, token IDs, residual vectors and
+resident KV values were bit-identical across both modes. The decoder still
 borrows 470605824 bytes of additional mapped projections and copies zero weight
 bytes, preserving the earlier 448.8 MiB saving. The new partial-winner buffer
 contains 256 bytes for this vocabulary; driver allocation overhead is separate.
@@ -411,9 +410,8 @@ These are fixed-input measurements, separate from the chat rates above.
 | 2 | 14.451 ms | 14.320 ms | 139 µs |
 | 3 | 14.784 ms | 14.528 ms | 219 µs |
 
-[All 192 paired measurements](m2-max-ministral3b-decode-pairs-2026-10-24.csv)
-are retained. The paired saving is the median of each input's time difference,
-so it need not equal the difference between the two medians.
+The paired saving is the median of the time differences across 192
+input pairs. It can differ from the difference between the two medians.
 
 ### Reproducing the vocabulary selection runs
 

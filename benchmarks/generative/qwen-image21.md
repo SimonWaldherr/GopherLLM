@@ -62,14 +62,11 @@ schedule. Both used the prompt:
 | 64×64 smoke test | 30.39 s | 13.52 GiB | 1.14 GiB |
 | 256×256 generation | 92.93 s | 13.18 GiB | 1.97 GiB |
 
-The resulting [256×256 PNG](qwen-image21-turbo-teapot.png) was decoded and
-visually inspected: it shows a red ceramic teapot with a spout, lid and handle
+The 256×256 PNG showed a red ceramic teapot with a spout, lid and handle
 on a pale blue surface and background. Its SHA-256 is
 `1f5ad1ff44bc63a9ec4fd72adeb25ec9e18d1be4fe119a5b3200fae4c7fa89ab`.
 This verifies an actual pretrained text-to-image run, beyond the small numerical
 fixtures. It is not a broad image-quality evaluation or a BF16/Q8 comparison.
-
-![Native Turbo output, seed 42](qwen-image21-turbo-teapot.png)
 
 Times and process counters come from `/usr/bin/time -l` and include model
 loading, generation and PNG output. The filesystem cache was warm from the
@@ -105,16 +102,14 @@ bounded at 8 MiB; weights remain Q8_0 and mmap-backed. The FFN slab grows by
 12 MiB at the official model's width, so this is a latency improvement with a
 small workspace tradeoff, not a claim of reduced memory use.
 
-The [optimized PNG](qwen-image21-turbo-teapot-optimized.png) was inspected and
-compared with the original: 20 of 262,144 RGBA channel values differ by one
-byte value; all others match. Both runs within each variant produced identical
-PNG files. Matrix blocking changes floating-point rounding slightly.
+The optimized PNG differed from the original in 20 of 262,144 RGBA
+channel values, each by one. Both runs within each variant produced
+identical PNG files. Matrix blocking changes floating-point rounding slightly.
 
 Maximum RSS ranged from 11.42–12.04 GiB before and 11.67–12.25 GiB after.
 Mapped-page residency and system swap were not controlled; these measurements
-do not show a paging reduction. The JSON record includes all four runs,
-binary hashes, image hashes and process counters. Larger images and other
-Macs need separate performance measurements.
+do not show a paging reduction. Larger images and other Macs need
+separate performance measurements.
 
 ## Memory boundaries
 
@@ -288,7 +283,7 @@ returning; upsampling expands only a bounded row window. In the synthetic
 from 128 to 64 MiB. This is not a full-model RSS or paging measurement.
 Existing Qwen reference images remain within their original tolerances.
 See the [shared kernel measurements](flux3.md#kernel-and-allocation-changes-2026-10-27)
-for raw data, concurrent-load limitations and reproduction commands.
+for the test conditions and reproduction commands.
 
 On 2026-10-28, residual blocks also began reusing the consumed normalization
 buffer for their second convolution's output. This removes an intermediate

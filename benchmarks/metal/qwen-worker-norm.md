@@ -34,7 +34,7 @@ target. Series 1 uses ABBA ABBA order, series 2 BAAB BAAB.
 The first reference series varied considerably (119.982–160.816 µs); its larger
 gain should not be treated as the expected improvement. The second series
 confirms a smaller benefit. Both implementations report zero allocations per
-operation. [All kernel measurements](m2-max-qwen-worker-kernels-2026-10-25.csv).
+operation.
 
 ## Complete Qwen3.8-27B Q4_K_M model
 

@@ -59,8 +59,8 @@ Host: M2 Max, 32 GiB unified memory, macOS 27.2, Go 1.25.3,
 coremltools 9.0. Source: Granite Embedding 278m Multilingual Q4_K_M GGUF.
 Background applications remained active. The workload repeats four short texts
 with 7–16 tokens; loading, specialization and compute-plan inspection are
-excluded. [Measurements](m2-max-2026-10-24.csv) include all four request sizes
-and both forward/reverse export orders.
+excluded. The test covered all four request sizes in both forward and
+reverse export order.
 
 At 64 positions and batch size one, including the final exported model:
 

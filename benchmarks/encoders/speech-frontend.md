@@ -53,8 +53,6 @@ dimensions: 128/1280 input channels, 1280 output channels, kernel 3, stride 1/2.
 The streaming cases use production frontend dimensions with tiny downstream
 weights to isolate frontend overhead; they are not production-model throughput.
 
-[All component samples, allocations and iteration counts](m2-max-speech-frontend-2026-10-25.csv).
-
 ## Complete Parakeet transcription
 
 The local `nvidia/parakeet-tdt-0.6b-v3` Q8_0 GGUF transcribed a 3.6069375-second

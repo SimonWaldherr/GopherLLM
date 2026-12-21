@@ -33,8 +33,6 @@ Those counters include other applications and cannot attribute paging solely
 to GopherLLM. RSS includes resident mapped pages; it is not a total-system RAM
 or swap-free-operation guarantee.
 
-![Native FLUX 256×256 teapot](flux3-teapot-256.png)
-
 The output PNG has SHA-256
 `3d0ae815b40c8c45ed82c7086e1c94b829d3ab2c6a7f204b39ef4ac65083fca7`.
 
@@ -122,9 +120,7 @@ the removed DiT slabs save a calculated 13.875 MiB per state at 256×256, or
 For GQA with 32 query heads, 8 KV heads, head width 128, 160 keys and one extra
 padding query, the 8-worker median fell from **5.003 ms to 0.995 ms**. Ranges were
 4.640–18.620 ms and 0.805–1.454 ms respectively. This supports the kernel change,
-but the concurrent load prevents a stable end-to-end speedup claim. Longer
-attention tests and the small graph timings are retained in the raw results
-as diagnostics, not advertised as pretrained model performance.
+but the concurrent load prevents a stable end-to-end speedup claim.
 
 Correctness checks cover independent GQA softmax/indexing, causal/padding masks,
 tile boundaries, in-place SwiGLU, concurrent projection calls, cancellation,
@@ -267,8 +263,6 @@ the 0–255 scale.
 | --- | ---: | ---: |
 | Teapot | 16 / 65,536 | 1 |
 | Lighthouse | 414 / 24,576 | 1 |
-
-![Before and after images with the absolute RGB difference enlarged 64×](flux3-projection-comparison.png)
 
 ```sh
 CGO_ENABLED=1 GOMAXPROCS=8 go test ./internal/engine -run '^$' \

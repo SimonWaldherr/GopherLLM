@@ -66,9 +66,6 @@ The smaller complete-layer gains above include the unchanged projections and
 other encoder work. Warm streaming and attention report zero allocations per
 operation; occasional pool refills account for nonzero amortized bytes/op.
 
-Raw measurements: [synthetic layers and attention](m2-max-laya-voxtral-2026-10-25.csv),
-[checkpoint streaming layer](m2-max-voxtral-checkpoint-2026-10-25.csv).
-
 ## Memory
 
 Removing the gate activation copy saves `frames * 5120 * 4` bytes plus one row

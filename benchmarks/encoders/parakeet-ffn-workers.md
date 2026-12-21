@@ -29,7 +29,7 @@ component measurements, not full-model transcription throughput.
 Allocations remain seven per FFN and 45 for the combined stages. Allocation
 volume falls by about 1.1 KiB per FFN because the removed 44-row header array
 outweighs the new dispatch closure. No extra activation or weight matrix is
-allocated. [All samples](m2-max-parakeet-ffn-workers-2026-10-25.csv).
+allocated.
 
 The regression test compares every output bit with the original batched graph,
 using one, three and eight workers, empty/short/uneven batches and widths below

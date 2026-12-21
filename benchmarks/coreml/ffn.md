@@ -219,9 +219,7 @@ separate differently scaled probe in both runs. Qwen scale 16 overflowed on
 that probe; CPU-only Qwen without the four hidden branches also failed
 numerical checks. These variants are not recommended despite their timings.
 
-[Raw measurements](m2-max-ffn-2026-10-24.csv) retain exploratory and rejected
-variants as well as final runs. Missing probe results in older exploratory runs
-are unknown, not passes. An unsplit FP16 layer export adds approximately
+An unsplit FP16 layer export adds approximately
 170 MB of weight storage for Ministral and 535 MB for Qwen before Core ML's
 own native allocations. Splitting does not reduce the total weight count.
 RAM, paging, M4 and Ministral-14B speedups have not been established.
@@ -267,9 +265,9 @@ include the native prediction and both copies:
 | Ministral-3-3B, scale 16, CPU + ANE | 3.298–3.319 ms | 3.133–3.152 ms | 4.8–5.2% |
 | Qwen3.8-27B, scale 8, hidden chunks 4352, CPU only | 6.100–6.118 ms | 5.834–5.862 ms | 4.2–4.4% |
 
-Outputs were bitwise identical. [Raw measurements](m2-max-ffn-validation-2026-10-24.csv)
-include the paired median savings (166–174 microseconds for Ministral,
-256–287 for Qwen). Separate-process comparisons fluctuated under background
+Outputs were bitwise identical. Median savings per pair ranged from 166 to
+174 microseconds for Ministral and 256 to 287 for Qwen.
+Separate-process comparisons fluctuated under background
 load; these results use one warm native model. This does not establish faster
 whole-model generation or an M4 result.
 
@@ -297,9 +295,8 @@ On synthetic Q4_K gate/up and Q6_K down weights, the reference calculation
 took 193–199 ms before and 78–80 ms after at Ministral-3B dimensions. At
 Qwen-27B dimensions it took 608–613 ms before and 247–251 ms after. These are
 three warm runs of three iterations on the M2 Max, about 60% less time for
-this calculation. [Raw measurements](m2-max-ffn-reference-2026-10-24.csv) also
-retain the more variable initial runs. The benchmark excludes source hashes,
-Core ML prediction and model loading; it does not measure total startup time.
+this calculation. The benchmark excludes source hashes, Core ML prediction
+and model loading.
 
 ```sh
 CGO_ENABLED=0 go test -tags coreml ./internal/engine -run '^$' \

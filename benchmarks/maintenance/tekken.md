@@ -63,7 +63,7 @@ with `workspace` in each pair.
 | digits | 164.97 → 137.55 µs | 1.21× | 1.06× |
 | unspaced | 455.40 → 408.09 µs | 1.01× | 1.05× |
 
-Host activity produced substantial outliers, all retained in the raw data.
+Host activity produced substantial outliers.
 Short encoding has a builder-only paired ratio of about 1.00× with four of
 seven pairs faster; these samples establish no short-prompt latency gain.
 The isolated builder wins six of seven pairs for both unique-word sizes and

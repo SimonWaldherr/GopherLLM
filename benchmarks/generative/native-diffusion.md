@@ -83,8 +83,6 @@ from that number. They use seed 42 and 50 steps. All four PNG files have the
 same SHA-256:
 `8de802b1aa1a6e58343ef2ac621782b2730c7b330510ab1b9fcdc70d8b3a6e82`.
 
-[All warm measurements](m2-max-native-kernels-2026-10-25.csv) and
-[all CLI measurements, RSS, page faults and output hashes](m2-max-native-cli-2026-10-25.csv).
 The first CLI process had cold executable pages; process wall time and page
 fault counts therefore do not establish a paging improvement. No process
 reported a swap, which is not a system-wide swap measurement.

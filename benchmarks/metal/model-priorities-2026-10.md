@@ -109,11 +109,6 @@ check used the same prompt batch with an eight-token output cap. Its timings
 are excluded because tests/builds ran concurrently; neither output length grows
 these shared buffers beyond the prompt batch allocation.
 
-Raw data:
-
-- [FFN workspace bytes and output digests](m2-max-shared-ffn-memory-2026-10-24.csv)
-- [FFN pairs, including the reverted candidate](m2-max-shared-ffn-pairs-2026-10-24.csv)
-
 ## Reproduction and validation
 
 ```sh

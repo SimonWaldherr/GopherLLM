@@ -94,13 +94,11 @@ measured requests (including decoder setup/prefix/teardown for Voxtral):
 | Ministral 3 14B Reasoning 2512 Q4_K_M | 5 | 11 |
 | Voxtral Mini 4B Realtime 2602 Q6_K | 4 | 2 |
 
-Mach page-ins are VM events, not counts of SSD reads, and do not measure all
-GPU paging. The JSON also records global swap/page-in counters before/after
-each process and selected counters alongside sampled RSS. They include other
-applications. Swap occupancy is not active paging, and these samples do not
-establish reduced swap I/O. Mach resident/footprint counters, RSS, live heap
-and logical GPU capacities describe different accounting views and must not
-be added together.
+Mach page-ins count VM events and capture only part of GPU paging. Global
+swap and page-in counters include other applications. Swap occupancy alone
+cannot show whether swap I/O fell. Mach resident and footprint counters,
+RSS, live heap and logical GPU capacities overlap, so adding them would
+double-count memory.
 
 ## Reproduce
 
@@ -116,9 +114,8 @@ GOPHERLLM_REAL_MAC_PAIRS=20 \
 ```
 
 Use `voxtral` for the realtime checkpoint. This normal build uses the built-in
-diagnostic control. To reproduce the primary comparison, apply `control_patch`
-from the JSON to a disposable checkout before building, then restore the
-header. That patch changes only the benchmark control pipelines.
+diagnostic control. The original comparison used a temporary patch to the
+benchmark control pipelines, so this command exercises the current control.
 
 For independent-process RSS and global VM sampling, use
 `benchmarks/metal/measure-real-mac.py --binary /tmp/gopherllm-engine.test

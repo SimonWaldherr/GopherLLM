@@ -3,8 +3,9 @@
 Start with the [runtime recommendations](../README.md#performance-notes) and
 [benchmark commands](../README.md#benchmarking-and-profiling). This reference
 records implementation constraints and measurements from different stages of
-development. Numbers below describe their stated model, backend and workload;
-they are not a current cross-model leaderboard or additive speedups.
+development. Each result applies to its stated hardware, model, backend
+and workload. Rerun the same workload on the target Mac before choosing
+settings for a different chip.
 
 - [Prompt preparation](#prompt-preparation)
 - [CPU bandwidth measurements](#cpu-bandwidth-measurements)
@@ -15,7 +16,7 @@ they are not a current cross-model leaderboard or additive speedups.
 - [M2 Max, M4 and M4 Pro Macs](#m2-max-m4-and-m4-pro-macs)
 - [Environment variables](../README.md#environment-variables)
 
-For complete recent experiments with raw data and reproduction commands, see
+For test conditions and reproduction commands, see
 [the llama.cpp decoder comparison](../benchmarks/metal/decoder-comparison.md),
 [Metal optimization experiments](../benchmarks/metal/optimization-experiments.md),
 [Ministral/Voxtral KV lifetime and memory on a 32-GiB Mac](../benchmarks/metal/mac-model-memory-2026-10-31.md),
@@ -242,7 +243,7 @@ GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
   with nonlinear logit softcapping retain the materialized-logit path.
   Set `GOPHERLLM_METAL_GEMMA_PARALLEL_ARGMAX=0` for comparison. See the
   [model priorities and measured changes](../benchmarks/metal/model-priorities-2026-10.md)
-  for memory savings, raw measurements and the rejected Q4 prefill candidate.
+  for memory measurements and the rejected Q4 prefill candidate.
 - Prefill batches of at least 16 tokens use tiled Q4_K/Q6_K/Q8_0 matrix
   kernels with Metal SIMD-group matrix multiply-accumulate and float32
   operands. Aligned shapes can reuse each decoded weight tile across 64
@@ -395,7 +396,7 @@ GOPHERLLM_MOE_MODEL=/path/to/ornith.gguf GOPHERLLM_MOE_OUT_OF_CORE=1 \
   bit-identical state and no new activation buffers; the larger result had a
   noisy reference. Full-model runs did not establish a throughput gain. See the
   [worker scheduling measurements](../benchmarks/metal/qwen-worker-norm.md).
-  See the [32 GiB benchmark report and raw data](../benchmarks/metal/decode-paging.md)
+  See the [32 GiB benchmark report](../benchmarks/metal/decode-paging.md)
   for timings, memory counters, limitations and opt-out switches.
   To check full logits, greedy predictions, residual/KV bits and weight ownership
   against fixed inputs with a local model, run:

@@ -3,9 +3,8 @@
 Measured 19 December 2026 on one **Apple M2 Max with 32 GiB** running
 macOS 27.3 on AC power. GopherLLM was built with Go 1.27.5, cgo and Metal.
 The reference was the Homebrew llama.cpp 1.2.0 library, build 13368
-(`7b923e60a`), via [the C API](llama-decoder-compare.c). Results apply to
-these files, device and workloads. [Individual samples](muse-minicpm5-2026-12-19.csv)
-include the warm-up as repetition zero.
+(`7b923e60a`), via [the C API](llama-decoder-compare.c). The results describe
+only this Mac, these files and these workloads.
 
 - [Meta Muse Glimmer 1.5 30B INT4 Q4_K](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf)
   has 15,686,273,440 bytes. Verified SHA-256
@@ -33,8 +32,7 @@ from the timing summary. Rates are medians across six warm runs per
 build for the short prompt and four for the longer prompt. Gains use
 unrounded rates. All greedy predictions matched the base build on the
 fixed input sequences. The longer prefill median fell by 3.7% in this
-sample. [Individual timings and allocation snapshots](muse-paired-rows-2026-12-19.csv)
-include warm-ups as repetition zero.
+sample.
 
 The llama.cpp comparison below predates this change.
 
@@ -134,8 +132,7 @@ eight CPU threads, greedy selection and no repeat penalty. GopherLLM may
 select the next token on device. The reference returns logits and finds
 the maximum on CPU. Model loading and one warm-up are outside the medians.
 The engines run sequentially. The MiniCPM5 tests ran while Muse was
-downloading. The CSV includes per-process disk reads and raw times to help
-identify paging and run-to-run variation.
+downloading, which may have affected disk reads and timings.
 
 ```sh
 muse=/path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf

@@ -93,7 +93,6 @@ per run. Both binaries used `GOMAXPROCS=8` and eight workers:
 The optimization reduces allocated bytes by 85.2%. The timing ranges overlap;
 the measurements do not establish a synthesis speedup. Allocated bytes are the
 cumulative allocation volume per request, not peak live memory or process RSS.
-[Raw kernel measurements](m2-max-native-kernels-2026-10-25.csv).
 
 Four separate CLI processes ran in ABBA order with eight workers, seed 1 and
 the sentence `Hallo Welt. Dies ist ein Test der Sprachausgabe.`. Each produced
@@ -110,7 +109,6 @@ Maximum RSS decreased by 32.6%. Two runs per version are insufficient to infer
 a latency improvement. The first baseline process incurred 6,973 page faults;
 the other processes incurred 25–57, reflecting different file-cache states.
 All reported zero swaps. These observations do not establish reduced paging.
-[Raw CLI measurements](m2-max-native-cli-2026-10-25.csv).
 
 All four WAV files were byte-identical, SHA-256
 `e82dffeb34c04d6dc22481ac0a58801f745a71f5adbcb6f1274ffbc2ac133d8f`.

@@ -85,9 +85,8 @@ Full native Metal/Core ML and portable Go suites pass, as do `go vet` and the
 generated API check. An opt-in real-checkpoint ownership test verifies mapped
 embedding storage, an active Metal session surviving model Close, and final
 mapping release after session Close. The review on 2026-10-31 also covers
-failed loads in partially populated encoder/decoder layers. Historical samples
-and measured-source hashes remain unchanged; the JSON records the subsequent
-error-cleanup patch and reviewed hashes. No new speedup is attributed to it.
+failed loads in partially populated encoder/decoder layers. The measurements
+predate that change to error handling.
 
 ```sh
 CGO_ENABLED=1 go test -tags 'metal coreml' -c -o /tmp/engine.test ./internal/engine
