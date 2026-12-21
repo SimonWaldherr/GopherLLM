@@ -748,6 +748,7 @@ func (r *Runner) Close() error {
 		r.workspaceBuf.metalDense = nil
 	}
 	releaseInklingDecode(r.workspaceCache)
+	releaseNemoState(r.workspaceCache)
 	r.releaseMetalWeights()
 	r.coreMLFFN.close()
 	r.coreMLFFN = nil

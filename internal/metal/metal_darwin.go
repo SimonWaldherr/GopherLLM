@@ -399,13 +399,14 @@ static const char* gllm_q5k_source =
 "    const device float* x [[buffer(1)]],\n"
 "    device float* out [[buffer(2)]],\n"
 "    constant Params& p [[buffer(3)]],\n"
-"    uint group [[threadgroup_position_in_grid]],\n"
+"    uint2 group [[threadgroup_position_in_grid]],\n"
 "    uint sg [[simdgroup_index_in_threadgroup]],\n"
 "    uint lane [[thread_index_in_simdgroup]]) {\n"
 "  uint row_half = lane >> 4;\n"
 "  uint sublane = lane & 15;\n"
-"  uint row = group * p.rows_per_group + sg * 2 + row_half;\n"
+"  uint row = group.x * p.rows_per_group + sg * 2 + row_half;\n"
 "  if (row >= p.rows) { return; }\n"
+"  x += group.y * p.cols; out += group.y * p.rows;\n"
 "  const device uchar* row_base = data + row * p.row_bytes;\n"
 "  float sum = 0.0f;\n"
 "  for (uint b = sublane; b < p.n_blocks; b += 16) {\n"
@@ -462,10 +463,10 @@ static const char* gllm_q5k_source =
 "}\n"
 "kernel void gllm_q5k_matvec_vector(const device uchar* weights [[buffer(0)]],\n"
 " const device float4* x [[buffer(1)]],device float* out [[buffer(2)]],constant Params& p [[buffer(3)]],\n"
-" uint group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
-" uint row=group*p.rows_per_group+sg;if(row>=p.rows)return;\n"
+" uint2 group [[threadgroup_position_in_grid]],uint sg [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {\n"
+" uint row=group.x*p.rows_per_group+sg;if(row>=p.rows)return;\n"
 " const device uchar* data=weights+ulong(row)*p.row_bytes;\n"
-" uint part=lane%8;float sum=0;\n"
+" x+=group.y*(p.cols/4);out+=group.y*p.rows;uint part=lane%8;float sum=0;\n"
 // Eight lanes cover a block. Each lane keeps its four fifth-bit bytes
 // while visiting all eight sub-blocks.
 " for(uint b=lane/8;b<p.n_blocks;b+=4) {\n"
@@ -684,46 +685,24 @@ static unsigned long long gllm_metal_max_buffer_length(void) {
 	}
 }
 
-static void* gllm_metal_new_q4k(const void* data, long len, int rows, int cols, bool no_copy) {
+static void* gllm_metal_new_block_matrix(const void* data, long len, int rows, int cols, bool no_copy, int block_bytes) {
 	@autoreleasepool {
 		if (data == NULL || len <= 0 || rows <= 0 || cols <= 0 || (cols % 256) != 0) {
 			return NULL;
 		}
-		if (!gllm_metal_init_q4k()) {
-			return NULL;
-		}
-		gllm_metal_coalesced_pipeline(false);
-		gllm_metal_matrix_pipeline(4);
-		GLLMMetalWeight* w = (GLLMMetalWeight*)calloc(1, sizeof(GLLMMetalWeight));
-		if (w == NULL) {
-			strncpy(gllm_error, "failed to allocate Metal weight handle", sizeof(gllm_error) - 1);
-			return NULL;
-		}
-		w->rows = rows;
-		w->cols = cols;
-		w->row_bytes = (cols / 256) * 144;
-		w->weights = gllm_metal_new_weight_buffer(data, len, no_copy, &w->weight_offset);
-		if (w->weights == nil) { free(w); return NULL; }
-		w->x = [gllm_device newBufferWithLength:(NSUInteger)cols * sizeof(float) options:MTLResourceStorageModeShared];
-		w->out = [gllm_device newBufferWithLength:(NSUInteger)rows * sizeof(float) options:MTLResourceStorageModeShared];
-		if (w->weights == nil || w->x == nil || w->out == nil) {
-			strncpy(gllm_error, "failed to allocate Metal weight buffer", sizeof(gllm_error) - 1);
-			if (w->weights != nil) [w->weights release];
-			if (w->x != nil) [w->x release];
-			if (w->out != nil) [w->out release];
-			free(w);
-			return NULL;
-		}
-		return w;
-	}
-}
-
-static void* gllm_metal_new_q5k(const void* data, long len, int rows, int cols, bool no_copy) {
-	@autoreleasepool {
-		if (data == NULL || len <= 0 || rows <= 0 || cols <= 0 || (cols % 256) != 0) {
-			return NULL;
-		}
-		if (!gllm_metal_init_q5k()) {
+		switch (block_bytes) {
+		case 144:
+			if (!gllm_metal_init_q4k()) return NULL;
+			gllm_metal_coalesced_pipeline(false);
+			gllm_metal_matrix_pipeline(4);
+			break;
+		case 176:
+			if (!gllm_metal_init_q5k()) return NULL;
+			break;
+		case 136: // Nano compiles its own IQ4_XS pipeline.
+			if (!gllm_metal_init()) return NULL;
+			break;
+		default:
 			return NULL;
 		}
 		GLLMMetalWeight* w = (GLLMMetalWeight*)calloc(1, sizeof(GLLMMetalWeight));
@@ -733,7 +712,7 @@ static void* gllm_metal_new_q5k(const void* data, long len, int rows, int cols, 
 		}
 		w->rows = rows;
 		w->cols = cols;
-		w->row_bytes = (cols / 256) * 176;
+		w->row_bytes = (cols / 256) * block_bytes;
 		w->weights = gllm_metal_new_weight_buffer(data, len, no_copy, &w->weight_offset);
 		if (w->weights == nil) { free(w); return NULL; }
 		w->x = [gllm_device newBufferWithLength:(NSUInteger)cols * sizeof(float) options:MTLResourceStorageModeShared];
@@ -826,7 +805,9 @@ static void gllm_metal_encode_q4k(id<MTLComputeCommandEncoder> enc, GLLMMetalWei
 	gllm_metal_encode_q4k_to(enc, w, x_buffer, w->out, 1, default_rows_per_group);
 }
 
-static void gllm_metal_encode_q5k(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w, id<MTLBuffer> x_buffer) {
+static void gllm_metal_encode_q5k_to(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w, id<MTLBuffer> x_buffer,
+                                    id<MTLBuffer> out, int batch) {
+	if (gllm_metal_encode_matrix(enc, w, x_buffer, out, batch, 5)) return;
 	const char* setting = getenv("GOPHERLLM_NO_METAL_Q5_VECTOR");
 	int rows_per_group = gllm_metal_rows_per_group(w->rows, 4);
 	bool vector = gllm_q5k_vector != nil && (setting == NULL || strcmp(setting, "1") != 0)
@@ -834,19 +815,23 @@ static void gllm_metal_encode_q5k(id<MTLComputeCommandEncoder> enc, GLLMMetalWei
 	[enc setComputePipelineState:vector ? gllm_q5k_vector : gllm_q5k_pipeline];
 	[enc setBuffer:w->weights offset:w->weight_offset atIndex:0];
 	[enc setBuffer:x_buffer offset:0 atIndex:1];
-	[enc setBuffer:w->out offset:0 atIndex:2];
+	[enc setBuffer:out offset:0 atIndex:2];
 	GLLMMetalParams params = {
 		.rows = (uint32_t)w->rows,
 		.cols = (uint32_t)w->cols,
 		.row_bytes = (uint32_t)w->row_bytes,
 		.n_blocks = (uint32_t)(w->cols / 256),
 		.rows_per_group = (uint32_t)rows_per_group,
-		.batch = 1,
+		.batch = (uint32_t)batch,
 	};
 	[enc setBytes:&params length:sizeof(params) atIndex:3];
-	MTLSize groups = MTLSizeMake(((NSUInteger)w->rows + (NSUInteger)rows_per_group - 1) / (NSUInteger)rows_per_group, 1, 1);
+	MTLSize groups = MTLSizeMake(((NSUInteger)w->rows + (NSUInteger)rows_per_group - 1) / (NSUInteger)rows_per_group, batch, 1);
 	MTLSize threads = MTLSizeMake(32 * ((NSUInteger)rows_per_group / (vector ? 1 : 2)), 1, 1);
 	[enc dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+}
+
+static void gllm_metal_encode_q5k(id<MTLComputeCommandEncoder> enc, GLLMMetalWeight* w, id<MTLBuffer> x) {
+	gllm_metal_encode_q5k_to(enc, w, x, w->out, 1);
 }
 
 static void gllm_metal_encode_q6k_mode(
@@ -1871,6 +1856,9 @@ func ReleaseHadamardSigns(h *HadamardSigns) {
 	}
 }
 
+//go:embed iq4_xs.metal
+var iq4Source string
+
 //go:embed nemochonk.metal
 var nemoSource string
 
@@ -1889,7 +1877,7 @@ func NewNemoExperts(xxs *[256]uint64, xs *[512]uint64, one *[2048]uint16, two *[
 		One [2048]uint16
 		Two [1024]uint64
 	}{*xxs, *xs, *one, *two}
-	source := C.CString(nemoSource)
+	source := C.CString(iq4Source + "\n" + nemoSource)
 	defer C.free(unsafe.Pointer(source))
 	p := C.gllm_nemo_new(source, unsafe.Pointer(&tables), C.size_t(unsafe.Sizeof(tables)))
 	if p == nil {
@@ -1909,15 +1897,164 @@ func (n *NemoExperts) Close() {
 	n.ptr = nil
 }
 
+// Project applies one or three Nano matrices to the same token slab.
+func (n *NemoExperts) Project(weights []*Weight, x []float32, outputs ...[]float32) bool {
+	if len(weights) != len(outputs) || (len(weights) != 1 && len(weights) != 3) || weights[0] == nil || weights[0].cols <= 0 {
+		return false
+	}
+	count := len(x) / weights[0].cols
+	if count < 1 || count > 64 {
+		return false
+	}
+	var handles [3]unsafe.Pointer
+	var out [3]*C.float
+	for i, w := range weights {
+		if w == nil || w.ptr == nil || w.cols*count != len(x) || w.rows <= 0 || w.rows*count != len(outputs[i]) {
+			return false
+		}
+		handles[i] = w.ptr
+		out[i] = (*C.float)(&outputs[i][0])
+	}
+	n.ffnMu.Lock()
+	defer n.ffnMu.Unlock()
+	ok := n.ptr != nil && bool(C.gllm_nemo_projections(n.ptr, &handles[0], C.int(len(weights)), C.int(count), (*C.float)(&x[0]), out[0], out[1], out[2]))
+	runtime.KeepAlive(weights)
+	return ok
+}
+
+// NemoState shares page-aligned, pointer-free Go storage with Metal. One
+// spare slot receives both histories until the entire block has succeeded.
+type NemoState struct {
+	data   []float32
+	slots  []int
+	buffer unsafe.Pointer
+	pin    runtime.Pinner
+}
+
+const (
+	nemoHistory = 3 * 16896
+	nemoStride  = nemoHistory + 1536*128
+)
+
+func NewNemoState(layers int) *NemoState {
+	if layers < 1 || layers > 40 {
+		return nil
+	}
+	page := os.Getpagesize() / 4
+	size := ((layers+1)*nemoStride + page - 1) / page * page
+	data := make([]float32, size+page-1)
+	misalignment := uintptr(unsafe.Pointer(&data[0])) % uintptr(os.Getpagesize())
+	offset := (page - int(misalignment)/4) % page
+	s := &NemoState{data: data[offset : offset+size], slots: make([]int, layers+1)}
+	for i := range s.slots {
+		s.slots[i] = i
+	}
+	s.pin.Pin(&s.data[0])
+	s.buffer = C.gllm_nemo_bind((*C.float)(&s.data[0]), C.size_t(size*4))
+	if s.buffer == nil {
+		s.pin.Unpin()
+		return nil
+	}
+	runtime.SetFinalizer(s, (*NemoState).Close)
+	return s
+}
+
+func (s *NemoState) Close() {
+	if s.buffer == nil {
+		return
+	}
+	runtime.SetFinalizer(s, nil)
+	C.gllm_nemo_unbind(s.buffer)
+	s.buffer = nil
+	s.pin.Unpin()
+}
+
+func (s *NemoState) Bytes() int64 { return int64(len(s.data)) * 4 }
+
+func (s *NemoState) Reset() { clear(s.data) }
+
+func (s *NemoState) Layer(layer int) (history, recurrent []float32) {
+	base := s.slots[layer] * nemoStride
+	return s.data[base : base+nemoHistory : base+nemoHistory], s.data[base+nemoHistory : base+nemoStride : base+nemoStride]
+}
+
+// NemoFFN extends a recurrent submission through the shared FFN.
+// Streams are updated only if the entire command buffer succeeds.
+type NemoFFN struct {
+	Up, Down               *Weight
+	Streams                [3][]float32
+	Mix, Write, Read, Norm []float32
+}
+
+// Delta computes a chunk of 24-head Nano recurrent attention. The six
+// input matrices and the output projection share one command buffer.
+func (n *NemoExperts) Delta(weights [7]*Weight, x, out []float32, state *NemoState, layer int, filter, a, dt, norm []float32, eps, minDecay float32, ffn *NemoFFN) bool {
+	const channels = 16896
+	count := len(x) / 3072
+	if count < 1 || count > 64 || len(x) != count*3072 || len(out) != len(x) ||
+		state == nil || state.buffer == nil || layer < 0 || layer >= len(state.slots)-1 || len(filter) != channels*4 ||
+		len(a) != 24 || len(dt) != 24 || len(norm) != 1536 {
+		return false
+	}
+	var handles [9]unsafe.Pointer
+	for i, rows := range [...]int{3072, 9216, 4608, 1536, 24, 72, 3072} {
+		cols := 3072
+		if i == 6 {
+			cols = 1536
+		}
+		w := weights[i]
+		if w == nil || w.ptr == nil || w.rows != rows || w.cols != cols {
+			return false
+		}
+		handles[i] = w.ptr
+	}
+	f := func(v []float32) *C.float { return (*C.float)(&v[0]) }
+	var s0, s1, s2, ffnNorm *C.float
+	var link [16]float32
+	if ffn != nil {
+		up, down := ffn.Up, ffn.Down
+		if up == nil || down == nil || up.ptr == nil || down.ptr == nil ||
+			up.cols != 3072 || up.rows != down.cols || down.rows != 3072 ||
+			len(ffn.Norm) != 3072 || len(ffn.Mix) != 9 || len(ffn.Write) != 3 || len(ffn.Read) != 3 ||
+			len(ffn.Streams[0]) != len(x) || len(ffn.Streams[1]) != len(x) || len(ffn.Streams[2]) != len(x) {
+			return false
+		}
+		handles[7], handles[8] = up.ptr, down.ptr
+		s0, s1, s2, ffnNorm = f(ffn.Streams[0]), f(ffn.Streams[1]), f(ffn.Streams[2]), f(ffn.Norm)
+		copy(link[:9], ffn.Mix)
+		copy(link[9:12], ffn.Write)
+		copy(link[12:15], ffn.Read)
+		link[15] = eps
+	}
+	n.ffnMu.Lock()
+	defer n.ffnMu.Unlock()
+	spare := len(state.slots) - 1
+	ok := n.ptr != nil && bool(C.gllm_nemo_delta(n.ptr, &handles[0], C.int(count), f(x), f(out),
+		state.buffer, C.int(state.slots[layer]), C.int(state.slots[spare]),
+		f(filter), f(a), f(dt), f(norm), C.float(eps), C.float(minDecay),
+		s0, s1, s2, f(link[:]), ffnNorm))
+	runtime.KeepAlive(ffn)
+	if ok {
+		state.slots[layer], state.slots[spare] = state.slots[spare], state.slots[layer]
+	}
+	runtime.KeepAlive(state)
+	runtime.KeepAlive(weights)
+	return ok
+}
+
 // FeedForward runs the up projection, capped squared ReLU and down
 // projection without transferring the hidden activation to the CPU.
 func (n *NemoExperts) FeedForward(up, down *Weight, x, out []float32) bool {
-	if up == nil || down == nil || up.ptr == nil || down.ptr == nil || up.cols != len(x) || up.rows != down.cols || down.rows != len(out) || len(x) == 0 || len(out) == 0 {
+	if up == nil || up.cols <= 0 {
+		return false
+	}
+	batch := len(x) / up.cols
+	if batch > 64 || down == nil || up.ptr == nil || down.ptr == nil || batch*up.cols != len(x) || up.rows != down.cols || batch*down.rows != len(out) || len(x) == 0 || len(out) == 0 {
 		return false
 	}
 	n.ffnMu.Lock()
 	defer n.ffnMu.Unlock()
-	ok := n.ptr != nil && bool(C.gllm_nemo_ffn(n.ptr, up.ptr, down.ptr, (*C.float)(&x[0]), (*C.float)(&out[0])))
+	ok := n.ptr != nil && bool(C.gllm_nemo_ffn(n.ptr, up.ptr, down.ptr, (*C.float)(&x[0]), (*C.float)(&out[0]), C.int(batch)))
 	runtime.KeepAlive(up)
 	runtime.KeepAlive(down)
 	return ok
@@ -1946,7 +2083,11 @@ type NemoRouting struct {
 	Epsilon          float32
 }
 
-func (n *NemoExperts) Eval(up, down []byte, upType, downType uint32, ids [10]uint32, x, out []float32, route *NemoRouting) bool {
+func (n *NemoExperts) Eval(up, down []byte, upType, downType uint32, ids []uint32, x, out []float32, route *NemoRouting) bool {
+	count := len(ids) / 10
+	if count < 1 || count > 64 || len(ids) != 10*count {
+		return false
+	}
 	u, d := nemoIQFormat(upType), nemoIQFormat(downType)
 	if u[1] == 0 || d[1] == 0 || len(x) == 0 || len(out) == 0 {
 		return false
@@ -1957,14 +2098,14 @@ func (n *NemoExperts) Eval(up, down []byte, upType, downType uint32, ids [10]uin
 	if route != nil {
 		a, b := route.Compress, route.Expand
 		if a == nil || b == nil || a.ptr == nil || b.ptr == nil ||
-			a.cols != len(x) || a.rows != 768 || b.cols != 768 || b.rows != len(out) ||
+			a.cols*count != len(x) || a.rows != 768 || b.cols != 768 || b.rows*count != len(out) ||
 			len(route.Norm) != 768 || len(route.Weights) != len(ids) {
 			return false
 		}
 		compress, expand = a.ptr, b.ptr
 		norm, weights = (*C.float)(&route.Norm[0]), (*C.float)(&route.Weights[0])
 		eps = C.float(route.Epsilon)
-	} else if len(x) != 768 || len(out) != 10*768 {
+	} else if count != 1 || len(x) != 768 || len(out) != 10*768 {
 		return false
 	}
 	const blocks = 768 * 4096 / 256
@@ -1979,7 +2120,7 @@ func (n *NemoExperts) Eval(up, down []byte, upType, downType uint32, ids [10]uin
 	ok := n.ptr != nil && bool(C.gllm_nemo_eval(n.ptr,
 		(*C.uint8_t)(&up[0]), (*C.uint8_t)(&down[0]),
 		(*C.uint32_t)(&ids[0]), (*C.uint32_t)(&formats[0][0]),
-		(*C.float)(&x[0]), (*C.float)(&out[0]), compress, expand, norm, weights, eps))
+		(*C.float)(&x[0]), (*C.float)(&out[0]), compress, expand, norm, weights, eps, C.int(count)))
 	runtime.KeepAlive(route)
 	return ok
 }
@@ -1991,7 +2132,7 @@ var inklingExpertsSource string
 var inklingExpertsBatchSource string
 
 var inklingExpertsInit = sync.OnceValue(func() bool {
-	source := C.CString(inklingExpertsSource + "\n" + inklingExpertsBatchSource)
+	source := C.CString(iq4Source + "\n" + inklingExpertsSource + "\n" + inklingExpertsBatchSource)
 	defer C.free(unsafe.Pointer(source))
 	return bool(C.gllm_metal_init_inkling(source))
 })
@@ -3314,11 +3455,20 @@ func matvecPackedSwiGLU(gate, up, down *Weight, inputSigns, hiddenSigns unsafe.P
 // PrepareQ4K prepares one quantized matrix. With noCopy, data must remain
 // mapped until Release; allocation failure returns nil without copying it.
 func PrepareQ4K(data []byte, rows, cols int, noCopy bool) *Weight {
-	data = quantizedWeightData(data, rows, cols, 256, 144)
+	return prepareBlockMatrix(data, rows, cols, noCopy, 144)
+}
+
+// PrepareIQ4XS prepares a packed matrix for Nano's dense FFN.
+func PrepareIQ4XS(data []byte, rows, cols int, noCopy bool) *Weight {
+	return prepareBlockMatrix(data, rows, cols, noCopy, 136)
+}
+
+func prepareBlockMatrix(data []byte, rows, cols int, noCopy bool, blockBytes int) *Weight {
+	data = quantizedWeightData(data, rows, cols, 256, blockBytes)
 	if len(data) == 0 {
 		return nil
 	}
-	ptr := C.gllm_metal_new_q4k(unsafe.Pointer(&data[0]), C.long(len(data)), C.int(rows), C.int(cols), C.bool(noCopy))
+	ptr := C.gllm_metal_new_block_matrix(unsafe.Pointer(&data[0]), C.long(len(data)), C.int(rows), C.int(cols), C.bool(noCopy), C.int(blockBytes))
 	if ptr == nil {
 		return nil
 	}
@@ -3371,21 +3521,9 @@ func DenseRowsPerGroup() int {
 	return rows
 }
 
-// PrepareQ5K uploads a Q5_K weight matrix. Unlike PrepareQ6K it allocates no
-// argmax/recent buffers: Q5_K is never the output projection, so the on-device
-// argmax path does not apply to it.
+// PrepareQ5K uploads a Q5_K weight matrix.
 func PrepareQ5K(data []byte, rows, cols int, noCopy bool) *Weight {
-	data = quantizedWeightData(data, rows, cols, 256, 176)
-	if len(data) == 0 {
-		return nil
-	}
-	ptr := C.gllm_metal_new_q5k(unsafe.Pointer(&data[0]), C.long(len(data)), C.int(rows), C.int(cols), C.bool(noCopy))
-	if ptr == nil {
-		return nil
-	}
-	w := &Weight{ptr: ptr, rows: rows, cols: cols}
-	runtime.SetFinalizer(w, Release)
-	return w
+	return prepareBlockMatrix(data, rows, cols, noCopy, 176)
 }
 
 func MatvecQ5K(w *Weight, x, out []float32) bool {
@@ -3671,9 +3809,12 @@ func MatvecQ8_0(w *Weight, x, out []float32) bool {
 	return ok != 0
 }
 
-// MatvecAttentionGroup submits Q, K, V and three additional projections together.
+// MatvecAttentionGroup submits Q, K, V and optionally three more projections.
 // Empty key and value inputs reuse the query activation buffer.
-func MatvecAttentionGroup(weights [6]*Weight, types [6]uint32, query, key, value []float32, outputs [6][]float32) bool {
+func MatvecAttentionGroup(weights []*Weight, types [6]uint32, query, key, value []float32, outputs [6][]float32) bool {
+	if len(weights) != 3 && len(weights) != 6 {
+		return false
+	}
 	var handles [6]unsafe.Pointer
 	var quant [6]C.uint32_t
 	for i, w := range weights {
@@ -3695,7 +3836,7 @@ func MatvecAttentionGroup(weights [6]*Weight, types [6]uint32, query, key, value
 	if len(value) > 0 {
 		valuePtr = ptr(value)
 	}
-	ok := C.gllm_metal_inkling_attention(&handles[0], &quant[0], ptr(query), keyPtr, valuePtr,
+	ok := C.gllm_metal_attention_group(C.int(len(weights)), &handles[0], &quant[0], ptr(query), keyPtr, valuePtr,
 		ptr(outputs[0]), ptr(outputs[1]), ptr(outputs[2]), ptr(outputs[3]), ptr(outputs[4]), ptr(outputs[5]))
 	runtime.KeepAlive(weights)
 	return bool(ok)

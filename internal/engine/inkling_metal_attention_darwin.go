@@ -5,6 +5,7 @@ package engine
 import metalbackend "github.com/SimonWaldherr/GopherLLM/internal/metal"
 
 type metalAttentionGroup struct {
+	count   int
 	weights [6]*metalbackend.Weight
 	types   [6]uint32
 	rows    [6]int
@@ -23,11 +24,14 @@ func prepareInklingMetalAttention(layer *inklingLayer, canBorrow func([]byte) bo
 	if bytes < 1<<20 {
 		return nil
 	}
-	return bindMetalAttentionGroup(matrices, true)
+	return bindMetalAttentionGroup(matrices[:], true)
 }
 
-func bindMetalAttentionGroup(matrices [6]Weight, borrow bool) *metalAttentionGroup {
-	w := &metalAttentionGroup{}
+func bindMetalAttentionGroup(matrices []Weight, borrow bool) *metalAttentionGroup {
+	if len(matrices) != 3 && len(matrices) != 6 {
+		return nil
+	}
+	w := &metalAttentionGroup{count: len(matrices)}
 	for i, matrix := range matrices {
 		if matrix.F32 == nil && matrix.Cols == matrices[0].Cols {
 			switch matrix.Type {
@@ -74,9 +78,9 @@ func inklingMetalAttention(w *metalAttentionGroup, sharedInput bool, buf *Decode
 
 func (w *metalAttentionGroup) project(query, key, value []float32, dests [6]*[]float32) bool {
 	var outputs [6][]float32
-	for i, dest := range dests {
+	for i, dest := range dests[:w.count] {
 		ensureLenNoClear(dest, w.rows[i])
 		outputs[i] = *dest
 	}
-	return metalbackend.MatvecAttentionGroup(w.weights, w.types, query, key, value, outputs)
+	return metalbackend.MatvecAttentionGroup(w.weights[:w.count], w.types, query, key, value, outputs)
 }

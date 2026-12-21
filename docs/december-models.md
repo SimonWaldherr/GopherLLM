@@ -86,8 +86,8 @@ decoding are unsupported for these two models.
   `aion` and the [alternate `relic` export](https://huggingface.co/gghfez/Relic-Y2K-20B-Chat-GGUF/tree/main)
   use this schedule. See the [MLX notes](mlx.md) for directory loading.
 - [Mistral 5 Nano](nemochonk.md) combines 32 recurrent blocks with eight
-  attention blocks. Metal stages the ten selected experts per routed layer
-  while the main path computes attention and the shared feed-forward network.
+  attention blocks. During prefill, Metal batches up to 64 tokens and
+  stages a shared copy of each selected expert per layer and batch.
 
 ## Verification
 

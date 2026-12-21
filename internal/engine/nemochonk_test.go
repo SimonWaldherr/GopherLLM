@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"slices"
@@ -128,7 +129,12 @@ func TestNemoChonkWorkspace(t *testing.T) {
 
 // A device can decline both projections after the parallel path has
 // started. The CPU fallback must not alias the shared FFN or the next layer.
-type nemoDecliningDevice struct{ calls int }
+type nemoDecliningDevice struct{ calls, batches int }
+
+func (*nemoDecliningDevice) newDeltaState(int) nemoSharedState { return nil }
+func (*nemoDecliningDevice) delta(*nemoLayer, *nemoState, []float32, []float32, float32, float32, *[3][]float32) bool {
+	return false
+}
 
 func (*nemoDecliningDevice) close()                                     {}
 func (*nemoDecliningDevice) feedForward(*nemoLayer, *DecodeBuffer) bool { return false }
@@ -137,6 +143,13 @@ func (*nemoDecliningDevice) routed(*nemoExperts, []ExpertScore, []float32, float
 }
 func (d *nemoDecliningDevice) project(*nemoExperts, []ExpertScore, []float32, []float32) bool {
 	d.calls++
+	return false
+}
+
+func (d *nemoDecliningDevice) prefill(_ context.Context, _ *Runner, cache *KVCache, _ *DecodeBuffer, _ []uint32) bool {
+	d.batches++
+	cache.nemo.history = []float32{1}
+	cache.nemo.recurrent = []float32{2}
 	return false
 }
 
@@ -162,7 +175,7 @@ func TestNemoChonkParallelFallback(t *testing.T) {
 	r := Runner{nemo: w, config: Config{Dim: dim, NHeads: 1, HeadDim: dim, ValueDim: dim, ExpertCount: 1, ExpertUsedCount: 1, ExpertWeightsScale: 1, RMSNormEps: 1e-5}}
 	r.standard.TokenEmbd = matrix(dim, 3)
 	r.standard.OutputNorm = link.norm
-	run := func(d nemoExpertDevice) []float32 {
+	run := func(d nemoDevice) []float32 {
 		w.device = d
 		cache := newKVCacheWithFormat(2, dim, dim, 3, kvF32)
 		cache.nemo = w.newState()
@@ -178,5 +191,31 @@ func TestNemoChonkParallelFallback(t *testing.T) {
 	declined := new(nemoDecliningDevice)
 	if got := run(declined); declined.calls != 6 || !slices.Equal(got, want) {
 		t.Fatalf("parallel fallback changed output (%d projections)", declined.calls)
+	}
+
+	t.Setenv("GOPHERLLM_NO_BATCH_PREFILL", "")
+	cache := newKVCacheWithFormat(2, dim, dim, 3, kvF32)
+	cache.nemo = w.newState()
+	var b DecodeBuffer
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	tokens := []uint32{0, 1, 2}
+	if err := r.prefillNemo(ctx, cache, &b, tokens, 0, nil); err != context.Canceled || declined.batches != 0 {
+		t.Fatalf("canceled prefill returned %v after %d batches", err, declined.batches)
+	}
+	if err := r.prefillNemo(t.Context(), cache, &b, tokens, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cache.nemo.history, []float32{0}) || !slices.Equal(cache.nemo.recurrent, []float32{0}) || !slices.Equal(b.XN, want[2*dim:]) {
+		t.Fatal("failed batch left partial state or changed the replayed output")
+	}
+
+	// A continuation must preserve both the prefix and recurrent state.
+	cache.nemo.history[0] = 7
+	if err := r.prefillNemo(t.Context(), cache, &b, tokens[1:], 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if declined.batches != 1 || cache.nemo.history[0] != 7 || !slices.Equal(b.XN, want[2*dim:]) {
+		t.Fatal("continuation reset the prefix or used fresh-prompt batching")
 	}
 }

@@ -540,7 +540,11 @@ func tryMetalDenseStep(c Config, w ModelWeights, k *KVCache, b *DecodeBuffer, to
 // A one-off request can exceed the retained KV budget. Its pinned caches
 // must not survive indirectly through the reusable activation workspace.
 func releaseTransientMetalCache(buf *DecodeBuffer, cache, retained *KVCache) {
-	if cache == retained || buf == nil || buf.metalDense == nil || buf.metalDense.cache != cache {
+	if cache == retained {
+		return
+	}
+	releaseNemoState(cache)
+	if buf == nil || buf.metalDense == nil || buf.metalDense.cache != cache {
 		return
 	}
 	buf.metalDense.close()

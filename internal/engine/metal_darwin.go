@@ -17,6 +17,7 @@ var metalFusedFFNEnabled = os.Getenv("GOPHERLLM_METAL_FUSED_FFN") != "0"
 type MetalWeight struct {
 	bf16   *metalbackend.Weight
 	packed *metalbackend.Weight
+	iq4xs  *metalbackend.Weight
 	q4     *metalbackend.Weight
 	q5     *metalbackend.Weight
 	q6     *metalbackend.Weight
@@ -449,6 +450,10 @@ func releaseMetalWeight(w *MetalWeight) {
 	if w.bf16 != nil {
 		metalbackend.Release(w.bf16)
 		w.bf16 = nil
+	}
+	if w.iq4xs != nil {
+		metalbackend.Release(w.iq4xs)
+		w.iq4xs = nil
 	}
 	if w.packed != nil {
 		metalbackend.Release(w.packed)

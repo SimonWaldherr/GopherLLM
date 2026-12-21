@@ -52,11 +52,16 @@ func TestInklingMetalAttention(t *testing.T) {
 	for i, typ := range formats {
 		matrices[i] = Weight{Raw: mapping.Bytes()[offsets[i]:offsets[i+1]], Type: typ, Rows: rows[i], Cols: cols}
 	}
-	group := bindMetalAttentionGroup(matrices, true)
+	group := bindMetalAttentionGroup(matrices[:], true)
 	if group == nil {
 		t.Fatalf("bind: %s", MetalError())
 	}
 	t.Cleanup(func() { releaseMetalAttentionGroup(group) })
+	qkv := bindMetalAttentionGroup(matrices[:3], true)
+	if qkv == nil {
+		t.Fatalf("bind QKV: %s", MetalError())
+	}
+	t.Cleanup(func() { releaseMetalAttentionGroup(qkv) })
 	withQ8Activations(false, func() {
 		var buf DecodeBuffer
 		for shared := range 2 {
@@ -67,6 +72,15 @@ func TestInklingMetalAttention(t *testing.T) {
 				t.Fatalf("dispatch: %s", MetalError())
 			}
 			out := [6][]float32{buf.Q, buf.K, buf.V, buf.inkling.rel, buf.inkling.sinks, buf.AttnGate}
+			if shared == 1 {
+				var short [3][]float32
+				if !qkv.project(buf.inkling.inputs[0], nil, nil, [6]*[]float32{&short[0], &short[1], &short[2]}) {
+					t.Fatal("QKV projection failed")
+				}
+				for i := range short {
+					assertMetalFiniteClose(t, short[i], out[i])
+				}
+			}
 			for i, matrix := range matrices {
 				x := buf.inkling.inputs[0]
 				if shared == 0 && (i == 1 || i == 2) {

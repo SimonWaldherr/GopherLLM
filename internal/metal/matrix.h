@@ -16,9 +16,22 @@ static const char* gllm_matrix_source =
 " return float(as_type<half>(ushort(ushort(b[0]) | (ushort(b[1])<<8))));\n"
 "}\n"
 "inline uchar4 bytes4(const device uchar* p) { return *((const device packed_uchar4*)p); }\n"
+// IQ4_XS stores one signed six-bit multiplier per 32 weights.
+"constant char iq4Codebook[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};\n"
+"inline float4 iq4_weights(const device uchar* row, uint col) {\n"
+" const device uchar* b=row+(col/256)*136;\n"
+" uint group=(col/32)%8;\n"
+" uint hi=(uint(b[2])|(uint(b[3])<<8))>>(group*2);\n"
+" uint lo=b[4+group/2]>>((group&1)*4);\n"
+" float scale=scale16(b)*float(int((lo&15)|((hi&3)<<4))-32);\n"
+" uchar4 q=bytes4(b+8+group*16+col%16);\n"
+" q=(col&16)?q>>4:q&15;\n"
+" return scale*float4(iq4Codebook[q.x],iq4Codebook[q.y],iq4Codebook[q.z],iq4Codebook[q.w]);\n"
+"}\n"
 // Four adjacent columns have the same scale and min. Unaligned packed
 // loads let one lane unpack them together without moving weight bytes.
 "inline float4 weight4_at(const device uchar* row, uint col) {\n"
+" if(quant==23)return iq4_weights(row,col);\n"
 " if(quant==41) {\n"
 "  const device uchar* b=row+(col/32)*20;\n"
 "  uchar4 q=bytes4(b+4+col%16);\n"
@@ -32,15 +45,17 @@ static const char* gllm_matrix_source =
 "  const device uchar* b=row+(col/32)*34;\n"
 "  return scale16(b)*float4(as_type<char4>(bytes4(b+2+col%32)));\n"
 " }\n"
-" if(quant==4) {\n"
-"  const device uchar* b=row+(col/256)*144;\n"
+" if(quant==4 || quant==5) {\n"
+"  const device uchar* b=row+(col/256)*(quant==5?176:144);\n"
 "  uint c=col%256, j=c/32;\n"
 "  const device uchar* sc=b+4;\n"
 "  uint s,m;\n"
 "  if(j<4) { s=sc[j]&63; m=sc[j+4]&63; }\n"
 "  else { s=(sc[j+4]&15)|((sc[j-4]>>6)<<4); m=(sc[j+4]>>4)|((sc[j]>>6)<<4); }\n"
-"  uchar4 q=bytes4(b+16+(c/64)*32+c%32);\n"
-"  return scale16(b)*float(s)*float4((j&1)?q>>4:q&15)-scale16(b+2)*float(m);\n"
+"  uchar4 q=bytes4(b+(quant==5?48:16)+(c/64)*32+c%32);\n"
+"  q=(j&1)?q>>4:q&15;\n"
+"  if(quant==5) q|=((bytes4(b+16+c%32)>>j)&1)<<4;\n"
+"  return scale16(b)*float(s)*float4(q)-scale16(b+2)*float(m);\n"
 " }\n"
 " const device uchar* b=row+(col/256)*210;\n"
 " uint c=col%256,h=c/128,part=(c%128)/32,lane=c%32;\n"
@@ -68,12 +83,14 @@ static const char* gllm_matrix_source =
 "  const device uchar* block=row+(col/32)*34;\n"
 "  return {block+2+part*4,nullptr,scale16(block),0,0,0};\n"
 " }\n"
-" if(quant==4) {\n"
-"  const device uchar* block=row+(col/256)*144;\n"
+" if(quant==4 || quant==5) {\n"
+"  const device uchar* block=row+(col/256)*(quant==5?176:144);\n"
 "  uint group=(col%256)/32;\n"
 "  const device uchar* sc=block+4;\n"
 "  uint s=group<4?sc[group]&63:(sc[group+4]&15)|((sc[group-4]>>6)<<4);\n"
 "  uint m=group<4?sc[group+4]&63:(sc[group+4]>>4)|((sc[group]>>6)<<4);\n"
+"  if(quant==5)return {block+48+((col%256)/64)*32+part*4,block+16+part*4,\n"
+"          scale16(block)*float(s),scale16(block+2)*float(m),0,group};\n"
 "  return {block+16+((col%256)/64)*32+part*4,nullptr,\n"
 "          scale16(block)*float(s),scale16(block+2)*float(m),0,(group&1)*4};\n"
 " }\n"
@@ -93,6 +110,7 @@ static const char* gllm_matrix_source =
 " if(quant==8)return w.scale*float4(as_type<char4>(q));\n"
 " if(quant==4)return w.scale*float4((q>>w.shift)&15)-w.minimum;\n"
 " uchar4 hi=bytes4(w.high+phase*16);\n"
+" if(quant==5)return w.scale*float4(((w.shift&1)?q>>4:q&15)|(((hi>>w.shift)&1)<<4))-w.minimum;\n"
 " q=(w.shift>=4?q>>4:q&15)|(((hi>>w.shift)&3)<<4);\n"
 " return (phase==0?w.scale:w.scale2)*float4(int4(q)-32);\n"
 "}\n"
@@ -192,7 +210,7 @@ static const char* gllm_matrix_source =
 typedef enum { MATRIX_NARROW, MATRIX_WIDE, MATRIX_SPLIT, MATRIX_NARROW_REUSE, MATRIX_SHORT, MATRIX_MODES } GLLMMatrixMode;
 
 static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t quant, GLLMMatrixMode mode) {
- enum { formats=5 };
+ enum { formats=7 };
  int format;
  switch(quant){
   case 4: format=0;break;
@@ -200,6 +218,8 @@ static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t q
   case 8: format=2;break;
   case 30: format=3;break;
   case GLLMDecodeQ41: format=4;break;
+  case 5: format=5;break;
+  case 23: format=6;break;
   default: return nil;
  }
  if(quant==30 && (mode==MATRIX_NARROW_REUSE || mode==MATRIX_SPLIT || mode==MATRIX_SHORT)) return nil;
@@ -216,7 +236,7 @@ static id<MTLComputePipelineState> gllm_metal_matrix_pipeline_variant(uint32_t q
    if(lib==nil)lib=[gllm_device newLibraryWithSource:[NSString stringWithUTF8String:gllm_matrix_source] options:nil error:&error];
    if(lib==nil) { gllm_set_error(@"failed to compile matrix prefill",error); return nil; }
    bool split=mode==MATRIX_SPLIT, wide=split || mode==MATRIX_WIDE;
-   bool compact=mode==MATRIX_SHORT, reuse_block=mode==MATRIX_NARROW_REUSE || compact;
+   bool compact=mode==MATRIX_SHORT, reuse_block=quant!=23 && (mode==MATRIX_NARROW_REUSE || compact);
    MTLFunctionConstantValues* values=[[MTLFunctionConstantValues alloc] init];
    [values setConstantValue:&quant type:MTLDataTypeUInt atIndex:0];
    [values setConstantValue:&wide type:MTLDataTypeBool atIndex:1];
@@ -255,11 +275,15 @@ static void gllm_metal_dispatch_matrix(id<MTLComputeCommandEncoder> enc, GLLMMet
  [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(128,1,1)];
 }
 
+static bool gllm_metal_matrix_enabled(void) {
+ const char* setting=getenv("GOPHERLLM_METAL_MATRIX");
+ return setting==NULL || strcmp(setting,"0")!=0;
+}
+
 static bool gllm_metal_encode_matrix(id<MTLComputeCommandEncoder> enc,GLLMMetalWeight* w,
  id<MTLBuffer> x,id<MTLBuffer> out,int batch,uint32_t quant) {
  if(batch<16 || w->cols%32!=0) return false;
- const char* setting=getenv("GOPHERLLM_METAL_MATRIX");
- if(setting!=NULL && strcmp(setting,"0")==0) return false;
+ if(!gllm_metal_matrix_enabled()) return false;
  int full=w->rows%32==0?batch-batch%64:0;
  id<MTLComputePipelineState> wide=full>0?gllm_metal_matrix_pipeline_variant(quant,MATRIX_WIDE):nil;
  if(wide==nil) full=0;

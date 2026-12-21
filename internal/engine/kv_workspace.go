@@ -135,7 +135,11 @@ func kvCacheStorageBytes(cache *KVCache) int64 {
 	}
 	bytes := positions * kvCacheBytes(1, cache.PerPosKDim, cache.PerPosVDim, 1, cache.kvFormat())
 	if s := cache.nemo; s != nil {
-		bytes += int64(len(s.recurrent)+len(s.history)) * 4
+		if s.shared != nil {
+			bytes += s.shared.Bytes()
+		} else {
+			bytes += int64(len(s.recurrent)+len(s.history)) * 4
+		}
 		for _, keys := range s.keys {
 			bytes += int64(cap(keys)) * 4
 		}
@@ -397,8 +401,13 @@ func (r *Runner) generationWorkspaceWithPrefix(cacheLen int, preservePrefix bool
 		r.prefixCache.qwen35MTP = nil
 	}
 	if r.kind == loadedNemoChonk {
-		if cache != old && cache == r.workspaceCache && old != nil && shapeCompatible {
-			cache.nemo = old.nemo
+		if cache != old && cache == r.workspaceCache && old != nil {
+			if shapeCompatible {
+				cache.nemo = old.nemo
+			} else {
+				// The sparse attention scratch also depends on the K/V format.
+				releaseNemoState(old)
+			}
 		}
 		if cache.nemo == nil {
 			cache.nemo = r.nemo.newState()

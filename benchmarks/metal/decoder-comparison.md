@@ -23,7 +23,10 @@ Unsloth's `Mainline_Support` file and rename `.gguf_file` to `.gguf`.
 `--backend cpu` runs without GPU offload. Use `--llama-prefix` and
 `--ggml-prefix` if the headers and libraries are installed outside the
 default prefixes. The macOS runner holds a shared lock for the duration of
-the comparison. Run it while other heavy workloads are idle.
+the comparison. Run it while other heavy workloads are idle. By default,
+the driver puts logs, binaries and the report in a temporary directory.
+Keep these local. When recording results, specify the chip, RAM, workload,
+builds and background load. A comparison on one Mac applies to that setup.
 
 `llama.cpp` tokenizes a fixed prose corpus once per model, then both engines
 receive its recorded IDs. After prefill, each decode step consumes the
@@ -32,7 +35,19 @@ compute one vocabulary selection per step and once at the end of prefill.
 GopherLLM uses the native greedy dispatch when available. `--readout logits`
 requests materialized logits in GopherLLM, the mode used by the llama.cpp
 driver. You can supply a different `--corpus` or replay `workload.ids` with
-`--ids` for one model.
+`--ids` for one model. For the reverse launch order pass `--go-first`
+with `--ids` from the first run. Each process starts once and reads
+the same input. For library-only source builds, record the exact revision
+with `--llama-source-ref` in addition to the benchmark driver's hash.
+
+With `--autoregressive`, only the prompt IDs are shared. Each decoder
+feeds back its own greedy choice for exactly `--decode-tokens` steps,
+including any steps after an end token. For example, 27 prompt IDs and
+45 steps produce 46 predictions including the one from prefill. The
+`--ids` file must contain exactly the prompt in this mode. If a choice
+differs, later positions can have different histories. The driver
+warns on divergence and records the number of consecutive matching
+predictions from the start in `matching_prefix_by_repetition`.
 
 The engines load once per configuration and restart logical model state for
 each repetition. The first pass appears separately from the median of the
@@ -41,7 +56,7 @@ vocabulary selection. The phases exclude model setup, tokenization, and
 conversation-prefix reuse. OS file caches remain in place. The isolated
 workload excludes chat formatting, streaming, and speculative decoding.
 
-The CPU llama.cpp run enables repacking, uses FP32 KV, and turns Flash
+By default the CPU llama.cpp run enables repacking, uses FP32 KV, and turns Flash
 Attention off. The Metal run offloads all eligible layers with llama.cpp's
 default KV precision and Flash Attention selection. GopherLLM uses the
 selected backend, core-only mmap prefaulting, and its runtime KV format.
@@ -49,6 +64,18 @@ Backend-specific strengths such as on-device argmax and Flash Attention
 contribute to the reported throughput. The logs record the KV settings and
 the actual resident Inkling step counts. CPU KV byte counts describe Go's
 host cache.
+
+For models that exceed the Metal working set, `--llama-cpu-moe` keeps
+routed expert weights on the CPU. Alternatively, `--llama-gpu-layers N`
+requests a positive number of GPU layers. Both require `--backend metal`.
+`--llama-no-repack` disables extra weight buffers on either backend.
+With a recent llama.cpp build such as b13555, combine `--llama-cpu-moe`
+and `--llama-moe-cache-mib 2048` to test a 2 GiB device cache. The
+comparison driver only compiles this API when requested.
+These options affect only llama.cpp. Check the command in `report.json`
+and the actual buffer placement in `llama.log`. See the
+[Nano comparison](../../docs/nemochonk.md#comparison-with-llamacpp)
+for an example on a 32 GiB Mac.
 
 On macOS, the harness runs each engine under `/usr/bin/time -l` to record
 process-lifetime `process_peak_rss_bytes` and `peak_footprint_bytes`. The
@@ -67,7 +94,7 @@ and, on macOS, the power source and system thermal state. They are taken
 outside the timed work. Thermal state is an operating-system category.
 [Apple thermal state reference](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum)
 
-The matches compare greedy choices along the same forced token
+By default, matches compare greedy choices along the same forced
 sequence. Model quality requires its own evaluation. The optional checkpoint
 hash runs after all timed samples.
 

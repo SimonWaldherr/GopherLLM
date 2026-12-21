@@ -74,6 +74,11 @@ def parse_args():
     parser.add_argument("models", nargs="+", type=Path)
     parser.add_argument("--backend", choices=("cpu", "metal"), default="metal")
     parser.add_argument("--threads", type=positive, default=8)
+    parser.add_argument("--llama-cpu-moe", action="store_true", help="keep llama.cpp expert weights on the CPU with Metal")
+    parser.add_argument("--llama-moe-cache-mib", type=positive, help="GPU cache for --llama-cpu-moe in MiB")
+    parser.add_argument("--autoregressive", action="store_true", help="feed each model its own greedy predictions after the prompt")
+    parser.add_argument("--llama-gpu-layers", type=positive, help="limit llama.cpp Metal offload to N layers")
+    parser.add_argument("--llama-no-repack", action="store_true", help="disable llama.cpp extra weight buffers")
     parser.add_argument("--prompt-tokens", type=positive, default=64)
     parser.add_argument("--decode-tokens", type=positive, default=32)
     parser.add_argument("--context", type=positive, default=256)
@@ -82,6 +87,8 @@ def parse_args():
     parser.add_argument("--kv-format", choices=("f32", "f16"), help="request the same K/V precision in both engines")
     parser.add_argument("--llama-prefix", type=Path, default=install / "llama.cpp" if install.name == "opt" else install)
     parser.add_argument("--ggml-prefix", type=Path, default=install / "ggml" if install.name == "opt" else install)
+    parser.add_argument("--go-first", action="store_true", help="run GopherLLM before llama.cpp with --ids")
+    parser.add_argument("--llama-source-ref", help="revision of a custom llama.cpp library build")
     parser.add_argument("--go-binary", type=Path, help="use an already-built decoder comparison test binary")
     parser.add_argument("--go-source-ref", help="identify the source used for --go-binary")
     parser.add_argument("--output", type=Path, help="create this output directory")
@@ -90,12 +97,18 @@ def parse_args():
     workload.add_argument("--corpus", type=Path, help="tokenize this UTF-8 file with llama.cpp")
     workload.add_argument("--ids", type=Path, help="reuse exact decimal input IDs for a single checkpoint")
     args = parser.parse_args()
+    if args.backend != "metal" and (args.llama_cpu_moe or args.llama_gpu_layers):
+        parser.error("llama.cpp GPU placement options require --backend metal")
+    if args.llama_moe_cache_mib and not args.llama_cpu_moe:
+        parser.error("--llama-moe-cache-mib requires --llama-cpu-moe")
     if args.prompt_tokens + args.decode_tokens > args.context:
         parser.error("prompt and decode must fit within --context")
     if args.warm_repeats == 2**31 - 1:
         parser.error("--warm-repeats must leave room for one warm-up")
     if args.backend == "metal" and platform.system() != "Darwin":
         parser.error("Metal requires macOS")
+    if args.go_first and not args.ids:
+        parser.error("--go-first requires --ids so tokenization cannot warm the model")
     if args.ids and len(args.models) != 1:
         parser.error("--ids must be paired with one checkpoint")
     if args.go_source_ref and not args.go_binary:
@@ -175,6 +188,7 @@ def build(args, output):
     logged([
         os.environ.get("CC", "cc"), "-O3", "-Wall", "-Wextra",
         *(["-x", "objective-c", "-framework", "Metal", "-framework", "Foundation"] if sys.platform == "darwin" else []),
+        *(["-DCOMPARE_MOE_CACHE"] if args.llama_moe_cache_mib else []),
         "-I", llama / "include", "-I", ggml / "include", HERE / "llama-decoder-compare.c",
         *(f"-L{lib}" for lib in libraries), *(f"-Wl,-rpath,{lib}" for lib in libraries),
         "-lllama", "-lggml", "-lggml-base", "-o", reference,
@@ -224,15 +238,22 @@ def compare(args, model, folder, reference, native, workload):
     runs = args.warm_repeats + 1
     ref_command = [reference, model, workload, ids, str(args.prompt_tokens), str(args.decode_tokens),
                    str(args.context), str(args.threads), str(runs), args.backend]
-    print(f"{model.name} · llama.cpp", flush=True)
-    llama_before = host_state()
+    if args.llama_cpu_moe:
+        ref_command.append("--cpu-moe")
+    if args.llama_moe_cache_mib:
+        ref_command.extend(["--moe-cache-mib", str(args.llama_moe_cache_mib)])
+    if args.autoregressive:
+        ref_command.append("--autoregressive")
+    if args.llama_gpu_layers:
+        ref_command.extend(["--gpu-layers", str(args.llama_gpu_layers)])
+    if args.llama_no_repack:
+        ref_command.append("--no-repack")
     settings = {"GOPHERLLM_COMPARE_KV_FORMAT": args.kv_format or ""}
-    memory = {"llama": measured(ref_command, folder / "llama.log", dict(os.environ, **settings))}
-    llama_after = host_state()
-
+    go_ids = args.ids.resolve(strict=True) if args.go_first else ids
     env = {
-        "GOPHERLLM_COMPARE_MODEL": str(model), "GOPHERLLM_COMPARE_IDS": str(ids),
+        "GOPHERLLM_COMPARE_MODEL": str(model), "GOPHERLLM_COMPARE_IDS": str(go_ids),
         "GOPHERLLM_COMPARE_METAL": "1" if args.backend == "metal" else "0",
+        "GOPHERLLM_COMPARE_AUTOREGRESSIVE": "1" if args.autoregressive else "0",
         "GOPHERLLM_COMPARE_LOGITS": "1" if args.readout == "logits" else "0",
         "GOPHERLLM_COMPARE_PROMPT": str(args.prompt_tokens), "GOPHERLLM_COMPARE_DECODE": str(args.decode_tokens),
         "GOPHERLLM_COMPARE_CONTEXT": str(args.context), "GOPHERLLM_COMPARE_THREADS": str(args.threads),
@@ -240,10 +261,20 @@ def compare(args, model, folder, reference, native, workload):
         **settings,
     }
     go_command = [native, "-test.run", "^TestDecoderComparison$", "-test.v"]
-    print(f"{model.name} · GopherLLM", flush=True)
-    gopher_before = host_state()
-    memory["gopherllm"] = measured(go_command, folder / "gopherllm.log", dict(os.environ, **env))
-    gopher_after = host_state()
+    commands = [
+        ("llama", "llama.cpp", ref_command, settings),
+        ("gopherllm", "GopherLLM", go_command, env),
+    ]
+    if args.go_first:
+        commands.reverse()
+    memory, host = {}, {}
+    for key, label, command, overrides in commands:
+        print(f"{model.name} · {label}", flush=True)
+        before = host_state()
+        memory[key] = measured(command, folder / f"{key}.log", dict(os.environ, **overrides))
+        host[key] = {"before": before, "after": host_state()}
+    if args.go_first and ids.read_bytes().split() != go_ids.read_bytes().split():
+        raise ValueError("the two engines received different token IDs")
 
     lhs_setup, lhs = records(folder / "llama.log", runs)
     rhs_setup, rhs = records(folder / "gopherllm.log", runs)
@@ -262,11 +293,18 @@ def compare(args, model, folder, reference, native, workload):
         "prediction_matches_by_repetition": [sum(x == y for x, y in zip(a["predictions"], b["predictions"])) for a, b in zip(lhs, rhs)],
         "predictions_per_repetition": expected,
         "commands": {"llama": list(map(str, ref_command)), "gopherllm": list(map(str, go_command)), "gopherllm_env": env},
-        "host": {
-            "llama": {"before": llama_before, "after": llama_after},
-            "gopherllm": {"before": gopher_before, "after": gopher_after},
-        },
+        "host": host,
+        "run_order": [key for key, *_ in commands],
     }
+    if args.autoregressive:
+        # After the first different token the decoders no longer see the same inputs.
+        prefixes = [
+            next((i for i, (x, y) in enumerate(zip(a["predictions"], b["predictions"])) if x != y), expected)
+            for a, b in zip(lhs, rhs)
+        ]
+        result["matching_prefix_by_repetition"] = prefixes
+        if min(prefixes) < expected:
+            print(f"  warning: greedy choices diverged, matching prefixes {prefixes} of {expected}", flush=True)
     for engine, setup, samples in (("llama", lhs_setup, lhs), ("gopherllm", rhs_setup, rhs)):
         warm = samples[1:]
         previous = setup
@@ -314,11 +352,13 @@ def main(args):
         "platform": platform.platform(), "processor": tool_output(["sysctl", "-n", "machdep.cpu.brand_string"]) or platform.processor(),
         "go_version": tool_output(["go", "version"]), "go_build": tool_output(["go", "version", "-m", native]),
         "llama_version": tool_output([args.llama_prefix.resolve() / "bin/llama-cli", "--version"]),
+        "llama_source_ref": args.llama_source_ref,
         "workspace_git_head": head, "workspace_git_status": tool_output(["git", "status", "--short"]),
         "go_source_ref": args.go_source_ref if args.go_binary else head,
         "llama_binary_sha256": digest(reference), "gopherllm_binary_sha256": digest(native),
         "backend": args.backend, "threads": args.threads, "context": args.context, "kv_format": args.kv_format,
         "prompt_tokens": args.prompt_tokens, "decode_tokens": args.decode_tokens, "warm_repeats": args.warm_repeats,
+        "autoregressive": args.autoregressive,
         "readout": args.readout, "inherited_gopherllm_env": {key: os.environ[key] for key in TUNING_VARIABLES if key in os.environ},
         "models": [],
     }

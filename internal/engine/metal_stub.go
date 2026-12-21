@@ -4,9 +4,11 @@ package engine
 
 import "context"
 
+func prepareNemoIQ4XS(Weight, bool) *MetalWeight { return nil }
+
 func prepareNemoLatent(Weight) *MetalWeight { return nil }
 
-func newNemoExpertDevice() nemoExpertDevice { return nil }
+func newNemoDevice() nemoDevice { return nil }
 
 type MetalWeight struct{}
 

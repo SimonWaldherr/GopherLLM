@@ -130,7 +130,9 @@ static llama_token evaluate(struct llama_context *ctx, struct llama_batch_ext *b
 }
 
 int main(int argc, char **argv) {
-    if (argc != 10) fail("usage: llama-decoder-compare MODEL CORPUS|@IDS IDS_OUT PROMPT DECODE CONTEXT THREADS RUNS cpu|metal");
+    if (argc < 10) fail("usage: llama-decoder-compare MODEL CORPUS|@IDS IDS_OUT PROMPT DECODE "
+                        "CONTEXT THREADS RUNS cpu|metal [--cpu-moe] [--gpu-layers N] "
+                        "[--no-repack] [--moe-cache-mib N] [--autoregressive]");
     const int32_t prompt = positive(argv[4]);
     const int32_t decode = positive(argv[5]);
     const int32_t length = positive(argv[6]);
@@ -150,9 +152,34 @@ int main(int argc, char **argv) {
     mp.n_gpu_layers = metal ? -1 : 0;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
     mp.use_extra_bufts = true;
+    // Match llama.cpp's --cpu-moe override. The array must outlive model loading.
+    struct llama_model_tensor_buft_override experts[] = {
+        {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps", ggml_backend_cpu_buffer_type()},
+        {NULL, NULL},
+    };
+    bool generate = false;
+#ifdef COMPARE_MOE_CACHE
+    size_t moe_cache = 0;
+#endif
+    for (int i = 10; i < argc; ++i) {
+        if (metal && !strcmp(argv[i], "--cpu-moe")) mp.tensor_buft_overrides = experts;
+        else if (metal && !strcmp(argv[i], "--gpu-layers") && i + 1 < argc) mp.n_gpu_layers = positive(argv[++i]);
+        else if (!strcmp(argv[i], "--no-repack")) mp.use_extra_bufts = false;
+        else if (!strcmp(argv[i], "--autoregressive")) generate = true;
+#ifdef COMPARE_MOE_CACHE
+        else if (metal && !strcmp(argv[i], "--moe-cache-mib") && i + 1 < argc) moe_cache = (size_t) positive(argv[++i]) << 20;
+#endif
+        else fail("invalid llama.cpp option");
+    }
+#ifdef COMPARE_MOE_CACHE
+    if (moe_cache && !mp.tensor_buft_overrides) fail("--moe-cache-mib requires --cpu-moe");
+#endif
     struct llama_model *model = llama_model_load_from_file(argv[1], mp);
     if (!model) fail("could not load model with llama.cpp");
     struct llama_context_params cp = llama_context_default_params();
+#ifdef COMPARE_MOE_CACHE
+    cp.moe_cache_size = moe_cache;
+#endif
     cp.n_ctx = length;
     cp.n_batch = prompt;
     cp.n_ubatch = prompt < 512 ? prompt : 512;
@@ -179,10 +206,11 @@ int main(int argc, char **argv) {
     puts("}");
     const struct llama_vocab *vocab = llama_model_get_vocab(model);
     const int32_t vocab_size = llama_vocab_n_tokens(vocab);
-    llama_token *tokens = workload(vocab, argv[2], prompt + decode);
+    const int32_t n_input = generate ? prompt : prompt + decode;
+    llama_token *tokens = workload(vocab, argv[2], n_input);
     FILE *output = fopen(argv[3], "w");
     if (!output) fail("could not write selected workload");
-    for (int32_t i = 0; i < prompt + decode; i++) {
+    for (int32_t i = 0; i < n_input; i++) {
         if (fprintf(output, "%" PRId32 "\n", tokens[i]) <= 0) fail("could not write token ID");
     }
     if (fclose(output)) fail("could not close workload file");
@@ -200,7 +228,8 @@ int main(int argc, char **argv) {
         const uint64_t prefill = monotonic_ns() - start;
         start = monotonic_ns();
         for (int32_t i = 0; i < decode; i++) {
-            predicted[i + 1] = evaluate(ctx, batch, tokens + prompt + i, 1, prompt + i, vocab_size);
+            const llama_token *input = generate ? &predicted[i] : tokens + prompt + i;
+            predicted[i + 1] = evaluate(ctx, batch, input, 1, prompt + i, vocab_size);
         }
         const uint64_t generation = monotonic_ns() - start;
         printf("COMPARE_JSON {\"phase\":\"sample\",\"rep\":%" PRId32 ",\"prefill_ns\":%" PRIu64

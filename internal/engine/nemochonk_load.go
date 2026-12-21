@@ -10,6 +10,7 @@ const (
 	nemoSteps      = 3
 	nemoChannels   = nemoHeads * (nemoKey + nemoSteps*(nemoKey+nemoValue))
 	nemoLatent     = 768
+	nemoSelected   = 10
 	nemoIndexHeads = 4
 	nemoIndexDim   = 128
 )
@@ -18,7 +19,6 @@ const (
 // before attention and its shared expert input after attention.
 type nemoLink struct{ read, write, mix, norm []float32 }
 type nemoGDP struct {
-	group             *metalAttentionGroup
 	gate, alpha, beta Weight
 	conv, a, dt, norm []float32
 }
@@ -34,6 +34,7 @@ type nemoExperts struct {
 type nemoLayer struct {
 	attn, ffn            nemoLink
 	q, k, v, o, up, down Weight
+	group                *metalAttentionGroup
 	gdp                  *nemoGDP
 	index                *nemoIndexer
 	moe                  *nemoExperts
@@ -45,13 +46,13 @@ type nemoWeights struct {
 	attentionLayers, topK int
 	indexEps, minDecay    float32
 	handles               []*Weight
-	device                nemoExpertDevice
+	device                nemoDevice
 }
 
 func (w *nemoWeights) release() {
 	for i := range w.layers {
-		if d := w.layers[i].gdp; d != nil && d.group != nil {
-			releaseMetalAttentionGroup(d.group)
+		if group := w.layers[i].group; group != nil {
+			releaseMetalAttentionGroup(group)
 		}
 	}
 	var free weightResourceReleaser
@@ -73,7 +74,7 @@ func (r *Runner) loadNemoChonk(data []byte, borrow, metal bool) error {
 	uintKey := func(key string) int { return int(g.GetU32(ns+key, 0)) }
 	bias, _ := g.GetString(ns + "router_bias_space")
 	if c.Dim != 3072 || c.NLayers < 1 || c.NLayers > 40 || c.NHeads != 16 || c.HeadDim != 256 || c.ValueDim != 256 ||
-		c.VocabSize != 262144 || c.MaxSeqLen <= 0 || c.MaxSeqLen > 1<<20 || c.ExpertCount != 512 || c.ExpertUsedCount != 10 ||
+		c.VocabSize != 262144 || c.MaxSeqLen <= 0 || c.MaxSeqLen > 1<<20 || c.ExpertCount != 512 || c.ExpertUsedCount != nemoSelected ||
 		uintKey("hyper_connection.count") != 3 || uintKey("ssm.group_count") != nemoHeads ||
 		uintKey("ssm.state_size") != nemoKey || uintKey("ssm.inner_size") != nemoHeads*nemoValue ||
 		uintKey("ssm.conv_kernel") != 4 || uintKey("ssm.time_step_rank") != nemoHeads ||
@@ -140,6 +141,8 @@ func (r *Runner) loadNemoChonk(data []byte, borrow, metal bool) error {
 		*dst, err = loadWeight(data, g.DataOffset, name, tensors, sizes, false, borrow, false, offload && !latent)
 		if latent && err == nil {
 			dst.Metal = prepareNemoLatent(*dst)
+		} else if err == nil && offload && dst.Metal == nil && (key == "ffn_up" || key == "ffn_down") {
+			dst.Metal = prepareNemoIQ4XS(*dst, borrow)
 		}
 		// Keep CPU inputs in FP32, including the small projections that
 		// stay on the host in Metal mode. Requantizing them can change the
@@ -177,15 +180,15 @@ func (r *Runner) loadNemoChonk(data []byte, borrow, metal bool) error {
 		prefix = fmt.Sprintf("blk.%d.", i)
 		l := &w.layers[i]
 		l.attn = link("attn")
+		// Mapped projections share a single Metal submission per block.
+		projection := func(dst *Weight, key string, rows int) {
+			loadMatrix(dst, key, c.Dim, rows, metal && !borrow)
+		}
 		switch kv[i] {
 		case 0:
 			l.slot = i - w.attentionLayers
 			l.gdp = &nemoGDP{}
 			d := l.gdp
-			// The six projections share the normalized input and one command buffer.
-			projection := func(dst *Weight, key string, rows int) {
-				loadMatrix(dst, key, c.Dim, rows, metal && !borrow)
-			}
 			projection(&l.q, "attn_q", nemoHeads*nemoKey)
 			projection(&l.k, "attn_k", nemoHeads*nemoSteps*nemoKey)
 			projection(&l.v, "attn_v", nemoHeads*nemoSteps*nemoValue)
@@ -193,7 +196,7 @@ func (r *Runner) loadNemoChonk(data []byte, borrow, metal bool) error {
 			projection(&d.alpha, "ssm_alpha", nemoHeads)
 			projection(&d.beta, "ssm_beta", nemoHeads*nemoSteps)
 			if metal && borrow && err == nil {
-				d.group = bindMetalAttentionGroup([6]Weight{l.q, l.k, l.v, d.gate, d.alpha, d.beta}, true)
+				l.group = bindMetalAttentionGroup([]Weight{l.q, l.k, l.v, d.gate, d.alpha, d.beta}, true)
 			}
 			matrix(&l.o, "attn_output", nemoHeads*nemoValue, c.Dim)
 			d.conv = vector("ssm_conv1d.weight", 4, nemoChannels)
@@ -205,9 +208,12 @@ func (r *Runner) loadNemoChonk(data []byte, borrow, metal bool) error {
 			w.attentionLayers++
 			l.index = &nemoIndexer{}
 			idx := l.index
-			matrix(&l.q, "attn_q", c.Dim, c.NHeads*c.HeadDim)
-			matrix(&l.k, "attn_k", c.Dim, c.HeadDim)
-			matrix(&l.v, "attn_v", c.Dim, c.ValueDim)
+			projection(&l.q, "attn_q", c.NHeads*c.HeadDim)
+			projection(&l.k, "attn_k", c.HeadDim)
+			projection(&l.v, "attn_v", c.ValueDim)
+			if metal && borrow && err == nil {
+				l.group = bindMetalAttentionGroup([]Weight{l.q, l.k, l.v}, true)
+			}
 			matrix(&l.o, "attn_output", c.NHeads*c.ValueDim, c.Dim)
 			matrix(&idx.q, "indexer.attn_q_b", c.Dim, nemoIndexHeads*nemoIndexDim)
 			matrix(&idx.k, "indexer.attn_k", c.Dim, nemoIndexDim)
@@ -249,7 +255,7 @@ func (r *Runner) loadNemoChonk(data []byte, borrow, metal bool) error {
 		return err
 	}
 	if metal {
-		w.device = newNemoExpertDevice()
+		w.device = newNemoDevice()
 	}
 	return nil
 }

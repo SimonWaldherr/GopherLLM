@@ -31,66 +31,54 @@ Reading previously unused experts from SSD can dominate latency.
 
 ## Execution
 
-* The three residual streams feed 32 recurrent blocks and eight multi-query
-  attention blocks. Storing only the 64 active value rows per recurrent head
-  halves the state matrix. Each request starts with cleared recurrent state.
-* Attention sees all positions through token 2,048. Beyond that point a
-  learned index selects 2,048 positions for each attention layer. Requests
-  that fit within the threshold need no index keys. At 4,096 positions
-  the eight attention layers use 32 MiB for F16 K/V and 16 MiB for FP32
-  index keys. The inspector excludes recurrent state and scratch buffers.
-* In each of 28 routed layers the router selects ten of 512 experts. A
-  correction bias affects selection only. The router reads the residual
-  streams before attention, so expert staging and evaluation can overlap
-  with attention and the shared feed-forward network (FFN).
-* Metal stages only the selected expert weights. One command buffer covers
-  Q8_0 compression, both expert projections, weighted reduction, RMSNorm
-  and Q8_0 expansion. The kernels read IQ1_S, IQ2_XXS, IQ2_XS and IQ2_S
-  weights directly. The dense Q4_K and shared Q5_K FFNs each run the two
-  projections and the soft-capped squared ReLU in a single submission.
-* Recurrent blocks submit six input projections together. CPU workers
-  apply the causal convolution in place, one group of heads per worker.
-  Each head processes its three state updates in order.
-* Text chat uses Tekken v15 and the checkpoint's default high reasoning
-  effort. Vision, Flash and draft layers are outside this decoder's scope.
+Nano has 32 recurrent blocks, eight multi-query attention blocks and
+three residual streams. Text chat uses Tekken v15 with high reasoning
+effort. Vision, Flash and draft layers are outside this decoder's scope.
 
-Set `GOPHERLLM_METAL_FUSED_FFN=0` before loading Nano to disable FFN
-fusion and the combined Q8_0 expert path. This saves about 136 MiB of
-Metal allocations on the tested checkpoint. Expert staging can still
-overlap with attention.
+* Metal processes fresh prompts in chunks of up to 64 tokens. Each of the
+  28 routed layers selects ten of 512 experts per token. Tokens in a chunk
+  share copies of the selected weights and keep their own mixing weights.
+  Two staging buffers alternate in groups of up to 32 distinct experts.
+* Recurrent blocks can submit the projections, convolution, state updates
+  and feed-forward network together. Go and Metal share the state. Each
+  layer writes its update to a spare slot and swaps slots only after the
+  GPU succeeds. If a batch fails, the decoder clears the recurrent state
+  and replays the prompt one token at a time.
+* Attention updates the K/V cache in token order. Beyond 2,048 positions
+  a learned index selects 2,048 positions per layer. At 4,096 positions,
+  F16 K/V uses 32 MiB and FP32 index keys use 16 MiB. These estimates
+  exclude recurrent state and scratch buffers. Long-context selection
+  has only been checked on synthetic inputs.
 
-## Metal throughput
+Use `GOPHERLLM_PREFILL_CHUNK=16` to reduce prompt scratch space or
+`GOPHERLLM_NO_BATCH_PREFILL=1` for token-by-token prefill. Setting
+`GOPHERLLM_METAL_FUSED_FFN=0` before loading the model also disables
+batched prefill and the combined Q8_0 expert projections.
 
-On 20 December 2026 the full checkpoint ran on a 32 GiB M2 Max with eight
-threads, F16 K/V, a 512-token context and core-only mmap prefaulting.
-`TestDecoderComparison` fed eight prompt tokens followed by twelve fixed
-tokens. The table shows median throughput across 12 measured runs per
-variant. The range gives the lowest and highest decode rates.
+## Comparison with llama.cpp
 
-| Variant | Prompt (tok/s) | Decode (tok/s) | Decode range (tok/s) |
-| --- | ---: | ---: | ---: |
-| A · Original sequential decoder | 7.30 | 6.38 | 3.19–9.82 |
-| B · Overlap, parallel convolution and fused dense and shared FFNs | 10.24 | 8.73 | 5.17–13.90 |
-| C · B plus the combined Q8_0 expert path (default) | 11.08 | 10.35 | 4.39–15.61 |
+These observations are from **one M2 Max with 32 GiB** on 20 December
+2026. Other chips, memory capacities and workloads can change both the
+rates and the ranking. The tests used the DMix file above, eight threads,
+F16 K/V and a 512-token context. Background builds and SSD paging varied.
 
-A temporary Go build overlay switched between the three paths on the
-same loaded weights, resetting the request state each time. Each of two
-processes ran `ABCCBA` three times followed by `ABC`. The first run of
-each variant in each process served as warmup. The [42 samples](../benchmarks/metal/nemochonk-2026-12-20.csv)
-include those six warmups. Every run matched the 13 greedy predictions from
-[llama.cpp b13445](https://github.com/ggml-org/llama.cpp/tree/b13445)
-on CPU with extra weight repacking disabled.
+With 64 fixed prompt tokens and 32 decode steps, combining the recurrent
+block and feed-forward network raised median prefill from 81.38 to 87.09
+tokens/s (+7%) across six alternating pairs. Decode was essentially
+unchanged (16.66 to 16.52 tokens/s). A repeat under heavy paging stopped
+after one complete four-run block, in which prefill was slower with fusion.
 
-Separate builds measured 2.45 GiB of Metal allocations before the change
-and 2.58 GiB with the new default. The optimized build reached 4.51 GiB
-peak RSS in a four-pass test. Metal allocations and RSS may overlap.
-Neither measures all memory needed to keep the checkpoint resident.
+In a short chat test, both decoders produced the same 46 greedy tokens.
+After one warmup, the two-run median decode rate was 19.94 tokens/s
+for GopherLLM and 10.53 for [llama.cpp b13556](https://github.com/ggml-org/llama.cpp/releases/tag/b13556).
+Peak RSS was 7.27 and 11.05 GiB respectively, while the macOS memory
+footprint was higher for GopherLLM (0.48 vs 0.28 GiB). RSS includes
+resident mapped weights. Neither metric measures total system memory use.
 
-The fixed history reuses expert pages. Concurrent builds and SSD paging
-affected timings. In a separate CLI run with an empty system prompt and
-temperature zero, the question “What is the capital of Germany? Answer in
-one word.” produced “Berlin”. Time to first token was 10.03 s and decode
-throughput was 6.49 tok/s across 46 generated tokens, including reasoning.
+llama.cpp used Metal with expert weights in CPU memory and extra repacking
+disabled. Full GPU offload was untested on this build. With a 2 GiB
+expert cache, each engine led on prefill in one of two fixed-input runs
+with the launch order reversed.
 
 ## Validation
 
@@ -100,34 +88,14 @@ GOPHERLLM_NEMOCHONK_GGUF="$nano" go test -tags metal ./internal/engine \
 go test ./internal/tokenizer -run Tekken
 ```
 
-An earlier CPU and Metal check used separate processes before the
-optimizations above. Metal ran first. The repeated rate is the median of
-three repetitions after the first pass. System load varied between
-processes, so use the interleaved runs above for the speed comparison.
-
-| Backend | First pass (tok/s) | Repeated (tok/s) | Peak RSS (GiB) | Metal allocations (GiB) |
-| --- | ---: | ---: | ---: | ---: |
-| GopherLLM CPU | 1.41 | 2.28 | 7.23 | — |
-| GopherLLM Metal | 0.61 | 4.31 | 4.42 | 2.45 |
-
-All four runs on each backend matched the 13 reference predictions.
-Requantizing host activations changed one of the Metal predictions, so
-Nano keeps those inputs in FP32. Long-context selection was tested on
-synthetic inputs only.
-
-To test the current Metal and CPU paths, use these input IDs in order,
-one per line in `nano.ids`. The first token is BOS. The expected
-predictions are `3339 1327 1050 8513 1044 22756 13225 1398 134890 17806 1032 8302 3974`.
+For the fixed-input comparison, use matching headers and libraries from
+a llama.cpp build with `nemochonk` support. The [comparison driver](../benchmarks/metal/decoder-comparison.md)
+writes to a temporary directory by default.
 
 ```sh
-printf '%s\n' 1 2599 9056 1398 26048 1460 19639 1046 1700 1032 \
-  1049 16557 28299 1327 3824 1398 5267 2117 6495 25166 > nano.ids
-for metal in 1 0; do
-  GOPHERLLM_COMPARE_MODEL="$nano" GOPHERLLM_COMPARE_IDS="$PWD/nano.ids" \
-  GOPHERLLM_COMPARE_METAL="$metal" GOPHERLLM_COMPARE_THREADS=8 \
-  GOPHERLLM_COMPARE_PROMPT=8 GOPHERLLM_COMPARE_DECODE=12 \
-  GOPHERLLM_COMPARE_CONTEXT=512 GOPHERLLM_COMPARE_RUNS=4 \
-  GOPHERLLM_COMPARE_KV_FORMAT=f16 GOPHERLLM_NO_METAL_WARMUP=1 \
-    go test -tags metal,benchusage ./internal/engine -run '^TestDecoderComparison$' -v -count=1
-done
+python3 benchmarks/metal/compare-decoders.py \
+  --llama-prefix "$llama" --ggml-prefix "$ggml" \
+  --backend metal --llama-cpu-moe --llama-no-repack --threads 8 \
+  --context 512 --kv-format f16 --readout logits \
+  --prompt-tokens 64 --decode-tokens 32 --warm-repeats 3 "$nano"
 ```

@@ -19,7 +19,8 @@ import (
 )
 
 // TestDecoderComparison is the GopherLLM side of benchmarks/metal/compare-decoders.py.
-// Each decode step consumes a recorded input ID independently of the prediction.
+// By default decode consumes recorded IDs. Autoregressive runs feed each
+// model its own predictions for the requested number of steps.
 func TestDecoderComparison(t *testing.T) {
 	path := os.Getenv("GOPHERLLM_COMPARE_MODEL")
 	if path == "" {
@@ -59,8 +60,13 @@ func TestDecoderComparison(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := strings.Fields(string(ids))
-	if len(fields) != prompt+decode {
-		t.Fatalf("got %d input IDs, want %d", len(fields), prompt+decode)
+	generate := os.Getenv("GOPHERLLM_COMPARE_AUTOREGRESSIVE") == "1"
+	required := prompt + decode
+	if generate {
+		required = prompt
+	}
+	if len(fields) != required {
+		t.Fatalf("got %d input IDs, want %d", len(fields), required)
 	}
 	started := time.Now()
 	r, _, err := RunnerFromPathWithOptions(path, LoadOptions{UseMetal: useMetal, Prefault: MmapPrefaultCore, LogWriter: os.Stderr})
@@ -113,7 +119,11 @@ func TestDecoderComparison(t *testing.T) {
 		stepTimes := make([]time.Duration, decode)
 		started = time.Now()
 		stepStarted := started
-		for i, token := range tokens[prompt:] {
+		for i := range decode {
+			token := predictions[i]
+			if !generate {
+				token = tokens[prompt+i]
+			}
 			var chosen uint32
 			var selected bool
 			if r.kind == loadedInkling {
@@ -209,6 +219,8 @@ func comparisonPrefill(r *Runner, cache *KVCache, buf *DecodeBuffer, tokens []ui
 	switch {
 	case r.canBatchQwen35Metal(cache) || r.canBatchQwen35():
 		err = r.prefillQwen35At(ctx, cache, buf, tokens, 0, output)
+	case r.kind == loadedNemoChonk:
+		err = r.prefillNemo(ctx, cache, buf, tokens, 0, output)
 	case r.kind == loadedInkling:
 		err = r.prefillInklingAt(ctx, cache, buf, tokens, 0, output)
 	case r.kind == loadedQwen4:
