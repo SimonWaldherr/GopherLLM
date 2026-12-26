@@ -7,14 +7,17 @@ import "strings"
 // Fresh state always comes from a device query (see Adapter), never from
 // retrieval documents -- see CONCEPT.md section 11.
 type Device struct {
-	ID       string
-	Name     string
-	Room     string
-	Aliases  []string // confirmed aliases only; see CONCEPT.md section 2 "Korrektur"
-	Kind     string   // e.g. "light"
-	State    map[string]any
-	StateAt  string // RFC3339, when State was last observed
-	StateSrc string // "device_readback" or similar; never "assumed"
+	ReadOnly, Sensitive bool
+	Description         string
+	RoomAliases         []string
+	ID                  string
+	Name                string
+	Room                string
+	Aliases             []string // confirmed aliases only; see CONCEPT.md section 2 "Korrektur"
+	Kind                string   // e.g. "light"
+	State               map[string]any
+	StateAt             string // RFC3339, when State was last observed
+	StateSrc            string // "device_readback" or similar; never "assumed"
 }
 
 // nameMatches reports whether q (already lowercased, trimmed) exactly
@@ -35,6 +38,14 @@ func (d Device) nameMatches(q string) bool {
 }
 
 func (d Device) roomMatches(q string) bool {
+	if strings.EqualFold(map[string]string{"küche": "kitchen", "wohnzimmer": "living room", "flur": "hallway", "kinderzimmer": "nursery"}[strings.ToLower(d.Room)], q) && q != "" {
+		return true
+	}
+	for _, alias := range d.RoomAliases {
+		if strings.EqualFold(q, alias) {
+			return true
+		}
+	}
 	return q == "" || strings.EqualFold(strings.TrimSpace(d.Room), q)
 }
 
@@ -47,10 +58,13 @@ func (d Device) roomMatches(q string) bool {
 // ever widen a candidate set into a clarification, never narrow it into a
 // silently wrong single pick.
 var deviceKindWords = map[string][]string{
-	"light": {"lampe", "licht", "leuchte"},
+	"light": {"lampe", "licht", "leuchte", "light", "lamp", "lights", "lichter", "lampen"},
 }
 
 func (d Device) kindMatchesWord(word string) bool {
+	if d.Kind == word {
+		return true
+	}
 	for _, w := range deviceKindWords[d.Kind] {
 		if w == word {
 			return true

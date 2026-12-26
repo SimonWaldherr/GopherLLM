@@ -10,6 +10,81 @@ durchsucht die eigene Wissensdatenbank und kann ausdrücklich
 angeforderte Wikipedia- und Websuchen mit Quellen beantworten. Die
 Standardkonfiguration startet im Textmodus mit simulierten Lampen.
 
+## Hestia 0.3.0 im Heimnetz
+
+Der Mac hält die Modelle auch bei geschlossenem Fenster bereit. Unter
+**Zuhause** kannst du den Start bei der Anmeldung, Mikrofon, Sprachausgabe,
+Satelliten und die optionale lokale Weboberfläche einstellen. „Nur lokal“
+deaktiviert Wikipedia und Websuche. Der Modelldownload ist in diesem Modus
+gesperrt. Lokale Modellimporte und konfigurierte Hausautomatisierung bleiben
+verfügbar. Die [Anleitung für iPad und iPhone](../../apps/HestiaSatellite/README.md)
+erklärt Kopplung, Aktivierung und Zugriffsrechte.
+
+Mit aktivierter lokaler Weboberfläche nutzt auch die CLI den laufenden Mac.
+Der folgende Aufruf startet keine eigene Modellinstanz.
+
+```sh
+cd cmd/hestia
+go run . -ask 'Wie warm ist es im Wohnzimmer?'
+```
+
+### openHAB 5
+
+Unter „Zuhause“ die HTTPS-Adresse ohne `/rest` und einen API-Token eingeben,
+Zugang prüfen, Items auswählen und die Räume kontrollieren. Für eine
+Installation auf demselben Rechner ist auch `http://127.0.0.1:8080`
+möglich. Für den separaten CLI-Server den Token über
+`HESTIA_OPENHAB_TOKEN` bereitstellen. Das Beispiel zeigt die Konfiguration
+ohne Geheimnisse.
+
+```json
+{
+  "local_only": true,
+  "room_aliases": {"Kuchl": "Küche"},
+  "openhab": {
+    "Endpoint": "https://openhab.local:8443",
+    "Persistence": true,
+    "Items": [
+      {"Item": "KitchenLight", "Feedback": "KitchenLightStatus", "Control": true,
+       "Room": "Küche", "Name": "Insel", "Aliases": ["Kochinsel"]},
+      {"Item": "KitchenTemperature", "Room": "Küche"},
+      {"Item": "MainMeter", "Room": "Haus"}
+    ]
+  },
+  "scenes": {
+    "Abend": [{"target": "Insel", "room": "Küche", "action": "on"}]
+  }
+}
+```
+
+- Nur ausgewählte Items sind verfügbar. Die Steuerung ist standardmäßig
+  gesperrt. Bei unklarer Semantik den Raum explizit setzen. Das optionale
+  Feld `Sensitive` verlangt lokale Bestätigung. Auch mit Steuerrecht können
+  Satelliten solche Geräte nicht schalten.
+- Hestia sendet pro Ziel einen Befehl und prüft das separate Rückmelde-Item
+  desselben Typs. Dieses muss tatsächliche Geräterückmeldungen liefern.
+  Ohne Rückmeldung oder bei Zeitüberschreitung bleibt das Ergebnis
+  `outcome_unknown`. Vor einem neuen Befehl den Zustand prüfen.
+  Die [openHAB-REST-Dokumentation](https://www.openhab.org/docs/configuration/restdocs.html)
+  und die [Ereignistypen](https://www.openhab.org/docs/developer/utils/events.html)
+  beschreiben die zugrunde liegenden Schnittstellen.
+- Die Präfixe `oh:`, `ha:` und `sim:` unterscheiden Plattformen. Wenn
+  zwei Integrationen dasselbe Gerät veröffentlichen, wähle es nur einmal
+  aus oder hinterlege etwa `"mirrors":{"ha:light.island":"oh:KitchenLight"}`.
+  Der linke Eintrag verliert seinen Ausführungspfad. `sensitive_devices`
+  akzeptiert eine Liste vollständiger IDs.
+- Ohne reales System startet das Demohaus. `"simulator":true` ergänzt es
+  bei Bedarf auch neben realen Geräten. „Aktiviere Szene Abend“ erfordert
+  Bestätigung. `"model_planner":true` erlaubt einem konfigurierten lokalen
+  Chatmodell, bis zu sechs Lichtaktionen zur Bestätigung vorzuschlagen.
+- Persistenzabfragen verwenden die lokale Zeitzone des Macs. Die letzte Nacht
+  reicht von 22 bis 6 Uhr, der Morgen beginnt um 6 Uhr. Der Energieverbrauch
+  ist die Differenz eines kumulativen Zählers in Wh oder kWh. Lücken von
+  mehr als 15 Minuten an den Intervallgrenzen, Zählerrücksetzungen und
+  abgeschnittene Ergebnisse verhindern die Berechnung. Für den letzten
+  Öffnungsvorgang sucht Hestia bis zu 30 Tage nach einem Zustandswechsel.
+  Das Demohaus erzeugt synthetische Temperatur- und Verbrauchskurven.
+
 ## Start
 
 Hestia ist ein separates Go-Modul. Es benötigt Go 1.27.3 oder neuer und einen
@@ -164,3 +239,31 @@ Assistant. [Home Assistant REST API](https://contributors.home-assistant.io/core
 
 `go test ./...` im Hauptrepo überspringt dieses verschachtelte Modul.
 Für Hestias Tests führe den Befehl zusätzlich in `cmd/hestia` aus.
+
+## Betrieb mit wenig Speicher
+
+Mit `"low_memory": true` lädt Hestia das Chatmodell über GopherLLMs
+CPU-Pfad mit bedarfsweiser Speicherabbildung. Die App begrenzt Antworten
+auf 24 Tokens und die Wartezeit für die Generierung auf 50 Sekunden.
+Die Einstellung betrifft weder die Spracherkennung noch die Größe der
+Modelldatei. Stark quantisierte IQ1-Modelle können beim Dekodieren trotz
+kleiner Dateien langsam sein. Für den normalen Licht- und Sensorbetrieb
+kann `chat_model_path` leer bleiben.
+
+Diese optionalen Integrationstests laufen im Verzeichnis `cmd/hestia`.
+Sie verwenden ausschließlich vorhandene Dateien und das simulierte Haus.
+Jeder Aufruf beendet seinen eigenen Modellprozess. Für die Sprachprobe
+werden bis zu 30 Sekunden Mono-PCM16LE mit 16 kHz ohne WAV-Header benötigt.
+
+```sh
+HESTIA_TEST_VOXTRAL=/pfad/voxtral.gguf HESTIA_TEST_PCM16=/pfad/probe.pcm \
+HESTIA_TEST_PHRASE="erwarteter Text" GOMAXPROCS=2 \
+  nice -n 12 go test -p 1 -tags metal -run '^TestLocalVoxtralTurn$' -count=1 -v ./internal/hestia
+
+HESTIA_TEST_MINISTRAL=/pfad/ministral.gguf GOMAXPROCS=2 \
+  nice -n 12 go test -p 1 -tags metal -run '^TestLocalMinistralTurn$' -count=1 -v ./internal/hestia
+```
+
+Der zweite Test prüft die freie Antwort des Modells getrennt vom
+regelbasierten, bestätigungspflichtigen Doppelbefehl. Die Tests laden
+keine Modelle aus dem Internet. Ohne Metal-Build entfällt `-tags metal`.

@@ -2,9 +2,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -16,6 +19,7 @@ import (
 )
 
 func main() {
+	ask := flag.String("ask", "", "send one text turn to a running loopback host without loading models")
 	configPath := flag.String("config", "", "path to a JSON config file (defaults if omitted)")
 	listenWord := flag.String("listen-word", "Computer", "activation phrase for hands-free mode (empty disables it)")
 	voxtralModelPath := flag.String("voxtral-model", "", "Voxtral Realtime GGUF (overrides the configured speech backend)")
@@ -33,6 +37,22 @@ func main() {
 			log.Fatalf("hestia: %v", err)
 		}
 		cfg = loaded
+	}
+	if *ask != "" {
+		body, _ := json.Marshal(map[string]string{"text": *ask})
+		client := http.Client{Timeout: time.Minute, Transport: &http.Transport{}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		response, e := client.Post("http://"+cfg.Listen+"/api/conversations/cli/turns", "application/json", bytes.NewReader(body))
+		if e != nil {
+			log.Fatal(e)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != 200 {
+			log.Fatal(response.Status)
+		}
+		if _, e = io.Copy(os.Stdout, response.Body); e != nil {
+			log.Fatal(e)
+		}
+		return
 	}
 	speechOptions := []hestia.SpeechConfig{
 		{Backend: hestia.SpeechVoxtral, ModelPath: *voxtralModelPath},
@@ -65,6 +85,7 @@ func main() {
 		}
 	})
 	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 5*time.Minute)
+	cfg.OpenToken = os.Getenv("HESTIA_OPENHAB_TOKEN")
 	runtime, err := hestia.OpenRuntime(loadCtx, cfg, os.Getenv("HESTIA_HA_TOKEN"), os.Stderr)
 	cancelLoad()
 	if err != nil {

@@ -23,11 +23,14 @@ func OpenRuntime(ctx context.Context, cfg Config, token string, logw io.Writer) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if cfg.LocalOnly {
+		cfg.Research = ResearchConfig{}
+	}
 	wiki, web, err := openSearch(cfg.Research)
 	if err != nil {
 		return nil, err
 	}
-	device, inventory, err := openDevices(ctx, cfg.HomeAssistant, token)
+	device, inventory, oh, err := openHome(ctx, cfg, token)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +71,7 @@ func OpenRuntime(ctx context.Context, cfg Config, token string, logw io.Writer) 
 	app := NewApp(journal, device, inventory, voice, knowledge)
 	app.ListenWord, app.Wikipedia, app.WebSearch = cfg.ListenWord, wiki, web
 	if cfg.ChatModelPath != "" {
-		chat, err := OpenAssistantChat(cfg.ChatModelPath)
+		chat, err := openAssistantChat(ctx, cfg.ChatModelPath, cfg.LowMemory)
 		if err != nil {
 			return nil, err
 		}
@@ -78,11 +81,23 @@ func OpenRuntime(ctx context.Context, cfg Config, token string, logw io.Writer) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if oh != nil {
+		watch, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); oh.Watch(watch) }()
+		runtime.closers = append(runtime.closers, func() error { cancel(); <-done; return nil })
+	}
+	app.scenes = cfg.Scenes
+	app.modelPlanner = cfg.ModelPlanner
+	app.directory = cfg.DataDir
 	runtime.App = app
 	return runtime, nil
 }
 
 func (r *Runtime) Close() error {
+	if r.App != nil {
+		_, _ = r.App.Admin(context.Background(), AdminRequest{Action: "stop"})
+	}
 	var errs []error
 	for i := len(r.closers) - 1; i >= 0; i-- {
 		errs = append(errs, r.closers[i]())
@@ -114,6 +129,17 @@ func openDevices(ctx context.Context, cfg HomeConfig, token string) (adapters.Ad
 		entities = []adapters.Entity{
 			{ID: "light_living_floor", Name: "Stehlampe", Room: "Wohnzimmer", Kind: "light"},
 			{ID: "light_living_ceiling", Name: "Deckenlampe", Room: "Wohnzimmer", Kind: "light"},
+			{ID: "hall", Name: "Flurlicht", Room: "Flur", Kind: "light"},
+			{ID: "nursery", Name: "Nachtlicht", Room: "Kinderzimmer", Kind: "light"},
+			{ID: "temp", Name: "Raumtemperatur", Room: "Wohnzimmer", Kind: "temperature"},
+			{ID: "ktemp", Name: "Temperatur", Room: "Küche", Kind: "temperature"},
+			{ID: "humidity", Name: "Luftfeuchte", Room: "Küche", Kind: "humidity"},
+			{ID: "heat", Name: "Heizung", Room: "Küche", Kind: "thermostat"},
+			{ID: "shade", Name: "Rollladen", Room: "Küche", Kind: "shutter"},
+			{ID: "window", Name: "Gartenfenster", Room: "Küche", Kind: "contact"},
+			{ID: "closed", Name: "Fenster", Room: "Kinderzimmer", Kind: "contact"},
+			{ID: "meter", Name: "Verbrauch", Room: "Haus", Kind: "energy"},
+			{ID: "load", Name: "Leistung", Room: "Haus", Kind: "power"},
 			{ID: "light_kitchen", Name: "Lampe", Room: "Küche", Kind: "light"},
 		}
 		adapter = adapters.NewSimulator(entities...)

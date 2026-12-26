@@ -86,6 +86,9 @@ func (j *Journal) Append(e Event) (Event, error) {
 			return Event{}, fmt.Errorf("syncing journal: %w", err)
 		}
 	}
+	if j.f == nil && len(j.events) >= 16000 {
+		j.events = append([]Event(nil), j.events[2000:]...)
+	}
 	j.events = append(j.events, e)
 	return e, nil
 }

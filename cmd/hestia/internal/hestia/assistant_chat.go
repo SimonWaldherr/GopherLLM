@@ -30,11 +30,20 @@ type assistantChatModel interface {
 // LocalAssistantChat loads a local GGUF once. The engine serializes inference
 // and owns its working memory. Hestia sends one new question per request.
 type LocalAssistantChat struct {
-	model assistantChatModel
+	model   assistantChatModel
+	compact bool
 }
 
 func OpenAssistantChat(path string) (*LocalAssistantChat, error) {
-	model, err := gopherllm.Open(context.Background(), path, gopherllm.WithMetal(gopherllm.MetalAvailable()))
+	return openAssistantChat(context.Background(), path, false)
+}
+
+func openAssistantChat(ctx context.Context, path string, compact bool) (*LocalAssistantChat, error) {
+	opts := []gopherllm.Option{gopherllm.WithMetal(gopherllm.MetalAvailable())}
+	if compact {
+		opts = []gopherllm.Option{gopherllm.WithOutOfCore(true), gopherllm.WithMmapPrefault(gopherllm.MmapPrefaultNone)}
+	}
+	model, err := gopherllm.Open(ctx, path, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("opening local chat model: %w", err)
 	}
@@ -43,7 +52,7 @@ func OpenAssistantChat(path string) (*LocalAssistantChat, error) {
 		_ = model.Close()
 		return nil, errors.New("local chat requires a generative GGUF model")
 	}
-	return &LocalAssistantChat{model: model}, nil
+	return &LocalAssistantChat{model: model, compact: compact}, nil
 }
 
 func (c *LocalAssistantChat) Close() error {
@@ -57,14 +66,23 @@ func (c *LocalAssistantChat) Answer(ctx context.Context, question string) (strin
 	if question == "" || len(question) > assistantQuestionBytes {
 		return "", errors.New("local chat question is empty or too long")
 	}
-	ctx, cancel := context.WithTimeout(ctx, assistantReplyTimeout)
+	timeout := assistantReplyTimeout
+	if c.compact {
+		timeout = 50 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	prompt, limit := assistantSystemPrompt, assistantReplyTokens
+	if c.compact {
+		prompt = "Answer briefly. No tools or devices."
+		limit = 24
+	}
 	result, err := c.model.Chat(ctx, []gopherllm.ChatMessage{gopherllm.UserMessage(question)},
-		gopherllm.WithSystemPrompt(assistantSystemPrompt),
-		gopherllm.WithMaxTokens(assistantReplyTokens),
+		gopherllm.WithSystemPrompt(prompt),
+		gopherllm.WithMaxTokens(limit),
 		gopherllm.WithTemperature(0),
 		gopherllm.WithToolChoice("none"),
 	)

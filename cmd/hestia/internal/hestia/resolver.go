@@ -34,11 +34,26 @@ func Resolve(inv Inventory, p Proposal) (ResolveResult, error) {
 		return ResolveResult{}, fmt.Errorf("resolve: proposal intent %q is not device_action", p.Intent)
 	}
 
+	if len(p.Steps) > 0 {
+		return resolveSteps(inv, p.Steps)
+	}
 	if p.Scope == "group" {
 		if p.RoomPhrase == "" {
 			return ResolveResult{}, fmt.Errorf("resolve: group scope requires an explicit room phrase")
 		}
-		matches := inv.FindByRoom(p.RoomPhrase)
+		var matches []Device
+		kind := p.TargetPhrase
+		if kind == "" {
+			kind = "light"
+		}
+		if p.Exclude != "" && len(inv.FindByRoom(p.Exclude)) == 0 {
+			return ResolveResult{}, fmt.Errorf("unknown exclusion")
+		}
+		for _, d := range inv.Devices {
+			if d.Kind == kind && (p.RoomPhrase == "*" || d.roomMatches(p.RoomPhrase)) && (p.Exclude == "" || !d.roomMatches(p.Exclude)) {
+				matches = append(matches, d)
+			}
+		}
 		if len(matches) == 0 {
 			return ResolveResult{Outcome: ResolveNone}, nil
 		}

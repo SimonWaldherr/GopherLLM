@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
+	"time"
 
 	"github.com/SimonWaldherr/GopherLLM/cmd/hestia/internal/hestia/adapters"
 )
@@ -37,6 +39,19 @@ func ExecuteSingle(ctx context.Context, adapter adapters.Adapter, device Device,
 		// should retry blindly.
 		return nil, fmt.Errorf("executor: action applied but state readback failed: %w: %v", ErrOutcomeUnknown, err)
 	}
+	if strings.HasPrefix(device.ID, "oh:") {
+		for n := 0; n < 4 && !confirmedState(after, action, args); n++ {
+			select {
+			case <-ctx.Done():
+				return nil, ErrOutcomeUnknown
+			case <-time.After(250 * time.Millisecond):
+			}
+			after, err = adapter.State(ctx, device.ID)
+			if err != nil {
+				return nil, ErrOutcomeUnknown
+			}
+		}
+	}
 	if !confirmedState(after, action, args) {
 		return nil, fmt.Errorf("executor: readback has not confirmed the requested state: %w", ErrOutcomeUnknown)
 	}
@@ -45,6 +60,14 @@ func ExecuteSingle(ctx context.Context, adapter adapters.Adapter, device Device,
 
 func confirmedState(state adapters.State, action string, args map[string]any) bool {
 	switch action {
+	case "set_color":
+		h, ok := percentage(state["hue"])
+		want, valid := percentage(args["hue"])
+		return ok && valid && math.Abs(h-want) <= 1 && state["saturation"] == float64(100) && confirmedState(state, "set_brightness", args)
+	case "set_temperature", "set_position":
+		v, ok := percentage(state["number"])
+		w, valid := percentage(args[action[4:]])
+		return ok && valid && math.Abs(v-w) < 0.01
 	case "set_power":
 		power, ok := state["power"].(bool)
 		return ok && power == args["power"]

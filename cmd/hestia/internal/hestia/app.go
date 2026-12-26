@@ -24,6 +24,8 @@ var ErrOutcomeUnknown = errors.New("hestia: action outcome unknown")
 // Executor wie Texteingabe, einschließlich sichtbarer
 // Transkriptrevisionen."
 type App struct {
+	adminMu    sync.Mutex
+	hub        *Hub
 	Journal    *Journal
 	Adapter    adapters.Adapter
 	Inventory  Inventory
@@ -34,9 +36,14 @@ type App struct {
 	WebSearch  SearchProvider
 	Chat       AssistantChat
 
-	mu    sync.Mutex
-	turns map[string]*Turn
-	voice map[string]*VoiceSession // turnID -> in-progress recording
+	scenes       map[string][]Step
+	modelPlanner bool
+	directory    string
+	refs         map[string]reference
+	writes       sync.Mutex
+	mu           sync.Mutex
+	turns        map[string]*Turn
+	voice        map[string]*VoiceSession // turnID -> in-progress recording
 }
 
 // NewApp constructs an App. inventory is the full server-side device set;
@@ -70,6 +77,13 @@ func (a *App) Turn(turnID string) (*Turn, bool) {
 // another request moves the turn to its next state.
 func (a *App) storeTurn(t *Turn) {
 	a.mu.Lock()
+	if len(a.turns) >= 2048 {
+		for id, old := range a.turns {
+			if old.Status != TurnCapturing && old.Status != TurnReady && time.Since(old.created) > 2*time.Minute {
+				delete(a.turns, id)
+			}
+		}
+	}
 	a.turns[t.ID] = t
 	a.mu.Unlock()
 }
@@ -104,15 +118,33 @@ func (a *App) ProcessText(ctx context.Context, conversationID, text string) (*Tu
 // and FinishVoiceTurn funnel through, satisfying CONCEPT.md section 15
 // step 3's "Sprachauftrag steuert den gleichen Executor wie Texteingabe".
 func (a *App) interpretAndAct(ctx context.Context, t *Turn) {
+	if ctx.Err() != nil {
+		t.Status = TurnCancelled
+		return
+	}
+	t.created = time.Now()
 	t.Status = TurnInterpreting
-	proposal := ParseTextProposal(t.InputText)
+	start := time.Now()
+	proposal := a.plan(ctx, t)
+	t.Timing = map[string]int64{"plan_ms": time.Since(start).Milliseconds()}
+	defer func() { localize(ctx, t); t.Timing["total_ms"] = time.Since(start).Milliseconds() }()
 	t.Proposal = &proposal
 	a.journal(t.ConversationID, t.ID, "plan.proposed", map[string]any{
 		"intent": string(proposal.Intent), "action": proposal.Action,
 		"target_phrase": proposal.TargetPhrase, "room_phrase": proposal.RoomPhrase, "scope": proposal.Scope,
 	})
 
+	if _, sat := remote(ctx); sat && (proposal.Intent == IntentKnowledgeQuery || proposal.Intent == IntentWikipediaSearch || proposal.Intent == IntentWebSearch) {
+		t.Status = TurnFailed
+		t.Result = "Nur am Mac verfügbar. / Available on the Mac only."
+		return
+	}
 	switch proposal.Intent {
+	case IntentSensor:
+		a.answerSensor(ctx, t, proposal)
+	case IntentClarificationResponse:
+		t.Status = TurnCompleted
+		t.Result = "Welcher Raum? / Which room?"
 	case IntentCancel:
 		t.Status = TurnCancelled
 		t.Result = "Auftrag abgebrochen."
@@ -297,6 +329,11 @@ func (a *App) answerKnowledgeQuery(ctx context.Context, t *Turn, query string) {
 }
 
 func (a *App) resolveAndAct(ctx context.Context, t *Turn, proposal Proposal) {
+	if s, ok := remote(ctx); ok && !s.Control {
+		t.Status = TurnFailed
+		t.Result = "Nur Lesen."
+		return
+	}
 	result, err := Resolve(a.Inventory, proposal)
 	if err != nil {
 		t.Status = TurnFailed
@@ -315,12 +352,25 @@ func (a *App) resolveAndAct(ctx context.Context, t *Turn, proposal Proposal) {
 		t.Result = "Mehrdeutig: bitte ein Gerät auswählen."
 		a.journal(t.ConversationID, t.ID, "clarification.requested", map[string]any{"candidate_count": len(result.Candidates)})
 	case ResolveGroup:
+		if len(proposal.Steps) > 0 {
+			t.Candidates = result.Candidates
+			t.Status = TurnClarifying
+			t.Result = describeSteps(proposal.Steps)
+			a.journal(t.ConversationID, t.ID, "group.confirmation_requested", map[string]any{"candidate_count": len(result.Candidates)})
+			return
+		}
 		t.Candidates = result.Candidates
 		t.Status = TurnClarifying
 		t.Result = fmt.Sprintf("Gruppenaktion für %d Geräte: bitte bestätigen.", len(result.Candidates))
 		a.journal(t.ConversationID, t.ID, "group.confirmation_requested", map[string]any{"candidate_count": len(result.Candidates)})
 	case ResolveSingle:
 		device := result.Candidates[0]
+		if device.Sensitive || proposal.Suggested {
+			t.Candidates = result.Candidates
+			t.Status = TurnClarifying
+			t.Result = fmt.Sprintf("%s %v bestätigen?", proposal.Action, proposal.Arguments)
+			return
+		}
 		t.ResolvedTarget = &device
 		a.journal(t.ConversationID, t.ID, "resolve.single", map[string]any{"device_id": device.ID})
 		a.execute(ctx, t, []Device{device}, proposal.Action, proposal.Arguments)
@@ -341,6 +391,7 @@ func (a *App) Confirm(ctx context.Context, turnID, deviceID string) (*Turn, erro
 		a.journal(t.ConversationID, t.ID, "clarification.answered", map[string]any{"device_id": targets[0].ID})
 	}
 	a.execute(ctx, t, targets, t.Proposal.Action, t.Proposal.Arguments)
+	localize(ctx, t)
 	a.storeTurn(t)
 	return t, nil
 }
@@ -375,13 +426,77 @@ func (a *App) claimConfirmation(turnID, deviceID string) (*Turn, []Device, error
 	ready.Status = TurnReady
 	a.turns[turnID] = &ready
 	next := ready
+	next.Timing = map[string]int64{}
 	return &next, targets, nil
 }
 
 func (a *App) execute(ctx context.Context, t *Turn, targets []Device, action string, args map[string]any) {
+	start := time.Now()
+	defer func() { t.Timing["device_ms"] = time.Since(start).Milliseconds() }()
+	a.writes.Lock()
+	defer a.writes.Unlock()
+	s, remoteClient := remote(ctx)
+	names := map[string]bool{}
+	for _, d := range targets {
+		key := strings.ToLower(d.Room + "\x00" + d.Name)
+		if names[key] {
+			t.Status = TurnFailed
+			t.Result = "Doppeltes Gerät. Bitte Zuordnung prüfen."
+			return
+		}
+		names[key] = true
+		if d.ReadOnly || remoteClient && (!s.Control || d.Sensitive) || action == "set_power" && d.Kind != "light" && d.Kind != "switch" || action == "set_brightness" && d.Kind != "light" {
+			t.Status = TurnFailed
+			t.Result = "Aktion nicht erlaubt."
+			return
+		}
+	}
+	if action == "set_color" {
+		if len(targets) != 1 || targets[0].Kind != "light" {
+			t.Status = TurnFailed
+			t.Result = "Farbe nicht verfügbar."
+			return
+		}
+		st, e := a.Adapter.State(ctx, targets[0].ID)
+		v, ok := percentage(st["brightness"])
+		if e != nil || !ok {
+			t.Status = TurnFailed
+			t.Result = "Kein aktueller Messwert."
+			return
+		}
+		if v == 0 {
+			v = 100
+		}
+		args = map[string]any{"hue": args["hue"], "brightness": v}
+	}
+	if t.Proposal.Delta != 0 {
+		if len(targets) != 1 {
+			t.Status = TurnFailed
+			return
+		}
+		st, e := a.Adapter.State(ctx, targets[0].ID)
+		key := "number"
+		if action == "set_brightness" {
+			key = "brightness"
+		}
+		v, ok := percentage(st[key])
+		if e != nil || !ok {
+			t.Status = TurnFailed
+			t.Result = "Kein aktueller Messwert."
+			return
+		}
+		v += t.Proposal.Delta
+		if action == "set_brightness" {
+			v = max(0, min(100, v))
+		}
+		args = map[string]any{action[4:]: v}
+	}
 	t.Status = TurnExecuting
 	a.journal(t.ConversationID, t.ID, "execution.started", map[string]any{"action": action, "target_count": len(targets)})
 
+	if len(t.Proposal.Steps) == 1 {
+		args = map[string]any{"power": t.Proposal.Steps[0].Action == "on"}
+	}
 	if len(targets) == 1 {
 		state, err := ExecuteSingle(ctx, a.Adapter, targets[0], action, args)
 		if err != nil {
@@ -397,7 +512,15 @@ func (a *App) execute(ctx context.Context, t *Turn, targets []Device, action str
 			return
 		}
 		t.Status = TurnCompleted
-		if state["power"] == false {
+		if t.ResolvedTarget != nil {
+			d := *t.ResolvedTarget
+			d.State = state
+			t.ResolvedTarget = &d
+			a.remember(t, d)
+		}
+		if action == "set_temperature" || action == "set_position" {
+			t.Result = fmt.Sprint(targets[0].Name, " ", state["value"])
+		} else if state["power"] == false {
 			t.Result = targets[0].Name + " ist aus."
 		} else if brightness, ok := percentage(state["brightness"]); action == "set_brightness" && ok {
 			t.Result = fmt.Sprintf("%s leuchtet mit %.0f Prozent.", targets[0].Name, brightness)
@@ -408,7 +531,15 @@ func (a *App) execute(ctx context.Context, t *Turn, targets []Device, action str
 		return
 	}
 
-	results := ExecuteGroup(ctx, a.Adapter, targets, action, args)
+	var results map[string]error
+	if len(t.Proposal.Steps) > 0 {
+		results = map[string]error{}
+		for i, d := range targets {
+			_, results[d.ID] = ExecuteSingle(ctx, a.Adapter, d, action, map[string]any{"power": t.Proposal.Steps[i].Action == "on"})
+		}
+	} else {
+		results = ExecuteGroup(ctx, a.Adapter, targets, action, args)
+	}
 	failures := 0
 	uncertain := false
 	for id, err := range results {

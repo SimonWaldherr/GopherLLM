@@ -16,8 +16,11 @@ import (
 	"path/filepath"
 	"runtime/cgo"
 	"strings"
+	"unsafe"
 
 	"github.com/SimonWaldherr/GopherLLM/cmd/hestia/internal/hestia"
+	"github.com/SimonWaldherr/GopherLLM/cmd/hestia/internal/hestia/adapters"
+	"github.com/SimonWaldherr/GopherLLM/speech"
 )
 
 type desktopRuntime struct {
@@ -27,6 +30,11 @@ type desktopRuntime struct {
 
 //export hestia_open
 func hestia_open(config, dataDir, token *C.char, op uintptr, errorOut **C.char) uintptr {
+	return hestia_host_open(config, dataDir, token, nil, op, errorOut)
+}
+
+//export hestia_host_open
+func hestia_host_open(config, dataDir, token, openToken *C.char, op uintptr, errorOut **C.char) uintptr {
 	ctx, err := operationContext(op)
 	if err == nil {
 		var cfg hestia.Config
@@ -37,10 +45,15 @@ func hestia_open(config, dataDir, token *C.char, op uintptr, errorOut **C.char) 
 				setError(errors.New("Hestia data directory must be absolute"), errorOut)
 				return 0
 			}
-			// The native host controls its resident speech model and microphone.
-			cfg.Speech, cfg.VoxtralModelPath = hestia.SpeechConfig{}, ""
+			cfg.OpenToken = C.GoString(openToken)
 			var core *hestia.Runtime
 			core, err = hestia.OpenRuntime(ctx, cfg, C.GoString(token), io.Discard)
+			if err == nil && cfg.LoopbackWeb {
+				err = core.ServeLoopback(cfg)
+				if err != nil {
+					_ = core.Close()
+				}
+			}
 			if err == nil {
 				setError(nil, errorOut)
 				return uintptr(cgo.NewHandle(&desktopRuntime{gate: make(chan struct{}, 1), core: core}))
@@ -126,5 +139,48 @@ func hestia_add_document(handle uintptr, title, text *C.char, op uintptr, errorO
 			return nil, err
 		}
 		return result, nil
+	})
+}
+
+//export hestia_admin
+func hestia_admin(handle uintptr, request *C.char, op uintptr, errorOut **C.char) *C.char {
+	var r hestia.AdminRequest
+	if e := json.Unmarshal([]byte(C.GoString(request)), &r); e != nil {
+		return cResult("", e, errorOut)
+	}
+	// Discovery also works while a previously configured backend is offline.
+	if r.Action == "discover" {
+		ctx, e := operationContext(op)
+		if e != nil {
+			return cResult("", e, errorOut)
+		}
+		items, e := adapters.Discover(ctx, r.Endpoint, r.Token)
+		if e != nil {
+			return cResult("", e, errorOut)
+		}
+		b, e := json.Marshal(hestia.HostStatus{Items: items})
+		return cResult(string(b), e, errorOut)
+	}
+	return hestiaCall(handle, op, errorOut, func(ctx context.Context, a *hestia.App) (any, error) { return a.Admin(ctx, r) })
+}
+
+//export hestia_transcribe
+func hestia_transcribe(handle uintptr, samples *C.int16_t, count C.int, phrase *C.char, op uintptr, errorOut **C.char) *C.char {
+	return hestiaCall(handle, op, errorOut, func(ctx context.Context, a *hestia.App) (any, error) {
+		if count <= 0 || count > hestia.MaxVoicePCMBytes/2 || samples == nil {
+			return nil, errors.New("invalid PCM")
+		}
+		text, e := a.Speech.TranscribePCM16(ctx, C.GoBytes(unsafe.Pointer(samples), count*2))
+		if e != nil {
+			return nil, e
+		}
+		if word := C.GoString(phrase); word != "" {
+			p, e := speech.ParseWakePhrase(word)
+			if e != nil {
+				return nil, e
+			}
+			text, _ = p.Match(text)
+		}
+		return text, nil
 	})
 }

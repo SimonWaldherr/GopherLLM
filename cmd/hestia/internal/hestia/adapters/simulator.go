@@ -25,7 +25,15 @@ func NewSimulator(entities ...Entity) *Simulator {
 	}
 	for _, e := range entities {
 		s.byID[e.ID] = e
-		s.state[e.ID] = State{"power": false}
+		s.state[e.ID] = State{"power": false, "brightness": 0}
+		switch e.Kind {
+		case "contact":
+			s.state[e.ID] = State{"open": e.ID == "window", "value": map[bool]string{true: "OPEN", false: "CLOSED"}[e.ID == "window"]}
+		case "thermostat", "temperature", "humidity", "power", "energy", "shutter":
+			v := map[string]float64{"temperature": 21.5, "thermostat": 20, "humidity": 47, "power": 450, "energy": 1392, "shutter": 0}[e.Kind]
+			unit := map[string]string{"temperature": "°C", "thermostat": "°C", "humidity": "%", "power": "W", "energy": "kWh", "shutter": "%"}[e.Kind]
+			s.state[e.ID] = State{"number": v, "unit": unit, "value": fmt.Sprint(v, " ", unit)}
+		}
 	}
 	return s
 }
@@ -68,12 +76,34 @@ func (s *Simulator) Apply(ctx context.Context, entityID, action string, args map
 		st = State{}
 	}
 	switch action {
+	case "set_position", "set_temperature":
+		v, ok := numericArg(args[action[4:]])
+		if !ok || action == "set_position" && (s.byID[entityID].Kind != "shutter" || v < 0 || v > 100) || action == "set_temperature" && (s.byID[entityID].Kind != "thermostat" || v < 5 || v > 30) {
+			return fmt.Errorf("invalid setpoint")
+		}
+		st["number"] = v
+		st["value"] = fmt.Sprint(v, " ", st["unit"])
+	case "set_color":
+		hue, ok := numericArg(args["hue"])
+		v, valid := numericArg(args["brightness"])
+		if !ok || !valid || hue < 0 || hue > 360 || v < 1 || v > 100 || s.byID[entityID].Kind != "light" {
+			return fmt.Errorf("invalid color")
+		}
+		st["power"] = true
+		st["hue"] = hue
+		st["saturation"] = float64(100)
+		st["brightness"] = v
 	case "set_power":
 		v, ok := args["power"].(bool)
 		if !ok {
 			return fmt.Errorf("simulator: set_power requires a bool \"power\" argument")
 		}
 		st["power"] = v
+		if !v {
+			st["brightness"] = 0
+		} else if b, _ := numericArg(st["brightness"]); b == 0 {
+			st["brightness"] = 100
+		}
 	case "set_brightness":
 		v, ok := numericArg(args["brightness"])
 		if !ok || v < 0 || v > 100 {

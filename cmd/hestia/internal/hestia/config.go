@@ -16,6 +16,18 @@ import (
 
 // Config is Hestia's validated JSON configuration.
 type Config struct {
+	LowMemory    bool                `json:"low_memory"`
+	Mirrors      map[string]string   `json:"mirrors"`
+	Sensitive    []string            `json:"sensitive_devices"`
+	LoopbackWeb  bool                `json:"loopback_web"`
+	OpenHAB      adapters.OpenConfig `json:"openhab"`
+	OpenToken    string              `json:"-"`
+	Simulator    bool                `json:"simulator"`
+	LocalOnly    bool                `json:"local_only"`
+	RoomAliases  map[string]string   `json:"room_aliases"`
+	Scenes       map[string][]Step   `json:"scenes"`
+	ModelPlanner bool                `json:"model_planner"`
+
 	Listen           string         `json:"listen"`
 	DataDir          string         `json:"data_dir"`
 	ListenWord       string         `json:"listen_word"`

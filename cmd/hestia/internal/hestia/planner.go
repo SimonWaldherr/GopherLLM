@@ -6,16 +6,8 @@ import (
 	"strings"
 )
 
-// ParseTextProposal turns finalized German text into a Proposal using
-// simple keyword/regex rules.
-//
-// This is an explicit placeholder for CONCEPT.md section 7's real planner
-// (a local language model returning the same closed schema via GopherLLM).
-// It exists so the resolver/policy/executor/journal chain -- the
-// safety-relevant part this milestone is actually about -- can be built and
-// tested against real proposals today. Replacing this function's body with
-// a GopherLLM.Model.Chat call using the same Proposal shape is the planned
-// next step; nothing downstream of Proposal needs to change for that swap.
+// ParseTextProposal handles the original deterministic commands. App.plan
+// adds room and conversation context before optional local interpretation.
 func ParseTextProposal(text string) Proposal {
 	t := strings.TrimSpace(text)
 	lower := strings.ToLower(t)
