@@ -7,8 +7,11 @@ struct HestiaTurn: Decodable, Identifiable, Sendable {
     struct Device: Decodable, Identifiable, Sendable {
         let id: String
         let Name: String
-        let Room: String
-        private enum CodingKeys: String, CodingKey { case id = "ID", Name, Room }
+        let Room, Kind: String
+        struct Reading: Decodable, Sendable { let value: String?; let power: Bool?; let brightness: Double? }
+        let State: Reading?
+        let ReadOnly: Bool?
+        private enum CodingKeys: String, CodingKey { case id = "ID", Name, Room, Kind, State, ReadOnly }
     }
     struct Proposal: Decodable, Sendable { let Scope: String }
     struct Source: Decodable, Sendable { let title: String; let snippet: String; let url: String }
@@ -17,9 +20,10 @@ struct HestiaTurn: Decodable, Identifiable, Sendable {
     let InputText: String
     let Result: String
     let Proposal: Proposal?
+    let ResolvedTarget: Device?
     let Candidates: [Device]?
     let sources: [Source]?
-    private enum CodingKeys: String, CodingKey { case id = "ID", Status, InputText, Result, Proposal, Candidates, sources }
+    private enum CodingKeys: String, CodingKey { case id = "ID", Status, InputText, Result, Proposal, Candidates, ResolvedTarget, sources }
 }
 
 final class NativeHestia: Sendable {
@@ -29,15 +33,32 @@ final class NativeHestia: Sendable {
     private init(_ handle: hestia_runtime) { self.handle = handle }
     deinit { hestia_close(handle) }
 
-    static func open(configuration: String, directory: URL, token: String) async throws -> NativeHestia {
+    static func open(configuration: String, directory: URL, token: String, openToken: String) async throws -> NativeHestia {
         try await NativeOperation.run { op in
             var error: UnsafeMutablePointer<CChar>?
-            let handle = token.withCString { hestia_open(configuration, directory.path, $0, op, &error) }
+            let handle = token.withCString { hestia_host_open(configuration, directory.path, $0, openToken, op, &error) }
             if let message = take(error) { throw GopherLLMError(message) }
             guard handle != 0 else { throw GopherLLMError("Hestia konnte nicht gestartet werden.") }
             return NativeHestia(handle)
         }
     }
+    static func admin(_ host: NativeHestia?, _ request: [String: Any]) async throws -> HostStatus {
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: request), as: UTF8.self)
+        return try await NativeOperation.run { op in
+            let data = try checked { hestia_admin(host?.handle ?? 0, json, op, $0) }
+            return try JSONDecoder().decode(HostStatus.self, from: data)
+        }
+    }
+
+    func transcribe(_ clip: [Float], word: String?) async throws -> String {
+        try await NativeOperation.run { [self] op in
+            let data = try clip.pcm16.withUnsafeBufferPointer { pcm in
+                try checked { hestia_transcribe(handle, pcm.baseAddress!, Int32(pcm.count), word ?? "", op, $0) }
+            }
+            return try JSONDecoder().decode(String.self, from: data)
+        }
+    }
+
     func command(_ text: String) async throws -> HestiaTurn {
         guard !text.contains("\0") else { throw GopherLLMError("Ungültiges Zeichen im Befehl.") }
         return try await NativeOperation.run { [self] op in
@@ -45,6 +66,14 @@ final class NativeHestia: Sendable {
             return try JSONDecoder().decode(HestiaTurn.self, from: data)
         }
     }
+    func control(_ device: String, action: String, value: Int32) async throws -> HestiaTurn {
+        guard !device.contains("\0") else { throw GopherLLMError("Ungültige Geräte-ID.") }
+        return try await NativeOperation.run { [self] op in
+            let data = try checked { hestia_control(handle, conversation, device, action, value, op, $0) }
+            return try JSONDecoder().decode(HestiaTurn.self, from: data)
+        }
+    }
+
     func confirm(_ turn: String, device: String) async throws -> HestiaTurn {
         try await NativeOperation.run { [self] op in
             let data = try device.withCString { deviceID in
@@ -104,4 +133,17 @@ enum Credentials {
         }
         guard result == errSecSuccess else { throw GopherLLMError("Schlüsselbundfehler: \(result)") }
     }
+}
+
+struct HostStatus: Decodable, Sendable {
+    struct Peer: Decodable, Sendable { let Name, Room: String; let Control: Bool }
+    struct Item: Decodable, Identifiable, Sendable {
+        let Name, Label, `Type`, Room, Kind: String
+        var id: String { Name }
+    }
+    let Code, Speech: String
+    let Active: Bool
+    let Peers: [String: Peer]?
+    let Items: [Item]?
+    let Devices: [HestiaTurn.Device]?
 }
