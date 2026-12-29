@@ -112,7 +112,10 @@ func (a *App) Admin(ctx context.Context, r AdminRequest) (HostStatus, error) {
 		status.Items = items
 		return status, e
 	case "devices":
-		status.Devices = a.Dashboard(ctx)
+		// Explicit host refresh is also used to check an uncertain outcome.
+		ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		status.Devices = a.dashboard(ctx, false)
 		return status, nil
 	}
 	a.adminMu.Lock()

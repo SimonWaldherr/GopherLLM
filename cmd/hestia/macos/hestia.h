@@ -15,6 +15,10 @@ void hestia_close(hestia_runtime runtime);
 char *GOPHERLLM_NULLABLE hestia_command(hestia_runtime runtime, const char *GOPHERLLM_NONNULL conversation,
                                        const char *GOPHERLLM_NONNULL text, gopherllm_operation operation,
                                        char *GOPHERLLM_NULLABLE *GOPHERLLM_NULLABLE error_out);
+char *GOPHERLLM_NULLABLE hestia_control(hestia_runtime runtime, const char *GOPHERLLM_NONNULL conversation,
+                                       const char *GOPHERLLM_NONNULL device, const char *GOPHERLLM_NONNULL action,
+                                       int value, gopherllm_operation operation,
+                                       char *GOPHERLLM_NULLABLE *GOPHERLLM_NULLABLE error_out);
 char *GOPHERLLM_NULLABLE hestia_confirm(hestia_runtime runtime, const char *GOPHERLLM_NONNULL turn,
                                        const char *GOPHERLLM_NULLABLE device, gopherllm_operation operation,
                                        char *GOPHERLLM_NULLABLE *GOPHERLLM_NULLABLE error_out);

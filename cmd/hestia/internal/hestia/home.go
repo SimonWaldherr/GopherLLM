@@ -140,6 +140,10 @@ func openHome(ctx context.Context, c Config, token string) (adapters.Adapter, In
 	return h, inv, o, nil
 }
 func (a *App) Dashboard(ctx context.Context) []Device {
+	return a.dashboard(ctx, true)
+}
+
+func (a *App) dashboard(ctx context.Context, allowCached bool) []Device {
 	out := append([]Device{}, a.Inventory.Devices...)
 	for n, d := range out {
 		if ctx.Err() != nil {
@@ -147,7 +151,7 @@ func (a *App) Dashboard(ctx context.Context) []Device {
 		}
 		at := time.Now()
 		var e error
-		if o, id := a.point(d.ID); o != nil {
+		if o, id := a.point(d.ID); allowCached && o != nil {
 			d.State, at, e = o.Recent(ctx, id)
 		} else {
 			d.State, e = a.Adapter.State(ctx, d.ID)

@@ -117,6 +117,13 @@ func hestia_command(handle uintptr, conversation, text *C.char, op uintptr, erro
 	})
 }
 
+//export hestia_control
+func hestia_control(handle uintptr, conversation, id, action *C.char, value C.int, op uintptr, errorOut **C.char) *C.char {
+	return hestiaCall(handle, op, errorOut, func(ctx context.Context, app *hestia.App) (any, error) {
+		return app.ControlDevice(ctx, C.GoString(conversation), C.GoString(id), C.GoString(action), int(value))
+	})
+}
+
 //export hestia_confirm
 func hestia_confirm(handle uintptr, turn, device *C.char, op uintptr, errorOut **C.char) *C.char {
 	return hestiaCall(handle, op, errorOut, func(ctx context.Context, app *hestia.App) (any, error) {

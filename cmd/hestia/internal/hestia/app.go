@@ -364,17 +364,59 @@ func (a *App) resolveAndAct(ctx context.Context, t *Turn, proposal Proposal) {
 		t.Result = fmt.Sprintf("Gruppenaktion für %d Geräte: bitte bestätigen.", len(result.Candidates))
 		a.journal(t.ConversationID, t.ID, "group.confirmation_requested", map[string]any{"candidate_count": len(result.Candidates)})
 	case ResolveSingle:
-		device := result.Candidates[0]
-		if device.Sensitive || proposal.Suggested {
-			t.Candidates = result.Candidates
-			t.Status = TurnClarifying
-			t.Result = fmt.Sprintf("%s %v bestätigen?", proposal.Action, proposal.Arguments)
-			return
-		}
-		t.ResolvedTarget = &device
-		a.journal(t.ConversationID, t.ID, "resolve.single", map[string]any{"device_id": device.ID})
-		a.execute(ctx, t, []Device{device}, proposal.Action, proposal.Arguments)
+		a.actOnDevice(ctx, t, result.Candidates[0], proposal)
 	}
+}
+
+// ControlDevice accepts an explicit selection from the native host. Labels
+// are for display only and must never be interpreted as spoken commands.
+func (a *App) ControlDevice(ctx context.Context, conversationID, id, action string, value int) (*Turn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if _, ok := remote(ctx); ok || id == "" {
+		return nil, errors.New("invalid local device selection")
+	}
+	var d Device
+	for _, candidate := range a.Inventory.Devices {
+		if candidate.ID == id {
+			d = candidate
+			break
+		}
+	}
+	p := Proposal{Intent: IntentDeviceAction, Scope: "single", Action: action, TargetPhrase: d.Name, RoomPhrase: d.Room}
+	var label string
+	switch {
+	case d.ID == "" || d.ReadOnly:
+		return nil, errors.New("device unavailable or read-only")
+	case action == "set_power" && (d.Kind == "light" || d.Kind == "switch") && (value == 0 || value == 1):
+		p.Arguments = map[string]any{"power": value == 1}
+		label = []string{"OFF", "ON"}[value]
+	case action == "set_brightness" && d.Kind == "light" && value >= 0 && value <= 100:
+		p.Arguments = map[string]any{"brightness": value}
+		label = fmt.Sprintf("%d %%", value)
+	default:
+		return nil, errors.New("unsupported device action or value")
+	}
+	t := &Turn{ID: newID("turn"), ConversationID: conversationID, created: time.Now(),
+		InputText: fmt.Sprintf("%s · %s → %s", d.Room, d.Name, label), Proposal: &p, Timing: make(map[string]int64)}
+	a.journal(conversationID, t.ID, "turn.created", map[string]any{"input_text": t.InputText, "device_id": id})
+	a.actOnDevice(ctx, t, d, p)
+	t.Timing["total_ms"] = time.Since(t.created).Milliseconds()
+	a.storeTurn(t)
+	return t, nil
+}
+
+func (a *App) actOnDevice(ctx context.Context, t *Turn, device Device, proposal Proposal) {
+	if device.Sensitive || proposal.Suggested {
+		t.Candidates = []Device{device}
+		t.Status = TurnClarifying
+		t.Result = fmt.Sprintf("%s %v bestätigen?", proposal.Action, proposal.Arguments)
+		return
+	}
+	t.ResolvedTarget = &device
+	a.journal(t.ConversationID, t.ID, "resolve.single", map[string]any{"device_id": device.ID})
+	a.execute(ctx, t, []Device{device}, proposal.Action, proposal.Arguments)
 }
 
 // Confirm proceeds a clarifying turn: deviceID selects one candidate from

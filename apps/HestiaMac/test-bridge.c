@@ -28,6 +28,12 @@ int main(int argc, char **argv) {
     contains(result, "Stehlampe ist an.");
     gopherllm_free_string(result);
 
+    result = hestia_control(runtime, "test", "sim:light_kitchen", "set_brightness", 45, 0, &error);
+    assert(error == NULL);
+    contains(result, "\"Status\":\"completed\"");
+    contains(result, "\"brightness\":45");
+    gopherllm_free_string(result);
+
     result = hestia_command(runtime, "test", "Alle Lampen im Wohnzimmer an.", 0, &error);
     assert(error == NULL);
     contains(result, "\"Status\":\"clarifying\"");
