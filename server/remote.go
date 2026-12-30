@@ -97,6 +97,13 @@ func (s *remoteState) proxyChat(w http.ResponseWriter, req *http.Request) {
 		writeAPIError(w, 400, "invalid_request", "", "chat request must be a JSON object")
 		return
 	}
+	// An upstream that ignores the extension could return unrestricted text.
+	for key, value := range payload {
+		if value != nil && strings.EqualFold(key, "gopherllm_choices") {
+			writeAPIError(w, 400, "unsupported_request", "gopherllm_choices", "output choices require local server inference")
+			return
+		}
+	}
 	if raw, present := payload["gopherllm_context_rag"]; present {
 		enabled, valid := raw.(bool)
 		if !valid || enabled {

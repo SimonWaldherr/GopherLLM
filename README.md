@@ -78,6 +78,7 @@ and optionally runs Ministral for task suggestions and row explanations.
 - [Build](#build)
 - [Serving and safety defaults](#serving-and-safety-defaults)
 - [CLI Usage](#cli-usage)
+- [Choosing a label](#choosing-a-label)
 - [GGUF Analyzer](#gguf-analyzer)
 - [Model Compression](#model-compression)
 - [LittleBit and LittleBit-2](#littlebit-and-littlebit-2)
@@ -1081,25 +1082,108 @@ Create an embedding:
 bin/gopherllm /path/to/model.gguf --embed --prompt "semantic search query"
 ```
 
+## Choosing a label
+
+For a classification task, describe the labels in the prompt and pass each
+allowed answer separately. GopherLLM constrains the next token at each step.
+
+```sh
+bin/gopherllm /path/to/model.gguf --temp 0 --max-tokens 8 \
+  --prompt 'Classify "Please refund my order" as billing, shipping or other.' \
+  --output-choice billing --output-choice shipping --output-choice other
+```
+
+In Go, use `gopherllm.WithOutputChoices("billing", "shipping", "other")`.
+In a config file, set `generation.output_choices` to an array of strings.
+Command-line choices replace the whole configured list.
+
+- Use 1–128 distinct UTF-8 labels of 1–256 bytes each, up to 4,096 bytes
+  combined. Case and whitespace matter. Choices leave the prompt unchanged.
+- Only labels that fit the vocabulary and remaining token budget are eligible.
+  If none fit, generation fails with `ErrNoValidChoiceToken`. Allow enough
+  tokens for the longest label so each answer has a chance.
+- A successful response contains one complete label, even when streaming.
+  The model can still choose the wrong label. Include an explicit fallback
+  such as `unknown` when the input may be ambiguous.
+- Use this mode without JSON constraints, tools, skills, stop sequences,
+  MTP or prompt lookup. See the [HTTP examples](server/README.md#local-output-choices-and-token-inspection).
+
 ## GGUF Analyzer
 
-Inspect any GGUF's structure without loading weights (instant, even on
-multi-gigabyte files):
+Inspect a GGUF from its header without starting inference. The report
+includes architecture, parameter count, quantization mix, tokenizer,
+attention geometry, cache estimates and the largest tensors.
 
 ```sh
 bin/gopherllm /path/to/model.gguf --analyze
 ```
 
-Reports architecture/geometry, parameter count, effective bits per weight,
-the quantization mix per tensor type, rope/sliding-window configuration,
-tokenizer + detected chat-template family, KV-cache size estimates, and the
-largest tensors.
+For a closer look, select a context length, list storage per block, or
+filter the inventory. Each option below implies `--analyze`.
+
+```sh
+bin/gopherllm model.gguf --analyze-context 8192 --analyze-layers
+bin/gopherllm model.gguf --tensor-filter 'blk.0.' --tensor-limit 10
+bin/gopherllm model.gguf --compare-gguf smaller.gguf
+bin/gopherllm model.gguf --check-gguf --analyze-json > report.json
+```
+
+**Storage.** The layout separates the aligned header, stored tensor bytes,
+alignment padding, gaps and trailing data. Component names such as attention
+and feed-forward are inferred from tensor names. Block totals use `blk.N.`
+prefixes. All remaining tensors are grouped under `global`. The
+case-insensitive name filter applies only to the tensor list. Page through
+matches in descending byte order with `--tensor-offset` and `--tensor-limit`
+(default 20, maximum 500). Offsets in individual rows start at the data
+section. Dimensions follow GGUF order, fastest-varying dimension first.
+
+**Validation.** `--check-gguf` checks the first file using the GGUF v2/v3
+layout. It exits unsuccessfully if the layout is invalid or cannot be fully
+checked, including unknown encodings or versions. For a parseable
+header it still writes the report. An unreadable header fails before a
+report can be produced. Warnings such as unused space appear in the report.
+For split models, check each physical shard separately. This checks ranges,
+alignment, shapes and overlaps. It cannot detect altered weight values or
+guarantee that a model will run.
+
+**Comparison.** `--compare-gguf` takes a second local file. The signed
+payload change is the second file minus the first. Tensors are matched by
+name, independent of order and offset. Counts cover every change, with up
+to twelve examples each for tensors and metadata keys. Identical headers
+do not establish identical weights.
+
+**Memory.** `--analyze-context` accepts a token count within the model's
+context length. It estimates the KV cache for F32, F16 and eligible I8
+configurations, including index storage where applicable. Budget separately
+for weights, recurrent state, temporary buffers and other runtime allocations.
+
+**JSON.** `summary.DTypes` lists each numeric GGML `Type`, its `TypeName`,
+tensor count, bytes and elements. `summary.FileBytes` retains the historical
+meaning of tensor payload only. Use `layout.file_bytes` for the whole file.
+All JSON sizes are in bytes.
+
+The [web viewer and HTTP API](server/README.md#gguf-analysis) expose the
+same report. In Go, `ReadGGUFHeader` returns the header and file length.
+Use `BuildGGUFReport` for the combined report or call `CheckGGUFLayout`,
+`EstimateGGUFKV` and `CompareGGUF` independently.
 
 Search the vocabulary:
 
 ```sh
 bin/gopherllm /path/to/model.gguf --find-token "weather"
 ```
+
+Inspect how a local GGUF encodes a string, without loading model weights
+or downloading a model (`hf:` selectors use the local cache only).
+
+```sh
+bin/gopherllm /path/to/model.gguf --tokenize 'Grüße aus Wien! 🙂'
+```
+
+The JSON result contains `token_count`, `ids` and corresponding `pieces`.
+Each piece has decoded `text`. For an incomplete UTF-8 sequence, read
+`bytes_hex` instead. The count includes the model's standalone boundary
+tokens and excludes chat formatting. Input is limited to 64 KiB.
 
 Explore embedding space — which tokens the model treats as related (this
 loads the weights and scans the embedding table):

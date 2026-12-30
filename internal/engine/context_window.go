@@ -139,7 +139,7 @@ func (r *Runner) prepareChatContext(messages []ChatMessage, options GenerationOp
 		return nil, info, fmt.Errorf("bounded context modes do not support FIM; use full context mode")
 	}
 
-	completion := max(1, options.MaxTokens)
+	completion := max(1, options.outputTokenLimit())
 	if completion > int(^uint(0)>>1)-contextWindowSafetyTokens {
 		return nil, info, fmt.Errorf("context length %d cannot reserve %d completion tokens plus safety margin", r.config.MaxSeqLen, completion)
 	}

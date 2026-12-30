@@ -48,18 +48,11 @@ func (r *Runner) isStopToken(token uint32) bool {
 		turn, hasTurn := r.tok.SpecialID("<|im_end|>")
 		return token == r.tok.EOSID || ok && token == end || hasTurn && token == turn
 	}
-	if r.chatTemplateKind() == "kimi-chat" {
-		// Kimi K2 declares [EOS] as its tokenizer EOS, but its instruct
-		// generation configuration ends an assistant turn with <|im_end|>.
-		if id, ok := r.tok.SpecialID("<|im_end|>"); ok && token == id {
-			return true
-		}
-	}
-	if qwen35Family(r.arch) || r.arch == miniCPM5Arch {
-		// Qwen3.5/3.6/3.8 opens assistant turns with ChatML and terminates them
-		// with <|im_end|>. Its tokenizer EOS is not consistently configured to
-		// that turn marker across converted GGUFs.
-		if id, ok := r.tok.SpecialID("<|im_end|>"); ok && token == id {
+	// Constrained generation checks every vocabulary entry. Only the
+	// ChatML turn marker itself needs Kimi template detection, which can
+	// otherwise rescan several kilobytes of template per candidate.
+	if id, ok := r.tok.SpecialID("<|im_end|>"); ok && token == id {
+		if qwen35Family(r.arch) || r.arch == miniCPM5Arch || r.arch == "stablelm" || r.arch == "phi3" || r.chatTemplateKind() == "kimi-chat" {
 			return true
 		}
 	}
@@ -78,18 +71,7 @@ func (r *Runner) isStopToken(token uint32) bool {
 		if id, ok := r.tok.SpecialID("<|end|>"); ok && token == id {
 			return true
 		}
-		if id, ok := r.tok.SpecialID("<|im_end|>"); ok && token == id {
-			return true
-		}
 		if id, ok := r.tok.SpecialID("<|endoftext|>"); ok && token == id {
-			return true
-		}
-	}
-	if r.arch == "stablelm" {
-		// StableLM's ChatML-style template ends a turn with <|im_end|>, which
-		// some conversions do not set as the declared EOS, letting the raw
-		// tag leak into the visible response text.
-		if id, ok := r.tok.SpecialID("<|im_end|>"); ok && token == id {
 			return true
 		}
 	}

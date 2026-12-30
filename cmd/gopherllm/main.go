@@ -5,6 +5,7 @@ import (
 	"github.com/SimonWaldherr/GopherLLM/agentos"
 	"github.com/SimonWaldherr/GopherLLM/internal/chatstream"
 	"github.com/SimonWaldherr/GopherLLM/internal/huggingface"
+	"github.com/SimonWaldherr/GopherLLM/internal/tokenizer"
 	"github.com/SimonWaldherr/GopherLLM/server"
 
 	"bufio"
@@ -70,6 +71,7 @@ func printUsage(name string) {
 	fmt.Fprintln(os.Stderr, "  --minimal                 Inference only; no catalog/UI/tools/downloads (HF cache offline)")
 	fmt.Fprintln(os.Stderr, "  --request-timeout <d>      Per-inference HTTP deadline (default 2m; images 10m)")
 	fmt.Fprintln(os.Stderr, "  --json-object             Grammar-constrained JSON object output; incompatible with stop/tools/speculation")
+	fmt.Fprintln(os.Stderr, "  --output-choice <text>    Restrict output to an exact label. Repeat for alternatives")
 	fmt.Fprintln(os.Stderr, "  --full                    Shorthand for --enable all")
 	fmt.Fprintln(os.Stderr, "  --deployment <mode>       Server profile: local | managed | browser (default: local)")
 	fmt.Fprintln(os.Stderr, "                           local is single-user; managed protects shared settings behind a token; browser runs models in each browser")
@@ -127,7 +129,16 @@ func printUsage(name string) {
 	fmt.Fprintln(os.Stderr, "  --list-metadata           Print GGUF metadata with --inspect")
 	fmt.Fprintln(os.Stderr, "  --list-tensors            Print GGUF tensor inventory and exit")
 	fmt.Fprintln(os.Stderr, "  --analyze                 Print a structural analysis report (params, quant mix, geometry)")
+	fmt.Fprintln(os.Stderr, "  --analyze-json            Write the GGUF report as JSON, including blocks and largest tensors")
+	fmt.Fprintln(os.Stderr, "  --check-gguf              Fail if the GGUF layout has errors or cannot be fully checked")
+	fmt.Fprintln(os.Stderr, "  --compare-gguf <file>     Compare tensor shapes, encodings, metadata and bytes with a local GGUF")
+	fmt.Fprintln(os.Stderr, "  --analyze-context <n>     Estimate KV cache memory for n tokens")
+	fmt.Fprintln(os.Stderr, "  --analyze-layers          Show tensor storage for each blk.N prefix")
+	fmt.Fprintln(os.Stderr, "  --tensor-filter <text>    Inspect tensors by name (case-insensitive substring)")
+	fmt.Fprintln(os.Stderr, "  --tensor-limit <n>        Show up to n tensors, largest first (1-500, default 20)")
+	fmt.Fprintln(os.Stderr, "  --tensor-offset <n>       Skip the first n matching tensors")
 	fmt.Fprintln(os.Stderr, "  --find-token <text>       Search the vocabulary for tokens containing <text>")
+	fmt.Fprintln(os.Stderr, "  --tokenize <text>         Print token count, IDs and decoded pieces as JSON (local GGUF header only)")
 	fmt.Fprintln(os.Stderr, "  --token-neighbors <t>     Show embedding-space nearest neighbors of a token (id or text)")
 	fmt.Fprintln(os.Stderr, "  --neighbors <N>           Neighbor count for --token-neighbors (default: 12)")
 	fmt.Fprintln(os.Stderr, "  --compress                Requantize the GGUF to --compress-format via round-to-nearest and exit")
@@ -208,7 +219,13 @@ type cliConfig struct {
 	ragEmbedModel    string
 	ragSnapshotPath  string
 	analyze          bool
+	analyzeJSON      bool
+	analyzeLayers    bool
+	checkGGUF        bool
+	compareGGUF      string
+	reportOptions    gopherllm.GGUFReportOptions
 	findToken        string
+	tokenize         *string
 	tokenNeighbors   string
 	neighborCount    int
 	// mmprojPath is a companion Pixtral-style vision-encoder GGUF loaded
@@ -262,7 +279,12 @@ func run() error {
 			return runFIM(commandCtx, args[2:], os.Stdout, os.Stderr)
 		}
 	}
-	for _, arg := range args[1:] {
+	for i := 1; i < len(args); i++ {
+		if hasCLIValue(args, i) {
+			i++
+			continue
+		}
+		arg := args[i]
 		if arg == "--help" || arg == "-h" {
 			printUsage(args[0])
 			return nil
@@ -281,6 +303,14 @@ func run() error {
 			return err
 		}
 		return writeEffectiveConfig(os.Stdout, cfg)
+	}
+	if cfg.tokenize != nil || cfg.analyze {
+		resumeLastModel(&cfg, os.Stderr)
+		modelPath, err := resolveCLIModelPath(commandCtx, cfg)
+		if err != nil {
+			return err
+		}
+		return analyzeGGUF(modelPath, cfg, os.Stdout)
 	}
 	if cfg.hfList != "" {
 		return huggingface.ListGGUFContextWithOptions(commandCtx, cfg.hfList, os.Stdout, huggingface.Options{Offline: cfg.hfOffline})
@@ -442,22 +472,17 @@ func run() error {
 	if cfg.prepareQuant && !cfg.compress {
 		fmt.Fprintln(os.Stderr, "Quant prep: enabled for supported quantized weights")
 	}
-	var modelPath string
-	if cfg.modelSelector != nil && strings.HasPrefix(strings.ToLower(*cfg.modelSelector), "hf:") {
-		modelPath, err = huggingface.ResolveHuggingFaceModelContextWithOptions(commandCtx, *cfg.modelSelector, os.Stderr, huggingface.Options{Offline: cfg.hfOffline})
-	} else {
-		modelPath, err = gopherllm.ResolveModelPath(cfg.modelSelector, cfg.modelDir)
-	}
+	modelPath, err := resolveCLIModelPath(commandCtx, cfg)
 	if err != nil {
 		return err
 	}
 	if cfg.inspect || cfg.listTensors || cfg.listMetadata {
 		return inspectGGUF(modelPath, cfg.listMetadata, cfg.listTensors)
 	}
-	if cfg.analyze || cfg.findToken != "" {
+	if cfg.findToken != "" {
 		// Header-only analysis: no weights are loaded, so this is instant
 		// even for multi-gigabyte files.
-		return analyzeGGUF(modelPath, cfg)
+		return analyzeGGUF(modelPath, cfg, os.Stdout)
 	}
 	if cfg.compress {
 		return runCompressContext(commandCtx, modelPath, cfg)
@@ -847,6 +872,7 @@ func parseCLI(args []string) (cliConfig, error) {
 		cfg.modelSelectorFromConfig = false
 		return nil
 	}
+	choicesFromCLI := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		next := func(flag string) (string, error) {
@@ -995,6 +1021,18 @@ func parseCLI(args []string) (cliConfig, error) {
 			cfg.minimal = true
 		case "--json-object":
 			cfg.options.JSONObject = true
+		case "--output-choice":
+			label, err := next(arg)
+			if err != nil {
+				return cfg, err
+			}
+			// A CLI list replaces the configured set, so a stale label
+			// cannot silently become another allowed answer.
+			if !choicesFromCLI {
+				cfg.options.OutputChoices = nil
+				choicesFromCLI = true
+			}
+			cfg.options.OutputChoices = append(cfg.options.OutputChoices, label)
 		case "--full":
 			cfg.features = cfg.features.Merge(server.AllFeatures())
 			cfg.featuresSet = true
@@ -1272,12 +1310,64 @@ func parseCLI(args []string) (cliConfig, error) {
 			cfg.listTensors = true
 		case "--analyze":
 			cfg.analyze = true
+		case "--analyze-json":
+			cfg.analyze, cfg.analyzeJSON = true, true
+		case "--check-gguf":
+			cfg.analyze, cfg.checkGGUF = true, true
+		case "--analyze-layers":
+			cfg.analyze, cfg.analyzeLayers = true, true
+		case "--compare-gguf", "--tensor-filter":
+			v, err := next(arg)
+			if err != nil {
+				return cfg, err
+			}
+			if v == "" {
+				return cfg, fmt.Errorf("%s requires a nonempty value", arg)
+			}
+			cfg.analyze = true
+			if arg == "--compare-gguf" {
+				cfg.compareGGUF = v
+			} else {
+				cfg.reportOptions.TensorFilter = v
+			}
+		case "--analyze-context", "--tensor-limit", "--tensor-offset":
+			n, err := parseNextInt(next, arg)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.analyze = true
+			switch arg {
+			case "--analyze-context":
+				if n < 1 {
+					return cfg, fmt.Errorf("--analyze-context must be positive")
+				}
+				cfg.reportOptions.ContextTokens = n
+			case "--tensor-limit":
+				if n < 1 || n > 500 {
+					return cfg, fmt.Errorf("--tensor-limit must be between 1 and 500")
+				}
+				cfg.reportOptions.Limit = n
+			case "--tensor-offset":
+				if n < 0 {
+					return cfg, fmt.Errorf("--tensor-offset must be nonnegative")
+				}
+				cfg.reportOptions.Offset = n
+			}
 		case "--find-token":
 			v, err := next(arg)
 			if err != nil {
 				return cfg, err
 			}
 			cfg.findToken = v
+		case "--tokenize":
+			if cfg.tokenize != nil {
+				return cfg, fmt.Errorf("--tokenize may be provided only once")
+			}
+			v, err := next(arg)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.tokenize = &v
 		case "--token-neighbors":
 			v, err := next(arg)
 			if err != nil {
@@ -1341,6 +1431,18 @@ func parseCLI(args []string) (cliConfig, error) {
 	} else {
 		cfg.features = cfg.features.Merge(server.Features{ModelCatalog: true})
 	}
+	if cfg.tokenize != nil && (cfg.serveAddr != "" || cfg.prompt != "" || cfg.rawPrompt || cfg.repl ||
+		cfg.inspect || cfg.listTensors || cfg.analyze || cfg.findToken != "" || cfg.tokenNeighbors != "" ||
+		cfg.embed || cfg.bench || cfg.kernelBench || cfg.compress || cfg.listModels || cfg.hfList != "" ||
+		cfg.layaModel != "" || cfg.classifyPath != "" || cfg.hasCSVFlags() || cfg.options.OutputChoices != nil) {
+		return cfg, fmt.Errorf("--tokenize cannot be combined with other model commands")
+	}
+	if cfg.analyze && (cfg.serveAddr != "" || cfg.prompt != "" || cfg.rawPrompt || cfg.repl ||
+		cfg.inspect || cfg.listTensors || cfg.tokenNeighbors != "" || cfg.embed || cfg.bench || cfg.kernelBench ||
+		cfg.compress || cfg.listModels || cfg.hfList != "" || cfg.layaModel != "" || cfg.classifyPath != "" ||
+		cfg.hasCSVFlags() || cfg.printConfig || cfg.privacyReport || cfg.analyzeJSON && cfg.findToken != "") {
+		return cfg, fmt.Errorf("GGUF analysis cannot be combined with other commands")
+	}
 	if cfg.imageModelDir != "" && (cfg.serveAddr == "" || cfg.deploymentMode == server.DeploymentBrowser || cfg.minimal) {
 		return cfg, fmt.Errorf("--image-model-dir requires a local or managed server without --minimal")
 	}
@@ -1349,6 +1451,9 @@ func parseCLI(args []string) (cliConfig, error) {
 	}
 	if cfg.chatUI && cfg.serveAddr == "" {
 		return cfg, fmt.Errorf("--chat requires --serve <addr>")
+	}
+	if cfg.options.OutputChoices != nil && cfg.skillsDir != "" && cfg.serveAddr == "" {
+		return cfg, fmt.Errorf("--output-choice cannot be combined with --skills-dir for local generation")
 	}
 	if cfg.deploymentMode != server.DeploymentLocal && cfg.serveAddr == "" {
 		return cfg, fmt.Errorf("--deployment %s requires --serve <addr>", cfg.deploymentMode)
@@ -1401,34 +1506,46 @@ func parseNextDuration(next func(string) (string, error), flag string) (time.Dur
 	return d, nil
 }
 
-// analyzeGGUF handles --analyze and --find-token: header-only work over the
-// mmap'd file, no weight loading.
-func analyzeGGUF(path string, cfg cliConfig) error {
-	mmap, err := gopherllm.OpenMmap(path)
-	if err != nil {
-		return err
+func resolveCLIModelPath(ctx context.Context, cfg cliConfig) (string, error) {
+	if cfg.modelSelector != nil && strings.HasPrefix(strings.ToLower(*cfg.modelSelector), "hf:") {
+		return huggingface.ResolveHuggingFaceModelContextWithOptions(ctx, *cfg.modelSelector, os.Stderr, huggingface.Options{Offline: cfg.hfOffline || cfg.tokenize != nil})
 	}
-	defer mmap.Close()
-	gguf, err := gopherllm.ParseGGUF(mmap.Bytes())
+	return gopherllm.ResolveModelPath(cfg.modelSelector, cfg.modelDir)
+}
+
+// analyzeGGUF runs header-only commands without loading tensor weights.
+func analyzeGGUF(path string, cfg cliConfig, out io.Writer) error {
+	gguf, fileBytes, err := gopherllm.ReadGGUFHeader(path)
 	if err != nil {
 		return err
 	}
 	tok, err := gopherllm.TokenizerFromMetadata(gguf.Metadata)
+	if cfg.tokenize != nil {
+		if err != nil {
+			return fmt.Errorf("--tokenize: %w", err)
+		}
+		result, err := tokenizer.Inspect(tok, *cfg.tokenize)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(result)
+	}
 	if err != nil {
 		tok = nil // analysis still works without a tokenizer
 	}
 	if cfg.analyze {
-		fmt.Printf("file:           %s (%.2f GB)\n", path, float64(mmap.Len())/(1024*1024*1024))
-		gopherllm.AnalyzeGGUF(gguf, tok).WriteText(os.Stdout)
+		if err := writeGGUFReport(out, path, gguf, tok, fileBytes, cfg); err != nil {
+			return err
+		}
 	}
 	if cfg.findToken != "" {
 		if tok == nil {
 			return fmt.Errorf("--find-token requires a tokenizer, which this file lacks")
 		}
 		matches := gopherllm.SearchTokens(tok, cfg.findToken, 50)
-		fmt.Printf("%d tokens match %q:\n", len(matches), cfg.findToken)
+		fmt.Fprintf(out, "%d tokens match %q:\n", len(matches), cfg.findToken)
 		for _, m := range matches {
-			fmt.Printf("  %6d  %q\n", m.ID, m.Text)
+			fmt.Fprintf(out, "  %6d  %q\n", m.ID, m.Text)
 		}
 	}
 	return nil
@@ -1465,12 +1582,7 @@ func runCompressContext(ctx context.Context, modelPath string, cfg cliConfig) er
 }
 
 func inspectGGUF(path string, listMetadata, listTensors bool) error {
-	mmap, err := gopherllm.OpenMmap(path)
-	if err != nil {
-		return err
-	}
-	defer mmap.Close()
-	gguf, err := gopherllm.ParseGGUF(mmap.Bytes())
+	gguf, _, err := gopherllm.ReadGGUFHeader(path)
 	if err != nil {
 		return err
 	}

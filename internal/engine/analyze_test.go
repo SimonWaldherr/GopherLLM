@@ -29,8 +29,16 @@ func TestAnalyzeGGUFTinyModel(t *testing.T) {
 	if len(a.DTypes) != 1 || a.DTypes[0].Type != GGMLTypeF32 {
 		t.Fatalf("dtypes = %+v", a.DTypes)
 	}
-	if len(a.LargestTensors) == 0 || a.LargestTensors[0].Name != "token_embd.weight" {
+	// All five have 128 float32 elements. Their tie is broken by name,
+	// independent of the order in which the converter wrote the file.
+	wantNames := []string{"blk.0.ffn_down.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "output.weight", "token_embd.weight"}
+	if len(a.LargestTensors) != len(wantNames) {
 		t.Fatalf("largest = %+v", a.LargestTensors)
+	}
+	for i, want := range wantNames {
+		if got := a.LargestTensors[i]; got.Name != want || got.Bytes != 512 {
+			t.Fatalf("largest[%d] = %+v, want %s with 512 bytes", i, got, want)
+		}
 	}
 	if a.KVCacheBytesAtFullContext <= 0 {
 		t.Fatal("kv cache estimate missing")

@@ -233,8 +233,8 @@ func writeSSE(w http.ResponseWriter, flusher http.Flusher, event string, v any) 
 	return nil
 }
 
-// Structured streams are buffered until syntax/schema validation succeeds.
-// This intentionally trades TTFT for never publishing an invalid JSON success.
+// Structured streams publish one complete answer after JSON or exact-choice
+// validation succeeds. An error can still return a regular HTTP status.
 func streamValidatedChat(w http.ResponseWriter, req *http.Request, model string, result gopherllm.GenerationResult, includeUsage bool) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {

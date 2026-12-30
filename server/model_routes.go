@@ -176,6 +176,7 @@ func registerModelCatalogRoutes(mux *http.ServeMux, state *runnerState, embedder
 		}
 		writeJSON(w, map[string]any{"models": models})
 	})
+	mux.HandleFunc("/models/analysis", withLimit(sem, ggufAnalysisHandler(state, opts.ModelDir)))
 	mux.HandleFunc("/models/architecture", func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

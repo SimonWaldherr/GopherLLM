@@ -15,18 +15,20 @@ import (
 
 // DTypeStat summarizes one tensor dtype's share of a model.
 type DTypeStat struct {
-	Type    GGMLType
-	Tensors int
-	Bytes   int64
-	Params  int64
+	Type     GGMLType
+	TypeName string
+	Tensors  int
+	Bytes    int64
+	Params   int64
 }
 
 // TensorStat identifies one tensor and its size for the largest-tensors list.
 type TensorStat struct {
-	Name   string
-	Type   GGMLType
-	Params int64
-	Bytes  int64
+	Name     string
+	Type     GGMLType
+	TypeName string
+	Params   int64
+	Bytes    int64
 }
 
 // Analysis is a structural report over a GGUF header: identity, geometry,
@@ -97,9 +99,9 @@ type Analysis struct {
 // metadata is then reported from raw metadata only, without template
 // detection).
 func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
-	cfg := ConfigFromGGUF(g)
+	cfg := ggufAnalysisConfig(g)
 	arch, _ := g.GetString("general.architecture")
-	resolved, _ := ResolveArchitecture(g)
+	resolved := cfg.Arch
 	if arch == "" {
 		arch = resolved
 	}
@@ -143,124 +145,60 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 		a.Supported = littleBitArchitectureSupported(resolved) && a.LittleBitVersion == 1 &&
 			(a.LittleBitVariant == 1 || a.LittleBitVariant == 2)
 	}
-	for _, t := range g.Tensors {
-		numel := int64(t.Numel())
-		bytes64, ok := t.DType.DataSize(t.Numel())
-		var bytes int64
-		if ok {
-			bytes = int64(bytes64)
+	// As in CheckGGUFLayout, retain known sizes on malformed inputs.
+	// A partial payload cannot supply a meaningful bits-per-weight ratio.
+	complete := true
+	add := func(total *int64, n int64) {
+		if n > math.MaxInt64-*total {
+			complete = false
+			return
 		}
+		*total += n
+	}
+	for _, t := range g.Tensors {
+		numel, bytes, ok := ggufTensorSize(t)
+		complete = complete && ok
 		st := byType[t.DType]
 		if st == nil {
-			st = &DTypeStat{Type: t.DType}
+			st = &DTypeStat{Type: t.DType, TypeName: t.DType.String()}
 			byType[t.DType] = st
 		}
 		st.Tensors++
-		st.Params += numel
-		st.Bytes += bytes
+		add(&st.Params, numel)
+		add(&st.Bytes, bytes)
 		if strings.Contains(t.Name, littleBitTensorMarker) {
-			a.LittleBitBytes += bytes
+			add(&a.LittleBitBytes, bytes)
 		} else {
-			a.Params += numel
+			add(&a.Params, numel)
 		}
-		a.FileBytes += bytes
-		a.LargestTensors = append(a.LargestTensors, TensorStat{Name: t.Name, Type: t.DType, Params: numel, Bytes: bytes})
+		add(&a.FileBytes, bytes)
+		a.recordLargest(TensorStat{Name: t.Name, Type: t.DType, TypeName: st.TypeName, Params: numel, Bytes: bytes})
 	}
-	if a.LittleBitOriginalParams <= math.MaxInt64 && a.Params >= 0 && int64(a.LittleBitOriginalParams) <= math.MaxInt64-a.Params {
-		a.Params += int64(a.LittleBitOriginalParams)
+	if a.LittleBitOriginalParams <= math.MaxInt64 {
+		add(&a.Params, int64(a.LittleBitOriginalParams))
+	} else {
+		complete = false
 	}
 	for _, st := range byType {
 		a.DTypes = append(a.DTypes, *st)
 	}
-	sort.Slice(a.DTypes, func(i, j int) bool { return a.DTypes[i].Bytes > a.DTypes[j].Bytes })
-	sort.Slice(a.LargestTensors, func(i, j int) bool { return a.LargestTensors[i].Bytes > a.LargestTensors[j].Bytes })
-	if len(a.LargestTensors) > 5 {
-		a.LargestTensors = a.LargestTensors[:5]
-	}
-	if a.Params > 0 {
+	sort.Slice(a.DTypes, func(i, j int) bool {
+		x, y := a.DTypes[i], a.DTypes[j]
+		return x.Bytes > y.Bytes || x.Bytes == y.Bytes && x.Type < y.Type
+	})
+	if complete && a.Params > 0 {
 		a.BitsPerWeight = float64(a.FileBytes) * 8 / float64(a.Params)
 	}
 
-	// KV cache: per position, every physical KV layer stores
-	// NKVHeads*HeadDim keys plus NKVHeads*ValueDim values as f32. Gemma 4 E2B
-	// has a query-only shared-KV tail, so its physical cache depth is smaller
-	// than the decoder depth (35-20=15 in the local E2B GGUF).
-	kvLayers := cfg.NLayers
-	qwen4Trunk := 0
-	// Qwen 3.5/3.6/3.8 compacts the cache to only its full-attention blocks; its
-	// remaining blocks use DeltaNet recurrent state. A pure Mamba2 graph has
-	// no K/V cache at all. Matching these runtime allocations keeps a model
-	// inspector from overstating memory by up to 4x.
-	switch cfg.Arch {
-	case nemoChonkArch:
-		if heads, ok := g.GetU32Array(nemoChonkArch + ".attention.head_count_kv"); ok && len(heads) == cfg.NLayers {
-			kvLayers = 0
-			for _, count := range heads {
-				if count != 0 {
-					kvLayers++
-				}
-			}
-		}
-	case "qwen35", "qwen35moe", quokkaArch:
-		kvLayers = qwen35KVCacheLayerCount(g, cfg.NLayers)
-	case qwen4Arch:
-		qwen4Trunk = max(0, cfg.NLayers-int(g.GetU32(qwen4Arch+".nextn_predict_layers", 0)))
-		if flags, err := qwen4RecurrentLayers(g, cfg.NLayers); err == nil {
-			if qwen4Trunk > 0 {
-				kvLayers = 0
-				for _, recurrent := range flags[:qwen4Trunk] {
-					if !recurrent {
-						kvLayers++
-					}
-				}
-			}
-		}
-	case "mamba2":
-		kvLayers = 0
-	}
-	if cfg.Arch == "gemma4" {
-		if shared := int(g.GetU32("gemma4.attention.shared_kv_layers", 0)); shared > 0 && shared < kvLayers {
-			kvLayers -= shared
-		}
-	}
-	a.KVCacheLayers = kvLayers
-	kDim, vDim := cfg.NKVHeads*cfg.HeadDim, cfg.KVDim
-	fullContext, at4K := cfg.MaxSeqLen, min(4096, cfg.MaxSeqLen)
-	// Nano keeps index keys in FP32 regardless of the K/V precision.
-	// As for other hybrid decoders, exclude recurrent state and scratch.
-	cacheBytes := func(length int, format kvFormat) int64 {
-		size := kvCacheBytes(kvLayers, kDim, vDim, length, format)
-		if cfg.Arch == nemoChonkArch && length > int(g.GetU32(nemoChonkArch+".attention.indexer.top_k", 2048)) {
-			size += int64(length) * int64(kvLayers) * nemoIndexDim * 4
-		}
-		return size
-	}
-	a.KVCacheBytesAtFullContext = cacheBytes(fullContext, kvF32)
-	a.KVCacheBytesAt4K = cacheBytes(at4K, kvF32)
-	a.KVCacheBytesAtFullContextF16 = cacheBytes(fullContext, kvF16)
-	a.KVCacheBytesAt4KF16 = cacheBytes(at4K, kvF16)
-	if cfg.Arch == qwen4Arch {
-		ratios, _ := g.GetU32Array(qwen4Arch + ".attention.compress_ratios")
-		indexDim := int64(g.GetU32(qwen4Arch+".attention.indexer.key_length", 0))
-		indexBytes := func(positions int) int64 {
-			var bytes int64
-			for _, ratio := range ratios[:min(len(ratios), qwen4Trunk)] {
-				if ratio > 1 {
-					indexPages := (positions/int(ratio) + qwen4QSAPage - 1) / qwen4QSAPage
-					bytes += 4 * indexDim * int64(indexPages*qwen4QSAPage)
-				}
-			}
-			return bytes
-		}
-		fullIndex, shortIndex := indexBytes(fullContext), indexBytes(at4K)
-		a.KVCacheBytesAtFullContext += fullIndex
-		a.KVCacheBytesAt4K += shortIndex
-		a.KVCacheBytesAtFullContextF16 += fullIndex
-		a.KVCacheBytesAt4KF16 += shortIndex
-	} else if kvI8Eligible(kDim, vDim, cfg.HeadDim, cfg.ValueDim) {
-		a.KVCacheBytesAtFullContextI8 = cacheBytes(fullContext, kvI8)
-		a.KVCacheBytesAt4KI8 = cacheBytes(at4K, kvI8)
-	}
+	// Preserve the header report even when the file lacks cache geometry.
+	// An explicit EstimateGGUFKV request returns the diagnostic in that case.
+	cache := ggufKVGeometryFor(g, cfg)
+	full, _ := cache.estimate(cfg.MaxSeqLen)
+	short, _ := cache.estimate(min(4096, cfg.MaxSeqLen))
+	a.KVCacheLayers = cache.layers
+	a.KVCacheBytesAtFullContext, a.KVCacheBytesAt4K = full.F32Bytes, short.F32Bytes
+	a.KVCacheBytesAtFullContextF16, a.KVCacheBytesAt4KF16 = full.F16Bytes, short.F16Bytes
+	a.KVCacheBytesAtFullContextI8, a.KVCacheBytesAt4KI8 = full.I8Bytes, short.I8Bytes
 
 	if v, ok := g.Metadata["tokenizer.ggml.model"]; ok {
 		a.TokenizerModel, _ = v.AsString()
@@ -276,9 +214,44 @@ func AnalyzeGGUF(g *GGUFFile, tok *Tokenizer) *Analysis {
 	return a
 }
 
+// Keep only the five winners. Sorting and then truncating a full inventory
+// would retain all its tensor names for the lifetime of the report.
+func (a *Analysis) recordLargest(t TensorStat) {
+	const limit = 5
+	i := len(a.LargestTensors)
+	for i > 0 {
+		prev := a.LargestTensors[i-1]
+		if prev.Bytes > t.Bytes || prev.Bytes == t.Bytes && prev.Name <= t.Name {
+			break
+		}
+		i--
+	}
+	if i == limit {
+		return
+	}
+	if len(a.LargestTensors) < limit {
+		a.LargestTensors = append(a.LargestTensors, TensorStat{})
+	}
+	copy(a.LargestTensors[i+1:], a.LargestTensors[i:])
+	a.LargestTensors[i] = t
+}
+
+func analysisSize(b int64) string {
+	if b < 1024 {
+		return fmt.Sprintf("%d B", b)
+	}
+	size := float64(b)
+	for _, unit := range []string{"KiB", "MiB", "GiB", "TiB", "PiB", "EiB"} {
+		size /= 1024
+		if size < 1024 {
+			return fmt.Sprintf("%.2f %s", size, unit)
+		}
+	}
+	return fmt.Sprintf("%d B", b)
+}
+
 // WriteText renders the analysis as a human-readable report.
 func (a *Analysis) WriteText(w io.Writer) {
-	gb := func(b int64) string { return fmt.Sprintf("%.2f GB", float64(b)/(1024*1024*1024)) }
 	if a.LoadsAs != "" && a.LoadsAs != a.Architecture {
 		fmt.Fprintf(w, "architecture:   %s (loads as %s, supported: %v)\n", a.Architecture, a.LoadsAs, a.Supported)
 	} else {
@@ -288,7 +261,7 @@ func (a *Analysis) WriteText(w io.Writer) {
 		fmt.Fprintf(w, "name:           %s\n", a.Name)
 	}
 	fmt.Fprintf(w, "gguf version:   %d\n", a.Version)
-	fmt.Fprintf(w, "parameters:     %.2fB (%s tensor data, %.2f bits/weight)\n", float64(a.Params)/1e9, gb(a.FileBytes), a.BitsPerWeight)
+	fmt.Fprintf(w, "parameters:     %d (%s tensor data, %.2f bits/weight)\n", a.Params, analysisSize(a.FileBytes), a.BitsPerWeight)
 	if a.LittleBitVersion > 0 && a.LittleBitOriginalParams > 0 {
 		fmt.Fprintf(w, "LittleBit:      variant %d, schema %d, %d original projection weights, %d payload bytes, %.6f stored bits/weight\n",
 			a.LittleBitVariant, a.LittleBitVersion, a.LittleBitOriginalParams, a.LittleBitBytes,
@@ -318,9 +291,9 @@ func (a *Analysis) WriteText(w io.Writer) {
 		kind = "plain fallback"
 	}
 	fmt.Fprintf(w, "chat template:  embedded=%v, detected=%s\n", a.ChatTemplate, kind)
-	fmt.Fprintf(w, "kv cache (%d layers): f32 %s at full context, %s at 4K; f16 %s, %s\n", a.KVCacheLayers, gb(a.KVCacheBytesAtFullContext), gb(a.KVCacheBytesAt4K), gb(a.KVCacheBytesAtFullContextF16), gb(a.KVCacheBytesAt4KF16))
+	fmt.Fprintf(w, "kv cache (%d layers): f32 %s at full context, %s at %d tokens, f16 %s, %s\n", a.KVCacheLayers, analysisSize(a.KVCacheBytesAtFullContext), analysisSize(a.KVCacheBytesAt4K), min(a.ContextLength, 4096), analysisSize(a.KVCacheBytesAtFullContextF16), analysisSize(a.KVCacheBytesAt4KF16))
 	if a.KVCacheBytesAtFullContextI8 > 0 {
-		fmt.Fprintf(w, "kv cache (i8):  %s at full context, %s at 4K\n", gb(a.KVCacheBytesAtFullContextI8), gb(a.KVCacheBytesAt4KI8))
+		fmt.Fprintf(w, "kv cache (i8):  %s at full context, %s at %d tokens\n", analysisSize(a.KVCacheBytesAtFullContextI8), analysisSize(a.KVCacheBytesAt4KI8), min(a.ContextLength, 4096))
 	}
 	fmt.Fprintln(w, "tensor types:")
 	for _, st := range a.DTypes {
@@ -328,11 +301,11 @@ func (a *Analysis) WriteText(w io.Writer) {
 		if a.FileBytes > 0 {
 			share = 100 * float64(st.Bytes) / float64(a.FileBytes)
 		}
-		fmt.Fprintf(w, "  %-6s %4d tensors  %8s  %5.1f%%\n", st.Type, st.Tensors, gb(st.Bytes), share)
+		fmt.Fprintf(w, "  %-8s %4d tensors  %11s  %5.1f%%\n", st.Type, st.Tensors, analysisSize(st.Bytes), share)
 	}
 	fmt.Fprintln(w, "largest tensors:")
 	for _, t := range a.LargestTensors {
-		fmt.Fprintf(w, "  %-40s %-6s %8s\n", t.Name, t.Type, gb(t.Bytes))
+		fmt.Fprintf(w, "  %-40s %-8s %11s\n", t.Name, t.Type, analysisSize(t.Bytes))
 	}
 }
 
@@ -341,17 +314,19 @@ func (a *Analysis) WriteText(w io.Writer) {
 // attn_qkv tensor, so the separate attn_q projection is the reliable marker
 // for a full-attention block.
 func qwen35KVCacheLayerCount(g *GGUFFile, layers int) int {
-	names := make(map[string]struct{}, len(g.Tensors))
+	// Walk the available descriptors once. A corrupt or incomplete header
+	// may declare many more layers than there are tensor names.
+	seen := make(map[int]struct{})
 	for _, t := range g.Tensors {
-		names[t.Name] = struct{}{}
-	}
-	count := 0
-	for i := 0; i < layers; i++ {
-		if _, ok := names[fmt.Sprintf("blk.%d.attn_q.weight", i)]; ok {
-			count++
+		if !strings.HasSuffix(t.Name, ".attn_q.weight") {
+			continue
+		}
+		i := ggufBlock(t.Name)
+		if i >= 0 && i < layers && t.Name == fmt.Sprintf("blk.%d.attn_q.weight", i) {
+			seen[i] = struct{}{}
 		}
 	}
-	return count
+	return len(seen)
 }
 
 // TokenMatch is one vocabulary entry, with Score meaning depending on the

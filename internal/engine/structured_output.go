@@ -8,8 +8,8 @@ import (
 	"github.com/SimonWaldherr/GopherLLM/internal/jsonconstraint"
 )
 
-// ErrStructuredOutputIncomplete accompanies a truncated JSON prefix. A nil
-// generation error in JSON mode guarantees a complete syntactically valid object.
+// ErrStructuredOutputIncomplete accompanies a truncated structured response.
+// A successful result is a complete JSON object or one of the requested choices.
 var ErrStructuredOutputIncomplete = errors.New("structured output incomplete")
 var ErrNoValidJSONToken = errors.New("no valid JSON continuation in model vocabulary")
 

@@ -86,6 +86,7 @@ const (
 type Runner struct {
 	experts   *expertRuntime
 	gguf      *GGUFFile
+	ggufBytes int64
 	arch      string
 	tok       *Tokenizer
 	config    Config
@@ -446,6 +447,9 @@ func runnerFromParsedGGUF(data []byte, gguf *GGUFFile, borrowQuantized bool, opt
 		}
 	}
 	r := &Runner{gguf: gguf, arch: arch, tok: tok, outOfCore: options.OutOfCore}
+	if gguf.DataOffset > 0 {
+		r.ggufBytes = int64(len(data))
+	}
 	if options.UseMetal && borrowQuantized && arch != inklingArch {
 		r.metalMapping = data
 		r.metalShardMappings = metalShards
@@ -699,9 +703,19 @@ func RunnerFromPathWithOptions(path string, options LoadOptions) (*Runner, LoadI
 	return r, LoadInfo{FileSizeBytes: mmap.Len(), LoadTime: time.Since(t0), OutOfCore: options.OutOfCore}, nil
 }
 
-func (r *Runner) Architecture() string      { return r.arch }
-func (r *Runner) Tokenizer() *Tokenizer     { return r.tok }
-func (r *Runner) GGUF() *GGUFFile           { return r.gguf }
+func (r *Runner) Architecture() string  { return r.arch }
+func (r *Runner) Tokenizer() *Tokenizer { return r.tok }
+func (r *Runner) GGUF() *GGUFFile       { return r.gguf }
+
+// GGUFSize returns the original container length or -1 for a virtual
+// header such as a merged shard set. No mapping needs to be reopened.
+func (r *Runner) GGUFSize() int64 {
+	if r.ggufBytes == 0 {
+		return -1
+	}
+	return r.ggufBytes
+}
+
 func (r *Runner) Config() Config            { return r.config }
 func (r *Runner) ModelName() (string, bool) { return r.gguf.GetString("general.name") }
 func (r *Runner) OutOfCore() bool           { return r != nil && r.outOfCore }

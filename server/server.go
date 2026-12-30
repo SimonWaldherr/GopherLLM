@@ -351,6 +351,7 @@ func NewHandler(initialRunner *gopherllm.Runner, opts HandlerOptions) *Handler {
 	registerChatWorkspaceRoutes(mux, history)
 	registerDecisionRoutes(mux, opts)
 	registerClipstralRoutes(mux, opts.ClipstralModel)
+	mux.HandleFunc("/v1/tokenize", withLimit(chatSem, tokenizeHandler(state)))
 	registerOpenAIRoutes(mux, state, embedder, chatSem, opts, skills, skillsFor, agenticToolsFor, logw)
 	registerOllamaRoutes(mux, state, embedder, chatSem, opts, skills, agenticToolsFor, logw)
 	// Shared across the one-shot and realtime audio routes below so a loaded

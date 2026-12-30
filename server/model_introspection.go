@@ -15,12 +15,7 @@ import (
 // bytes touched — the same cheap path gopherllm.DiscoverModels uses) into an gopherllm.Analysis,
 // for building Ollama-shaped model metadata without loading a full gopherllm.Runner.
 func analyzeModelFile(path string) (*gopherllm.Analysis, error) {
-	mmap, err := gopherllm.OpenMmap(path)
-	if err != nil {
-		return nil, err
-	}
-	defer mmap.Close()
-	gguf, err := gopherllm.ParseGGUFQuiet(mmap.Bytes())
+	gguf, _, err := gopherllm.ReadGGUFHeader(path)
 	if err != nil {
 		return nil, err
 	}
@@ -58,12 +53,7 @@ func resolveModelAnalysis(state *runnerState, modelDir, requested string) (*goph
 // touched) into a gopherllm.ArchGraph, mirroring analyzeModelFile but for the
 // architecture viewer.
 func archGraphForFile(path string) (*gopherllm.ArchGraph, error) {
-	mmap, err := gopherllm.OpenMmap(path)
-	if err != nil {
-		return nil, err
-	}
-	defer mmap.Close()
-	gguf, err := gopherllm.ParseGGUFQuiet(mmap.Bytes())
+	gguf, _, err := gopherllm.ReadGGUFHeader(path)
 	if err != nil {
 		return nil, err
 	}

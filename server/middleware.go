@@ -128,7 +128,7 @@ func remoteOrLoadedModel(state *runnerState, remote *remoteState, sem chan struc
 
 func needsLoadedModel(path string) bool {
 	switch path {
-	case "/generate", "/v1/chat/completions", "/v1/completions", "/api/generate", "/api/chat", "/api/embeddings", "/api/embed", "/autotune/run":
+	case "/generate", "/v1/chat/completions", "/v1/completions", "/v1/tokenize", "/api/generate", "/api/chat", "/api/embeddings", "/api/embed", "/autotune/run":
 		return true
 	default:
 		return false

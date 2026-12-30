@@ -196,6 +196,20 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	if err := ctx.Err(); err != nil {
 		return GenerationResult{}, err
 	}
+	stopToken := r.isStopToken
+	if options.completion {
+		stopToken = func(token uint32) bool { return token == r.tok.EOSID || slices.Contains(r.tok.EOGIDs, token) }
+	}
+	var choices *choiceConstraint
+	var choiceBudget int
+	if options.OutputChoices != nil {
+		options.MaxTokens = options.outputTokenLimit()
+		choiceBudget = min(options.MaxTokens, r.config.MaxSeqLen-len(tokens))
+		choices, err = newChoiceConstraint(ctx, r.tok, r.config.VocabSize, options.OutputChoices, choiceBudget, stopToken)
+		if err != nil {
+			return GenerationResult{}, err
+		}
+	}
 	cacheLen := generationCacheLen(r.config.MaxSeqLen, len(tokens), options.MaxTokens)
 	cache, buf := r.generationChatWorkspace(cacheLen, mtpDraftTokens > 0)
 	if r.kind == loadedQwen4 {
@@ -228,7 +242,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 	buf.ImageEmbeds = imageEmbeds
 	defer func() { buf.ImageEmbeds = nil }()
 	cacheInfo := PromptCacheInfo{Mode: "disabled", PromptTokens: len(tokens)}
-	greedyFastPath := !options.JSONObject && r.canGreedyOutputFastPath(options)
+	greedyFastPath := choices == nil && !options.JSONObject && r.canGreedyOutputFastPath(options)
 	var constraint *jsonTokenConstraint
 	if options.JSONObject {
 		constraint = newJSONTokenConstraint(r.tok)
@@ -508,10 +522,6 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 			}
 		}
 	}
-	stopToken := r.isStopToken
-	if options.completion {
-		stopToken = func(token uint32) bool { return token == r.tok.EOSID || slices.Contains(r.tok.EOGIDs, token) }
-	}
 	if r.kind == loadedQwen4 && options.MaxTokens > 1 && ctx.Err() == nil && (!haveInitialNextToken || !stopToken(initialNextToken)) {
 		r.prepareQwen4GPUDecode(cache)
 	}
@@ -602,7 +612,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		case options.completion || options.fimSuffix() != nil:
 			// Preserve literal markers and whitespace in text continuations.
 			content = strings.ToValidUTF8(output.String(), "")
-		case options.JSONObject:
+		case options.JSONObject || choices != nil:
 			content = output.String()
 		default:
 			content, reasoning, calls = r.classifyOutput(output.String(), options.ActiveTools(), rng)
@@ -666,7 +676,7 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 			}
 		}
 		generated = append(generated, token)
-		if onToken != nil && text != "" {
+		if onToken != nil && choices == nil && text != "" {
 			// Most tokens are complete UTF-8. Only buffer split runes or
 			// text that might be part of a multi-byte stop sequence.
 			if maxStopLen <= 1 && len(streamBuf) == 0 && utf8.ValidString(text) {
@@ -739,6 +749,11 @@ decode:
 				return buildResult(), err
 			}
 		}
+		if choices != nil {
+			if err := choices.mask(logits); err != nil {
+				return buildResult(), err
+			}
+		}
 		token := nextToken
 		if haveNextToken {
 			haveNextToken = false
@@ -750,6 +765,9 @@ decode:
 				return buildResult(), err
 			}
 		}
+		if choices != nil && (int(token) >= len(choices.allowed) || !choices.allowed[token]) {
+			return buildResult(), ErrNoValidChoiceToken
+		}
 		keepDecoding, canceled := emitToken(token)
 		if canceled {
 			return buildResult(), ErrGenerationCanceled
@@ -758,6 +776,10 @@ decode:
 			break
 		}
 		if constraint != nil && constraint.state.Complete() {
+			finishReason = "stop"
+			break
+		}
+		if choices != nil && choices.prepare(output.String(), choiceBudget-len(generated)) {
 			finishReason = "stop"
 			break
 		}
@@ -1060,6 +1082,16 @@ decode:
 				break decode
 			}
 			currentToken = candidate
+		}
+	}
+	if choices != nil {
+		// A partial label can itself be another valid answer. Publish only
+		// the selected label, once the model has committed to it.
+		if !choices.complete {
+			return buildResult(), ErrStructuredOutputIncomplete
+		}
+		if onToken != nil && !onToken(output.String()) {
+			return buildResult(), ErrGenerationCanceled
 		}
 	}
 	if onToken != nil && !flushStream(true) {

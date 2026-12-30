@@ -1112,7 +1112,7 @@
     <div class="settings-panel-head">
       <div>
         <h2 id="archViewerTitle">Model architecture</h2>
-        <p>A structural map built from the GGUF header — no weights are loaded and nothing leaves this machine.</p>
+        <p>Inspect a local model’s architecture, file layout and memory requirements without loading its weights.</p>
       </div>
       <button id="archViewerClose" class="icon-button" type="button" aria-label="Close architecture viewer"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
@@ -1120,6 +1120,55 @@
       <label class="archview-model-picker">Model to inspect
         <select id="archModelSelect" aria-label="Model to inspect"></select>
       </label>
+      <div class="arch-switch" role="group" aria-label="Model view">
+        <button type="button" class="settings-tab is-active" id="archOverview" aria-pressed="true" aria-controls="archContent">Architecture</button>
+        <button type="button" class="settings-tab" id="archAnalysis" aria-pressed="false" aria-controls="ggufContent">GGUF analysis</button>
+      </div>
+      <div id="ggufContent" hidden>
+        <form id="ggufQuery" class="gguf-query">
+          <label>Compare with<select id="ggufCompare"></select></label>
+          <label>Context tokens<input type="number" min="1" step="1" id="ggufContext" placeholder="Optional"></label>
+          <label>Tensor name<input type="search" id="ggufFilter" placeholder="e.g. blk.0." spellcheck="false"></label>
+          <button type="submit" class="settings-tab is-active">Analyze</button>
+        </form>
+        <p id="ggufStatus" role="status" class="settings-note" hidden></p>
+        <div id="ggufResult" hidden>
+          <div class="gguf-toolbar">
+            <strong id="ggufHealth"></strong>
+            <button type="button" class="settings-tab" id="ggufExport">Save JSON</button>
+          </div>
+          <dl id="ggufStats" class="arch-stat-grid"></dl>
+          <ul id="ggufIssues" class="arch-layer-groups" hidden></ul>
+          <details id="ggufChanges" hidden>
+            <summary>Header differences</summary>
+            <ul id="ggufChangeList" class="arch-layer-groups"></ul>
+          </details>
+          <section class="settings-section">
+            <h3>Tensor storage</h3>
+            <div id="ggufComponents"></div>
+            <details>
+              <summary>Storage per block</summary>
+              <div id="ggufBlocks"></div>
+            </details>
+          </section>
+          <section class="settings-section">
+            <div class="gguf-toolbar">
+              <h3 id="ggufMatches" aria-live="polite"></h3>
+              <div>
+                <button type="button" class="settings-tab" id="ggufPrev">Previous</button>
+                <button type="button" class="settings-tab" id="ggufNext">Next</button>
+              </div>
+            </div>
+            <div class="model-table-wrap" id="ggufTable" tabindex="0">
+              <table class="model-table" aria-label="GGUF tensors by size">
+                <thead><tr><th>Name</th><th>Type</th><th>Dimensions</th><th>Bytes</th><th>Offset</th></tr></thead>
+                <tbody id="ggufRows"></tbody>
+              </table>
+            </div>
+            <p class="settings-note">Offsets start at the tensor data section. Layout checks cover the selected file’s structure. Weight values are never compared.</p>
+          </section>
+        </div>
+      </div>
       <p id="archStatus" class="settings-note" aria-live="polite" hidden></p>
       <div id="archContent" aria-busy="false">
         <section class="settings-section">

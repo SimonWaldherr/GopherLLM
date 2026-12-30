@@ -62,8 +62,11 @@ func registerOpenAIRoutes(mux *http.ServeMux, state *runnerState, embedder *embe
 		if body.ResponseFormat != nil && body.ResponseFormat.Type == "text" {
 			options.JSONObject = false
 		}
-		structured := options.JSONObject || body.ResponseFormat != nil && body.ResponseFormat.Type != "text"
-		if structured {
+		if options.OutputChoices != nil && (len(options.Tools) > 0 || body.requestsOrchestration() || body.Stop != nil) {
+			writeAPIError(w, 400, "invalid_parameter", "gopherllm_choices", "output choices cannot be combined with tools, skills, retrieval or stop")
+			return
+		}
+		if options.JSONObject || body.ResponseFormat != nil && body.ResponseFormat.Type != "text" {
 			options.JSONObject = true
 			options.SystemPrompt += "\nRespond with one JSON object only."
 			if schema != nil {
@@ -77,6 +80,7 @@ func registerOpenAIRoutes(mux *http.ServeMux, state *runnerState, embedder *embe
 		}
 		options = withRequestContext(options, req)
 		messages := body.ChatMessages()
+		structured := options.JSONObject || options.OutputChoices != nil
 		selectedSkills := skillsFor(body.SkillsEnabled())
 		if structured || len(body.Tools) > 0 {
 			selectedSkills = nil

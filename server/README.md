@@ -17,6 +17,8 @@ package and command-line inference workflow are documented in the
 - [Voxtral audio transcription](#voxtral-audio-transcription)
 - [Context and prefix cache](#context-and-prefix-cache)
 - [HTTP API](#http-api)
+  - [GGUF analysis](#gguf-analysis)
+  - [Local output choices and token inspection](#local-output-choices-and-token-inspection)
 - [Tools, skills, and research](#tools-skills-and-research)
   - [Knowledge base search (RAG)](#knowledge-base-search-rag)
 - [Autotuning from the UI](#autotuning-from-the-ui)
@@ -114,7 +116,7 @@ process-wide state, or benchmarks the machine is opt-in:
 | `web-lookup`     | `WebLookup`     | The Wikimedia and OpenStreetMap tools. Requests still ask for them per call; this is the outer switch |
 | `spreadsheet`    | `Spreadsheet`   | `/batch/parse` for the batch runner |
 | `rag`            | `RAG`           | Knowledge-base status, document, upload, URL-import, reload, and search routes, plus a `search_documents` tool chat requests can opt into — see [Knowledge base search (RAG)](#knowledge-base-search-rag) |
-| `model-catalog`  | `ModelCatalog`  | `/models`, `/models/load`, `/models/architecture`, embedding-model and Voxtral audio routes. On by default in the CLI, off in the zero-value `Features` |
+| `model-catalog`  | `ModelCatalog`  | `/models`, `/models/load`, `/models/architecture`, `/models/analysis`, embedding-model and Voxtral audio routes. On by default in the CLI, off in the zero-value `Features` |
 | `all`            | `AllFeatures()` | Everything above; `--full` is the same thing |
 
 ```sh
@@ -516,6 +518,7 @@ Set `"stream": true` for SSE streaming. The handler exposes:
 | POST | `/generate` | Native generation API (prompt/messages, tools) |
 | POST | `/v1/chat/completions` | OpenAI-compatible chat, streaming, tools, and reasoning |
 | POST | `/v1/completions` | OpenAI-compatible text completion |
+| POST | `/v1/tokenize` | Encode standalone text with the loaded local tokenizer |
 | POST | `/v1/embeddings` | OpenAI-compatible embeddings |
 | POST | `/v1/multimodal/embeddings` | Clipstral text, image and video-frame embeddings with `--clipstral-model`. [Request format](../docs/clipstral.md#run-locally) |
 | GET | `/v1/models` | OpenAI-compatible loaded-model listing |
@@ -524,6 +527,7 @@ Set `"stream": true` for SSE streaming. The handler exposes:
 | POST | `/api/chat` | Ollama-compatible chat with tools |
 | POST | `/api/embeddings` | Ollama-compatible embeddings |
 | GET | `/models` | Discover GGUFs under `--model-dir` |
+| GET | `/models/analysis` | Inspect GGUF layout, tensor storage and KV cache, optionally comparing two headers |
 | POST | `/models/load` | Hot-swap a supported discovered GGUF |
 | POST | `/models/embed/load` | Load an embedding GGUF for API embeddings/history search |
 | GET / POST / DELETE | `/remote` | Inspect, configure, or clear an upstream chat proxy |
@@ -541,6 +545,70 @@ Set `"stream": true` for SSE streaming. The handler exposes:
 | GET | `/rag/status` | Document/chunk counts for the knowledge base |
 | GET / POST / DELETE | `/rag/documents` | List, add, or remove an indexed document |
 | POST | `/rag/search` | Preview a search against the knowledge base without a chat turn |
+
+### GGUF analysis
+
+Open **Model architecture → GGUF analysis** in the chat UI. Select a local
+file, optionally select another to compare with, then choose **Analyze**.
+The viewer can inspect a catalog file without loading it for chat. **Save
+JSON** exports the current report, including the displayed tensor page.
+
+```sh
+curl -sS http://127.0.0.1:8080/models
+curl -sS -G http://127.0.0.1:8080/models/analysis \
+  --data-urlencode 'model=base' --data-urlencode 'compare=smaller' \
+  --data-urlencode 'tensor=blk.0.' -d 'context=4096&offset=0&limit=10'
+```
+
+Replace `base` and `smaller` with exact IDs returned by `/models`. Omit
+`model` to inspect the active runner and omit `compare` for a single model.
+Both selectors use catalog IDs only. The handler accepts no arbitrary paths
+or URLs. It requires the model catalog feature in local or managed deployment.
+
+The response contains the original Go `Analysis` in `summary`, a physical
+`layout` when available, `components`, `blocks` and a page of `tensors`.
+`matches` counts all matching names. Optional `context` and `compare`
+add `kv` and `comparison`. A successful HTTP request can still report
+structural errors. Check `layout.complete`, `layout.errors` and
+`layout.issues` before using the file. See [GGUF Analyzer](../README.md#gguf-analyzer)
+for limits, units and the scope of each check.
+
+### Local output choices and token inspection
+
+Use the `gopherllm_choices` extension to restrict successful chat responses to
+one literal answer. Describe the alternatives in the prompt.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "messages": [{"role":"user","content":"Classify a refund request as billing, shipping or other."}],
+    "gopherllm_choices": ["billing","shipping","other"],
+    "temperature": 0, "max_tokens": 8
+  }'
+```
+
+With `stream: true`, the server sends the complete answer in one content
+delta. This avoids publishing an ambiguous prefix such as `on` when
+`online` is also allowed. Invalid lists, remote forwarding, tools, explicit
+skills, research, JSON constraints and stop sequences produce HTTP 400.
+If no choice can be completed, the server returns HTTP 422 before sending
+any stream data. See [label limits and token budgets](../README.md#choosing-a-label).
+
+To inspect up to 64 KiB of text without running inference, use the local
+tokenizer. An optional `model` must match the loaded model.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/tokenize \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Grüße aus Wien! 🙂"}'
+```
+
+The result includes `model`, `token_count` and parallel arrays `ids` and
+`pieces`. Each piece contains `text`. When one token holds only part of a
+UTF-8 character, `text` is empty and `bytes_hex` preserves the raw bytes.
+Encoding uses the model's standalone boundary tokens without a chat template.
+The endpoint requires a loaded local model even if chat uses a remote API.
 
 ## Tools, skills, and research
 

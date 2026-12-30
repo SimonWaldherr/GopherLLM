@@ -514,7 +514,7 @@ func inspectModel(root, path string) (ModelEntry, error) {
 		arch = resolvedArch
 	}
 	modelName, _ := gguf.GetString("general.name")
-	contextLength := ConfigFromGGUF(gguf).MaxSeqLen
+	contextLength := ggufAnalysisConfig(gguf).MaxSeqLen
 	lower := strings.ToLower(fileName + " " + modelName)
 	isProjector := strings.HasPrefix(lower, "mmproj-") || strings.Contains(lower, "mmproj") || strings.EqualFold(arch, "clip")
 	_, hasPooling := gguf.Metadata[hparamNS+".pooling_type"]
@@ -616,12 +616,8 @@ func inklingCatalogHeader(path string, gguf *GGUFFile, arch string) (*GGUFFile, 
 }
 
 func readCatalogGGUFHeader(path string) (*GGUFFile, error) {
-	mmap, err := OpenMmap(path)
-	if err != nil {
-		return nil, err
-	}
-	defer mmap.Close()
-	return ParseGGUFQuiet(mmap.Bytes())
+	g, _, err := ReadGGUFHeader(path)
+	return g, err
 }
 
 func inspectPhonon(path string, data []byte) (string, error) {

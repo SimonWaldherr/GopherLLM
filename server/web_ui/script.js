@@ -5143,7 +5143,7 @@ function planSettingsSearch(pages, query, activeKey, simple) {
 
   function archBytes(n) {
     if (typeof n !== "number" || !n) return "0 B";
-    const units = ["B", "KB", "MB", "GB", "TB"];
+    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let value = n, i = 0;
     while (value >= 1024 && i < units.length - 1) { value /= 1024; i++; }
     return (i === 0 ? value : value.toFixed(value < 10 ? 2 : 1)) + " " + units[i];
@@ -5303,6 +5303,162 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     renderArchGlossary(graph.glossary);
   }
 
+  const ggufContent = $("ggufContent");
+  const ggufCompare = $("ggufCompare");
+  const ggufResult = $("ggufResult");
+  const ggufStatus = $("ggufStatus");
+  const ggufPageSize = 20;
+  let ggufReport = null;
+  let archRequest = null;
+
+  function archText(tag, text) {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    return element;
+  }
+
+  function ggufBars(container, groups) {
+    container.replaceChildren();
+    let largest = 1;
+    for (const group of groups || []) largest = Math.max(largest, group.bytes);
+    for (const group of groups || []) {
+      const row = document.createElement("div");
+      row.className = "gguf-bar";
+      row.title = group.tensors + " tensors · " + group.types.join(", ") + " · " + archNumber(group.bytes) + " bytes";
+      const track = document.createElement("div");
+      track.className = "gguf-track";
+      track.setAttribute("aria-hidden", "true");
+      const fill = document.createElement("span");
+      fill.style.width = 100 * group.bytes / largest + "%";
+      track.append(fill);
+      row.append(archText("span", group.name), track, archText("small", (group.unknown_sizes ? "≥ " : "") + archBytes(group.bytes)));
+      container.append(row);
+    }
+  }
+
+  function renderGGUFReport(report) {
+    const layout = report.layout;
+    const health = $("ggufHealth");
+    health.classList.toggle("is-error", !!layout?.errors);
+    health.classList.toggle("is-warning", !layout || !!layout.warnings);
+    health.textContent = !layout ? "No single-file layout" :
+      (layout.complete ? "Layout checked" : "Layout incomplete") + " · " + layout.errors + " errors · " + layout.warnings + " warnings";
+    const stats = $("ggufStats");
+    stats.replaceChildren();
+    const add = (title, value) => stats.append(archText("dt", title), archText("dd", value));
+    add("Model", (report.summary.Name || report.summary.Architecture) + " · GGUF v" + report.summary.Version);
+    add("Inventory", archNumber(report.tensor_count) + " tensors · " + archNumber(report.metadata_count) + " metadata keys");
+    const issues = $("ggufIssues");
+    issues.replaceChildren();
+    if (layout) {
+      if (layout.split_count > 1) add("Scope", "Shard " + (layout.split_index + 1) + " of " + layout.split_count);
+      add("File", archBytes(layout.file_bytes) + " · " + archBytes(layout.header_bytes) + " header · " + layout.alignment + "-byte alignment");
+      add("Known payload", archBytes(layout.tensor_bytes) + (layout.complete ? " · " + archBytes(layout.padding_bytes) + " padding" : ""));
+      for (const issue of layout.issues) {
+        issues.append(archText("li", issue.code + " · " + (issue.tensor ? issue.tensor + " · " : "") + issue.message));
+      }
+    }
+    issues.hidden = !issues.childElementCount;
+    if (report.kv) {
+      const kv = report.kv;
+      add("KV at " + archNumber(kv.context_tokens), "F32 " + archBytes(kv.f32_bytes) + " · F16 " + archBytes(kv.f16_bytes) +
+        (kv.i8_bytes ? " · I8 " + archBytes(kv.i8_bytes) : ""));
+    }
+    const diff = report.comparison;
+    const list = $("ggufChangeList");
+    list.replaceChildren();
+    if (diff) {
+      const delta = diff.tensor_bytes_delta;
+      add("Payload change", delta == null ? "Size unknown" : (delta < 0 ? "−" : delta > 0 ? "+" : "") + archBytes(Math.abs(delta)));
+      add("Tensor changes", diff.tensors_added + " added · " + diff.tensors_removed + " removed · " +
+        diff.tensors_reshaped + " reshaped · " + diff.tensors_retyped + " retyped");
+      add("Metadata", diff.metadata_added + " added · " + diff.metadata_removed + " removed · " + diff.metadata_changed + " changed");
+      const side = (type, dims) => type ? type + " [" + dims.join(" × ") + "]" : "—";
+      for (const t of diff.tensor_changes || []) {
+        list.append(archText("li", t.name + " · " + side(t.base_type, t.base_dims) + " → " + side(t.other_type, t.other_dims)));
+      }
+      for (const entry of diff.metadata_changes || []) list.append(archText("li", entry.key + " · " + entry.change));
+    }
+    $("ggufChanges").hidden = !list.childElementCount;
+    ggufBars($("ggufComponents"), report.components);
+    ggufBars($("ggufBlocks"), report.blocks);
+    const rows = $("ggufRows");
+    rows.replaceChildren();
+    for (const t of report.tensors) {
+      const row = document.createElement("tr");
+      for (const value of [t.name, t.type, t.dims.join(" × "), t.bytes == null ? "Unknown" : archNumber(t.bytes), archNumber(t.offset)]) {
+        row.append(archText("td", value));
+      }
+      rows.append(row);
+    }
+    const end = report.offset + report.tensors.length;
+    $("ggufMatches").textContent = report.tensors.length ? "Tensors " + (report.offset + 1) + "–" + end + " of " + archNumber(report.matches) : "No matching tensors";
+    $("ggufTable").hidden = !report.tensors.length;
+    $("ggufTable").scrollTop = 0;
+    $("ggufPrev").disabled = report.offset === 0;
+    $("ggufNext").disabled = end >= report.matches;
+    ggufResult.hidden = false;
+  }
+
+  async function loadGGUFReport(offset = 0) {
+    archRequest?.abort();
+    archRequest = new AbortController();
+    const { signal } = archRequest;
+    const query = new URLSearchParams({ limit: ggufPageSize, offset });
+    for (const [key, id] of [["model", "archModelSelect"], ["compare", "ggufCompare"], ["tensor", "ggufFilter"], ["context", "ggufContext"]]) {
+      if ($(id).value) query.set(key, $(id).value);
+    }
+    const paging = ggufReport && offset !== ggufReport.offset;
+    ggufReport = null;
+    ggufStatus.hidden = false;
+    ggufStatus.textContent = "Reading GGUF header…";
+    ggufResult.hidden = !paging;
+    try {
+      const response = await fetch("/models/analysis?" + query, { signal });
+      const data = await response.json();
+      if (signal.aborted) return;
+      if (!response.ok) throw new Error(data.error?.message || "HTTP " + response.status);
+      renderGGUFReport(data);
+      ggufReport = data;
+      ggufStatus.hidden = true;
+    } catch (err) {
+      if (!signal.aborted) {
+        ggufResult.hidden = true;
+        ggufStatus.textContent = "Analysis unavailable. " + err.message;
+      }
+    }
+  }
+
+  function showArchView(analysis) {
+    for (const [id, active] of [["archOverview", !analysis], ["archAnalysis", analysis]]) {
+      $(id).setAttribute("aria-pressed", String(active));
+      $(id).classList.toggle("is-active", active);
+    }
+    archContentEl.hidden = analysis;
+    archStatusEl.hidden = true;
+    ggufContent.hidden = !analysis;
+    if (analysis) loadGGUFReport();
+    else loadArchGraph(archModelSelectEl.value);
+  }
+
+  $("archOverview").addEventListener("click", () => showArchView(false));
+  $("archAnalysis").addEventListener("click", () => showArchView(true));
+  $("ggufQuery").addEventListener("submit", (event) => {
+    event.preventDefault();
+    loadGGUFReport();
+  });
+  $("ggufQuery").addEventListener("input", () => {
+    archRequest?.abort();
+    ggufReport = null;
+    ggufStatus.hidden = true;
+    ggufResult.hidden = true;
+  });
+  $("ggufPrev").addEventListener("click", () => { if (ggufReport) loadGGUFReport(Math.max(0, ggufReport.offset - ggufPageSize)); });
+  $("ggufNext").addEventListener("click", () => { if (ggufReport) loadGGUFReport(ggufReport.offset + ggufPageSize); });
+  $("ggufExport").addEventListener("click", () => {
+    if (ggufReport) download("gguf-analysis.json", "application/json", JSON.stringify(ggufReport, null, 2));
+  });
+
   function populateArchModelSelect() {
     const previous = archModelSelectEl.value;
     archModelSelectEl.replaceChildren();
@@ -5310,28 +5466,37 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     current.value = "";
     current.textContent = "Currently loaded model";
     archModelSelectEl.appendChild(current);
+    ggufCompare.replaceChildren(new Option("No comparison", ""));
     modelCatalog.forEach((model) => {
-      if (model.embedding) return;
+      if (model.id.endsWith(".fermion")) return;
       const option = document.createElement("option");
       option.value = model.id;
-      option.textContent = (model.name || model.id) + (model.loaded ? " (loaded)" : "");
+      const label = model.name && model.name !== model.id ? model.name + " · " + model.id : model.id;
+      option.textContent = label + (model.loaded ? " (loaded)" : "");
+      ggufCompare.appendChild(option.cloneNode(true));
       archModelSelectEl.appendChild(option);
     });
     if (previous && Array.from(archModelSelectEl.options).some((o) => o.value === previous)) archModelSelectEl.value = previous;
+    else if (!hasActiveModel && archModelSelectEl.options.length > 1) archModelSelectEl.selectedIndex = 1;
   }
 
   async function loadArchGraph(modelID) {
+    archRequest?.abort();
+    archRequest = new AbortController();
+    const { signal } = archRequest;
     archContentEl.setAttribute("aria-busy", "true");
     archStatusEl.hidden = false;
     archStatusEl.textContent = "Reading model header…";
     try {
       const url = "/models/architecture" + (modelID ? "?model=" + encodeURIComponent(modelID) : "");
-      const response = await fetch(url);
+      const response = await fetch(url, { signal });
       if (!response.ok) throw new Error(response.status === 404 ? "No model loaded yet. Load a model or pick one above." : "HTTP " + response.status);
       const graph = await response.json();
+      if (signal.aborted) return;
       renderArchGraph(graph);
       archStatusEl.hidden = true;
     } catch (err) {
+      if (signal.aborted) return;
       archStatsEl.replaceChildren();
       archFlowEl.replaceChildren();
       archLayerSectionEl.hidden = true;
@@ -5340,7 +5505,7 @@ function planSettingsSearch(pages, query, activeKey, simple) {
       archStatusEl.hidden = false;
       archStatusEl.textContent = "Could not load architecture: " + err.message;
     } finally {
-      archContentEl.setAttribute("aria-busy", "false");
+      if (!signal.aborted) archContentEl.setAttribute("aria-busy", "false");
     }
   }
 
@@ -5348,10 +5513,12 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     archToggleEl.setAttribute("aria-expanded", "true");
     populateArchModelSelect();
     openDialog(archViewerEl, archToggleEl, archViewerCloseEl);
-    loadArchGraph(archModelSelectEl.value);
+    showArchView(false);
   }
   function closeArchViewer() {
     if (archViewerEl.hidden) return;
+    archRequest?.abort();
+    ggufReport = null;
     archToggleEl.setAttribute("aria-expanded", "false");
     closeDialog(archViewerEl);
   }
@@ -5359,7 +5526,7 @@ function planSettingsSearch(pages, query, activeKey, simple) {
     if (archViewerEl.hidden) openArchViewer(); else closeArchViewer();
   });
   archViewerCloseEl.addEventListener("click", closeArchViewer);
-  archModelSelectEl.addEventListener("change", () => loadArchGraph(archModelSelectEl.value));
+  archModelSelectEl.addEventListener("change", () => showArchView(!ggufContent.hidden));
 
   /* ── /batch: one prompt, many items ── */
   function openBatch() {

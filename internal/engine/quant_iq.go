@@ -217,10 +217,17 @@ func decodeIQ3SBlock(block []byte, out []float32) {
 	}
 }
 
+func dequantIQ1SRowInto(row []byte, cols int, out []float32) {
+	dequantIQRow(GGMLTypeIQ1_S, row, cols, out)
+}
+
 func dequantIQRow(typ GGMLType, row []byte, cols int, out []float32) {
 	decode := iqBlockDecoderFor(typ)
 	blockBytes, _ := typ.DataSize(iqBlockSize)
 	blocks := min(cols/iqBlockSize, len(row)/blockBytes)
+	if typ == GGMLTypeIQ1_S && tryDequantIQ1SRow(row, out, blocks) {
+		return
+	}
 	for b := range blocks {
 		decode(row[b*blockBytes:(b+1)*blockBytes], out[b*iqBlockSize:(b+1)*iqBlockSize])
 	}

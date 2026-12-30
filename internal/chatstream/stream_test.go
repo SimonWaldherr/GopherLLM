@@ -7,6 +7,7 @@ import (
 )
 
 func TestPreformattedContentPassesThrough(t *testing.T) {
+	const body = `{"example":"<think>literal</think>"}`
 	lookup := gopherllm.ToolDefinition{Type: "function", Function: gopherllm.ToolFunctionDef{Name: "lookup"}}
 	for _, tc := range []struct {
 		name     string
@@ -14,10 +15,10 @@ func TestPreformattedContentPassesThrough(t *testing.T) {
 		buffered bool
 	}{
 		{"JSON", gopherllm.GenerationOptions{JSONObject: true}, false},
+		{"literal choice", gopherllm.GenerationOptions{OutputChoices: []string{body}}, false},
 		{"tool answer", gopherllm.GenerationOptions{Tools: []gopherllm.ToolDefinition{lookup}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			const body = `{"example":"<think>literal</think>"}`
 			var got string
 			s := New("minicpm5_moe", tc.options, nil, nil, func(reasoning bool, text string) bool {
 				if reasoning {

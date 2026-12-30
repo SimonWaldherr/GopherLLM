@@ -37,7 +37,8 @@ type Stream struct {
 
 func New(arch string, options gopherllm.GenerationOptions, skills []gopherllm.Skill, tools []gopherllm.AgenticTool, emit func(bool, string) bool) Stream {
 	s := Stream{emit: emit}
-	if options.JSONObject && arch != "inkling2_loop" {
+	// A completed literal choice can itself contain a reasoning marker.
+	if options.OutputChoices != nil || options.JSONObject && arch != "inkling2_loop" {
 		return s
 	}
 	if splitter := Native(arch); splitter != nil {

@@ -205,6 +205,7 @@ func contentText(v any) string {
 
 type OpenAIChatRequest struct {
 	ResponseFormat      *ResponseFormat            `json:"response_format,omitempty"`
+	GopherLLMChoices    []string                   `json:"gopherllm_choices,omitzero"`
 	N                   *int                       `json:"n,omitempty"`
 	ParallelToolCalls   *bool                      `json:"parallel_tool_calls,omitempty"`
 	Model               string                     `json:"model"`
@@ -254,6 +255,9 @@ func (o OpenAIChatRequest) Options(def gopherllm.GenerationOptions) gopherllm.Ge
 	maxTokens := o.MaxTokens
 	if maxTokens == nil {
 		maxTokens = o.MaxCompletionTokens
+	}
+	if o.GopherLLMChoices != nil {
+		def.OutputChoices = o.GopherLLMChoices
 	}
 	return applyRequestOptions(def, maxTokens, o.Temperature, o.TopP, o.TopK, o.MinP, o.RepeatPenalty, o.Seed, o.SystemPrompt, o.Stop, o.Tools, normalizeToolChoice(o.ToolChoice))
 }

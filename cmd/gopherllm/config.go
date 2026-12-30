@@ -41,6 +41,7 @@ type fileLayaConfig struct {
 
 type fileGenerationConfig struct {
 	JSONObject         *bool    `json:"json_object,omitempty"`
+	OutputChoices      []string `json:"output_choices,omitempty"`
 	MaxTokens          *int     `json:"max_tokens,omitempty"`
 	MTPDraftTokens     *int     `json:"mtp_draft_tokens,omitempty"`
 	PromptLookupTokens *int     `json:"prompt_lookup_tokens,omitempty"`
@@ -153,6 +154,7 @@ var cliValueOptions = map[string]bool{
 	"--prefault":             true,
 	"--system-prompt":        true,
 	"--stop":                 true,
+	"--output-choice":        true,
 	"--skills-dir":           true,
 	"--rag-docs":             true,
 	"--rag-embed-model":      true,
@@ -167,6 +169,12 @@ var cliValueOptions = map[string]bool{
 	"--auto-effort":          true,
 	"--cpuprofile":           true,
 	"--find-token":           true,
+	"--compare-gguf":         true,
+	"--analyze-context":      true,
+	"--tensor-filter":        true,
+	"--tensor-limit":         true,
+	"--tensor-offset":        true,
+	"--tokenize":             true,
 	"--token-neighbors":      true,
 	"--neighbors":            true,
 }
@@ -175,13 +183,17 @@ func configPathFromArgs(args []string) (string, error) { return singleCLIOptionV
 
 func presetFromArgs(args []string) (string, error) { return singleCLIOptionValue(args, "--preset") }
 
+func hasCLIValue(args []string, i int) bool {
+	return cliValueOptions[args[i]] && i+1 < len(args) &&
+		(!cliOptionalValueOptions[args[i]] || !strings.HasPrefix(args[i+1], "-"))
+}
+
 func singleCLIOptionValue(args []string, option string) (string, error) {
 	var value string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg != option {
-			if cliValueOptions[arg] && i+1 < len(args) &&
-				(!cliOptionalValueOptions[arg] || !strings.HasPrefix(args[i+1], "-")) {
+			if hasCLIValue(args, i) {
 				i++
 			}
 			continue
@@ -266,6 +278,9 @@ func applyFileConfig(cfg *cliConfig, raw fileConfig) error {
 		}
 		if g.JSONObject != nil {
 			cfg.options.JSONObject = *g.JSONObject
+		}
+		if g.OutputChoices != nil {
+			cfg.options.OutputChoices = g.OutputChoices
 		}
 		if g.Temperature != nil {
 			cfg.options.Sampler.Temperature = *g.Temperature
@@ -469,6 +484,7 @@ func effectiveContextWindowMode(mode gopherllm.ContextWindowMode) string {
 func writeEffectiveConfig(w io.Writer, cfg cliConfig) error {
 	type effectiveGenerationConfig struct {
 		JSONObject         bool     `json:"json_object,omitempty"`
+		OutputChoices      []string `json:"output_choices,omitempty"`
 		MaxTokens          int      `json:"max_tokens"`
 		MTPDraftTokens     int      `json:"mtp_draft_tokens"`
 		PromptLookupTokens int      `json:"prompt_lookup_tokens"`
@@ -534,6 +550,7 @@ func writeEffectiveConfig(w io.Writer, cfg cliConfig) error {
 		ModelDir: cfg.modelDir,
 		Generation: effectiveGenerationConfig{
 			JSONObject:         cfg.options.JSONObject,
+			OutputChoices:      cfg.options.OutputChoices,
 			MaxTokens:          cfg.options.MaxTokens,
 			MTPDraftTokens:     cfg.options.MTPDraftTokens,
 			PromptLookupTokens: cfg.options.PromptLookupTokens,

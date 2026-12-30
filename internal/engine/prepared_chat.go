@@ -157,6 +157,9 @@ func clonePreparedChatMessages(messages []ChatMessage) []ChatMessage {
 }
 
 func clonePreparedChatOptions(options GenerationOptions) GenerationOptions {
+	if options.OutputChoices != nil {
+		options.OutputChoices = append([]string{}, options.OutputChoices...)
+	}
 	if options.StopSequences != nil {
 		options.StopSequences = append([]string{}, options.StopSequences...)
 	}

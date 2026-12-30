@@ -1452,6 +1452,36 @@ body.chat #send.stop > span:first-child::after { content: ""; width: 7px; height
 /* ── Architecture viewer: hfviewer-style structural graph, built from the
    GGUF header (no weights, no network) ── */
 .archview-panel { width: min(760px, 100%); max-height: min(90vh, 900px); }
+.archview-body { grid-template-columns: minmax(0, 1fr); align-content: start; }
+.arch-switch, .gguf-toolbar, .gguf-toolbar > div { display: flex; align-items: center; gap: 4px; }
+.arch-switch { padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+.arch-switch button { flex: 1; }
+#ggufContent { color: var(--ink); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#ggufQuery { padding: 0; border-top: 0; }
+.gguf-query { display: grid; grid-template-columns: 1.4fr 1fr 1fr auto; align-items: end; gap: 10px; }
+.gguf-query label { display: grid; gap: 5px; min-width: 0; color: var(--muted); font-weight: 650; }
+.gguf-query input, .gguf-query select { min-width: 0; width: 100%; height: 34px; padding: 5px 8px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-sm); color: var(--ink); font-weight: 450; }
+.gguf-toolbar { justify-content: space-between; margin: 12px 0 6px; flex-wrap: wrap; }
+.gguf-toolbar .settings-tab { min-height: 28px; border-color: var(--line); }
+.gguf-toolbar h3 { margin: 0; }
+#ggufHealth { color: var(--ok); }
+#ggufHealth.is-warning, #ggufStatus { color: var(--ink); }
+#ggufHealth.is-error { color: var(--stop); }
+#ggufResult section { margin-top: 16px; }
+#ggufResult summary { padding: 9px 0; font-weight: 650; cursor: pointer; }
+.gguf-bar { display: grid; align-items: center; grid-template-columns: 112px 1fr auto; gap: 12px; min-height: 25px; }
+.gguf-track { height: 8px; background: var(--panel-2); overflow: hidden; border-radius: var(--r-pill); }
+.gguf-track span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+.gguf-bar small { min-width: 75px; text-align: right; font: var(--fs-2xs)/1.4 var(--mono); }
+#ggufBlocks { max-height: 230px; overflow-y: auto; }
+#ggufTable th { padding: 7px 10px; }
+#ggufTable td { white-space: nowrap; font-family: var(--mono); font-size: var(--fs-2xs); }
+@media (max-width: 620px) {
+  .gguf-query { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gguf-bar { grid-template-columns: 96px 1fr auto; gap: 6px; }
+  #ggufStats { grid-template-columns: 1fr; gap: 4px; }
+  #ggufStats dd { margin-bottom: 4px; }
+}
 .archview-model-picker { display: flex; flex-direction: column; gap: 4px; margin-bottom: 2px; color: var(--muted); font-size: var(--fs-xs); font-weight: 650; }
 .archview-model-picker select { padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--panel); color: var(--ink); font-size: var(--fs-sm); }
 .arch-stat-grid { display: grid; grid-template-columns: minmax(120px, auto) 1fr; gap: 6px 14px; margin: 0; font-size: var(--fs-xs); }

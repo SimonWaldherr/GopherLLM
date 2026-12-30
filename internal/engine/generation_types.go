@@ -67,7 +67,10 @@ func ToolResultMessage(callID, name, content string) ChatMessage {
 
 type GenerationOptions struct {
 	// JSONObject enables grammar-constrained JSON-object decoding.
-	JSONObject    bool
+	JSONObject bool
+	// OutputChoices restricts successful generation to one exact UTF-8 string.
+	// A nil slice disables the restriction. See WithOutputChoices for limits.
+	OutputChoices []string
 	MaxTokens     int
 	Sampler       SamplerConfig
 	Seed          uint64
@@ -171,6 +174,14 @@ func (o GenerationOptions) ActiveTools() []ToolDefinition {
 }
 
 func (o GenerationOptions) Validate() error {
+	if o.OutputChoices != nil {
+		if o.JSONObject || len(o.ActiveTools()) > 0 || len(o.StopSequences) > 0 || o.MTPDraftTokens > 0 || o.PromptLookupTokens > 0 {
+			return fmt.Errorf("output choices cannot be combined with JSON output, tools, stop sequences, MTP or prompt lookup")
+		}
+		if err := validateOutputChoices(o.OutputChoices); err != nil {
+			return err
+		}
+	}
 	if o.JSONObject && (len(o.ActiveTools()) > 0 || len(o.StopSequences) > 0 || o.MTPDraftTokens > 0 || o.PromptLookupTokens > 0) {
 		return fmt.Errorf("JSON output cannot be combined with tools, stop sequences, MTP or prompt lookup")
 	}

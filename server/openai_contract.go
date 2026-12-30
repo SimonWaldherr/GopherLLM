@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	gopherllm "github.com/SimonWaldherr/GopherLLM"
@@ -81,6 +82,9 @@ func inferenceAPIError(w http.ResponseWriter, err error) {
 	if errors.Is(err, gopherllm.ErrStructuredOutputIncomplete) {
 		status, code = 422, "incomplete_output"
 	}
+	if errors.Is(err, gopherllm.ErrNoValidChoiceToken) {
+		status, code = 422, "no_valid_choice"
+	}
 	writeAPIError(w, status, code, "", err.Error())
 }
 
@@ -97,6 +101,10 @@ type JSONSchemaFormat struct {
 	Description string          `json:"description,omitempty"`
 	Strict      bool            `json:"strict"`
 	Schema      json.RawMessage `json:"schema"`
+}
+
+func (o OpenAIChatRequest) requestsOrchestration() bool {
+	return o.Wikimedia || o.OpenStreetMap || o.RAG || o.Skills != nil && *o.Skills
 }
 
 func (o OpenAIChatRequest) validateContract() (*jsonconstraint.Schema, error) {
@@ -121,7 +129,7 @@ func (o OpenAIChatRequest) validateContract() (*jsonconstraint.Schema, error) {
 	if err := validateMessages(o.Messages); err != nil {
 		return nil, err
 	}
-	if len(o.Tools) > 0 && (o.Wikimedia || o.OpenStreetMap || o.RAG || o.Skills != nil && *o.Skills) {
+	if len(o.Tools) > 0 && o.requestsOrchestration() {
 		return nil, errors.New("client tools cannot be combined with server orchestration")
 	}
 	definitions := map[string]bool{}
@@ -157,7 +165,7 @@ func (o OpenAIChatRequest) validateContract() (*jsonconstraint.Schema, error) {
 	if f.Type != "json_object" && f.Type != "json_schema" {
 		return nil, errors.New("unsupported response_format")
 	}
-	if len(o.Tools) > 0 || o.Wikimedia || o.OpenStreetMap || o.RAG || o.Skills != nil && *o.Skills || o.Stop != nil {
+	if len(o.Tools) > 0 || o.requestsOrchestration() || o.Stop != nil {
 		return nil, errors.New("structured output cannot be combined with tools, skills, retrieval or stop")
 	}
 	if f.Type == "json_object" {
@@ -240,6 +248,12 @@ func validateMessages(messages []APIMessage) error {
 	return nil
 }
 func validateChatResult(result gopherllm.GenerationResult, options gopherllm.GenerationOptions) error {
+	if options.OutputChoices != nil {
+		if len(result.ToolCalls) != 0 || result.ReasoningText != "" || !slices.Contains(options.OutputChoices, result.Text) {
+			return errors.New("model did not produce an allowed choice")
+		}
+		return nil
+	}
 	if len(result.ToolCalls) > 0 {
 		if result.FinishReason == "length" {
 			return errors.New("truncated tool call")

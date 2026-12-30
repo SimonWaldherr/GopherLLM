@@ -204,6 +204,88 @@ func SearchTokens(tok *Tokenizer, query string, limit int) []TokenMatch {
 	return engineimpl.SearchTokens(tok, query, limit)
 }
 
+// GGUFComparison describes changes from the base header to the other header.
+// Byte totals exclude padding and are nil when the payload size is unknown.
+// TensorsChanged counts common names with a different shape, type or both.
+// Each example list contains the first 12 changes by name, while counts
+// cover all entries.
+type GGUFComparison = engineimpl.GGUFComparison
+
+// GGUFTensorChange omits the missing side for an added or removed tensor.
+type GGUFTensorChange = engineimpl.GGUFTensorChange
+
+// GGUFMetadataChange reports a key as added, removed or changed. Values
+// such as tokenizer vocabularies and chat templates are never included.
+type GGUFMetadataChange = engineimpl.GGUFMetadataChange
+
+// CompareGGUF compares two parsed headers by tensor name and metadata key.
+// It ignores offsets and descriptor order and never reads tensor contents.
+func CompareGGUF(base, other *GGUFFile) GGUFComparison {
+	return engineimpl.CompareGGUF(base, other)
+}
+
+// GGUFKVEstimate reports the memory for one sequence's attention cache.
+// Index keys stay in FP32 for every precision. I8Bytes is zero if Q8_0
+// storage is unavailable. Recurrent state, scratch and weights are excluded.
+type GGUFKVEstimate = engineimpl.GGUFKVEstimate
+
+// EstimateGGUFKV estimates KV cache bytes at a requested context length,
+// from 1 through the model's configured maximum. It uses only the parsed
+// header. Models without attention, such as Mamba2, need no KV storage.
+func EstimateGGUFKV(g *GGUFFile, contextTokens int) (GGUFKVEstimate, error) {
+	return engineimpl.EstimateGGUFKV(g, contextTokens)
+}
+
+// GGUFLayout accounts for a single physical file, including its aligned
+// header. When Complete is true, the five byte counts after FileBytes sum
+// to FileBytes. Otherwise TensorBytes includes only sizes we could compute
+// and padding, gaps and trailing data are not inferred.
+type GGUFLayout = engineimpl.GGUFLayout
+
+// GGUFLayoutIssue describes a structural error or a warning about a layout
+// that requires closer inspection. File-level issues omit Tensor.
+type GGUFLayoutIssue = engineimpl.GGUFLayoutIssue
+
+// CheckGGUFLayout checks a parsed header against the actual file length
+// without reading tensor values or opening sibling files. Errors and Warnings
+// count all findings, while Issues records at most the first 64.
+func CheckGGUFLayout(g *GGUFFile, fileBytes int64) GGUFLayout {
+	return engineimpl.CheckGGUFLayout(g, fileBytes)
+}
+
+// ReadGGUFHeader returns a parsed header and the length of its own file.
+// The mapping is closed before returning. A split file describes one shard.
+func ReadGGUFHeader(path string) (*GGUFFile, int64, error) {
+	return engineimpl.ReadGGUFHeader(path)
+}
+
+// GGUFReportOptions controls the optional parts of a header report.
+// TensorFilter matches a case-insensitive substring. Offset and Limit page
+// the matching tensors in descending size order (default 20, maximum 500).
+// Set ContextTokens to request a KV cache estimate, or Compare to include
+// changes from this header to another one.
+type GGUFReportOptions = engineimpl.GGUFReportOptions
+
+// GGUFReport combines the original model analysis with a storage breakdown.
+// Layout is absent for virtual models without a single backing file.
+// Only the tensor list is filtered. Totals describe the entire input header.
+type GGUFReport = engineimpl.GGUFReport
+
+// GGUFStorageGroup totals known payload sizes by component or block prefix.
+// Components are inferred from conventional GGUF tensor names.
+type GGUFStorageGroup = engineimpl.GGUFStorageGroup
+
+// GGUFTensorDetail uses GGUF dimension order and a data-relative offset.
+// Bytes is nil if the encoding or dimensions cannot be sized reliably.
+type GGUFTensorDetail = engineimpl.GGUFTensorDetail
+
+// BuildGGUFReport inspects an already parsed header without reading any
+// weights. Pass the original file length, or -1 for a virtual model.
+// tok is optional, as in AnalyzeGGUF.
+func BuildGGUFReport(g *GGUFFile, tok *Tokenizer, fileBytes int64, opts GGUFReportOptions) (*GGUFReport, error) {
+	return engineimpl.BuildGGUFReport(g, tok, fileBytes, opts)
+}
+
 // Model is a loaded LLM ready for generation, chat, embeddings, and
 // tokenization. It wraps a Runner; the same concurrency contract applies
 // (safe to share across goroutines, requests execute one at a time).
@@ -1558,6 +1640,19 @@ const MmapPrefaultCore = engineimpl.MmapPrefaultCore
 // MmapPrefaultNone leaves every tensor demand-paged.
 const MmapPrefaultNone = engineimpl.MmapPrefaultNone
 
+// ErrNoValidChoiceToken reports that no choice is reachable with the available
+// vocabulary, token budget or finite logits.
+var ErrNoValidChoiceToken = engineimpl.ErrNoValidChoiceToken
+
+// WithOutputChoices restricts successful output to one literal label without
+// modifying the prompt. Supply 1–128 distinct nonempty UTF-8 strings of at
+// most 256 bytes each and 4096 bytes combined. Include their meaning in the
+// prompt. Incompatible with JSON mode, active tools, stops and speculation.
+// Streaming callbacks receive a single complete label on success.
+func WithOutputChoices(choices ...string) GenOption {
+	return engineimpl.WithOutputChoices(choices...)
+}
+
 // ParakeetPreprocessorConfig is the log-mel frontend's configuration.
 type ParakeetPreprocessorConfig = engineimpl.ParakeetPreprocessorConfig
 
@@ -2537,8 +2632,8 @@ func LoadSkills(dir string) ([]Skill, error) {
 	return engineimpl.LoadSkills(dir)
 }
 
-// ErrStructuredOutputIncomplete accompanies a truncated JSON prefix. A nil
-// generation error in JSON mode guarantees a complete syntactically valid object.
+// ErrStructuredOutputIncomplete accompanies a truncated structured response.
+// A successful result is a complete JSON object or one of the requested choices.
 var ErrStructuredOutputIncomplete = engineimpl.ErrStructuredOutputIncomplete
 
 var ErrNoValidJSONToken = engineimpl.ErrNoValidJSONToken

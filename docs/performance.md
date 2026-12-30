@@ -487,6 +487,20 @@ Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
     -bench '^Benchmark(IQ1SProjection|IQProjectionDispatch)$' -benchmem -benchtime=250ms -count=3
   ```
 
+  ARM64 prompt processing also uses NEON to expand each IQ1_S row for
+  reuse across input tokens. On the same Ministral checkpoint all
+  2,003,828,736 expanded float32 values matched the scalar decoder bit
+  for bit. On an M2 Max with Go 1.27.5, the median time for a 64 × 3,072
+  projection over eight input tokens fell from 120.1 µs at `ec48209` to
+  60.2 µs. Reported allocations fell from two to zero per call. This
+  measures a single projection, with three runs per build and 5,000
+  iterations per run. It excludes other layers, sampling and I/O.
+
+  ```sh
+  GOMAXPROCS=2 go test ./internal/engine -run '^TestIQ1S' \
+    -bench '^BenchmarkIQ1SPrefill$/^cols=3072$/^tokens=8$' -benchmem -benchtime=5000x -count=3
+  ```
+
 - **x86-64 K-quant and Q8_0 row dots no longer mix legacy SSE with AVX2.** The
   Q2_K, Q3_K, Q4_K, Q5_K and Q6_K `*DotQ8KRow` kernels loaded each block's f16
   scale with a legacy-encoded `MOVQ AX, X8`, and the Q8_0 kernel did so for
