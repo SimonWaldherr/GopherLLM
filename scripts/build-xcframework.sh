@@ -12,7 +12,7 @@
 #   MACOS_DEPLOYMENT_TARGET  default 14.0
 #   MACOS_ARCHS              "arm64 x86_64" by default; "arm64" for Apple Silicon only
 #   METAL                    1 (default) compiles the Metal GPU kernels in; 0 leaves them out
-#   WITH_HESTIA              1 embeds Hestia in a macOS-only build
+#   WITH_HESTIA              1 embeds a legacy local cmd/hestia checkout (macOS only)
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -37,6 +37,7 @@ go_target=./bindings/c/shim
 if [[ "${WITH_HESTIA:-0}" == 1 ]]; then
   [[ "$platforms" == macos ]] || { echo "WITH_HESTIA=1 requires PLATFORMS=macos" >&2; exit 1; }
   go_dir="$root/cmd/hestia"
+  [[ -f "$go_dir/macos/bridge.go" ]] || { echo "Hestia now builds its framework in the HestiaApp repository" >&2; exit 1; }
   hestia_stage=$(mktemp -d "$go_dir/.native-build.XXXXXX")
   mkdir -p "$hestia_stage/shim" "$hestia_stage/include"
   cp "$root"/bindings/c/shim/*.go "$go_dir/macos/bridge.go" "$hestia_stage/shim/"

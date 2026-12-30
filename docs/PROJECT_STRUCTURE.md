@@ -23,8 +23,8 @@ Independent implementation details have their own packages below `internal/`.
 | `huggingface/` | Hub search, download and `hf:` model resolution (kept out of the root package so it does not pull in `net/http`) |
 | `ocr/applevision/`, `ocr/mistral/` | On-device macOS OCR and a separate Mistral OCR client for explicit Go imports |
 | `voiceweb/` | Browser audio-capture worklet shared by web UIs |
-| `internal/mediawiki/` | Wikipedia page search request and response types shared by the server and Hestia |
-| `cmd/` | Executables: the `gopherllm` CLI, wasm build, evaluation, speech and YOLO tools, the synthetic test model writer, Hestia |
+| `internal/mediawiki/` | Wikipedia page search request and response types for the server |
+| `cmd/` | Executables: the `gopherllm` CLI, wasm build, evaluation, speech and YOLO tools, the synthetic test model writer |
 | `examples/` | Small runnable programs, including the SwiftUI demo in `examples/ios/` |
 | `internal/formats/` | GGUF and safetensors container parsing and writing |
 | `internal/tokenizer/`, `internal/wordpiece/` | Tokenizers and their normalization tables |

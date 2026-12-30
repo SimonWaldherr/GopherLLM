@@ -54,9 +54,9 @@ Use `SpeechBackend.isAvailable` to show the supported backends. Voxtral uses
 GGUF, and Phonon expects an extracted `model.fermion` beside `config.json`.
 Whisper accepts a legacy GGML F16/F32 checkpoint such as `ggml-base.bin`.
 Set `SpeechOptions.language` to a language code for Whisper or leave it
-unset for automatic detection. `SpeechOptions.cpuOnly` selects the CPU for Voxtral. The
-[Hestia macOS app](../../apps/HestiaMac/README.md) uses a macOS build of the
-same framework that also embeds the assistant runtime.
+unset for automatic detection. `SpeechOptions.cpuOnly` selects the CPU for Voxtral.
+The separate `HestiaApp` repository builds the macOS framework with its
+own assistant runtime.
 
 | Source | Contents |
 |---|---|

@@ -83,24 +83,10 @@ func (c *voxtralModelCache) transcribe(ctx context.Context, path string, samples
 
 // newSession opens (or reuses) the cached model and returns a live adapter.
 //
-// This defaults to Voxtral's own incremental live-session decoder
-// (VoxtralModel.NewSession), which keeps decoder/encoder state across pushes
-// and so has no per-push fixed re-decode cost. An earlier version of this
-// adapter avoided it, on record here that "the incremental decoder may
-// return an empty result for real speech" (also documented in cmd/hestia's
-// SpeechHost) via batchRealtimeTranscriber below, which sidesteps that by
-// periodically re-decoding the whole recording through the verified offline
-// path instead -- at the cost of a large fixed cost paid on every redecode,
-// which made sustained live sessions fall behind faster than real time (see
-// git history around the realtimeDecodeIntervalSamples tuning below).
-// Repeated testing (multiple synthesized German utterances, a silence probe,
-// leading silence before speech, and reusing one model across three
-// sequential sessions) did not reproduce an empty result for real speech;
-// the incremental decoder produced correct progressive partials and a
-// correct final transcript every time, and is both faster and lower-latency
-// than the batch path. If real microphone audio reproduces the empty-result
-// bug that path predates, set GOPHERLLM_VOXTRAL_REALTIME_BATCH=1 to fall
-// back to batchRealtimeTranscriber without a code change.
+// Incremental sessions keep encoder and decoder state across pushes so the
+// server can keep up with live audio. If the incremental decoder produces
+// an empty transcript for audible speech, set GOPHERLLM_VOXTRAL_REALTIME_BATCH=1
+// to periodically decode a bounded window with the offline model.
 func (c *voxtralModelCache) newSession(ctx context.Context, path string, logw io.Writer) (realtimeTranscriber, error) {
 	model, err := c.open(ctx, path, logw)
 	if err != nil {
@@ -120,7 +106,7 @@ func (c *voxtralModelCache) newSession(ctx context.Context, path string, logw io
 // browser session and periodically re-decodes it in full through the
 // offline decoder (VoxtralModel.TranscribeOffline), instead of the
 // incremental live-session decoder, which can return an empty transcript for
-// real speech (see cmd/hestia's SpeechHost for the same tradeoff).
+// real speech.
 //
 // TranscribeOffline has a large, roughly clip-length-independent fixed cost
 // -- encoder/decoder setup plus the fixed BOS+pad prefill -- on top of a

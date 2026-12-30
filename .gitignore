@@ -18,6 +18,11 @@ GopherLLM.test
 /rag/private/
 hestia-data/
 
+# Hestia is developed in the separate HestiaApp repository.
+/cmd/hestia/
+/apps/HestiaMac/
+/apps/HestiaSatellite/
+
 # Rust and Python bindings (bindings/rust, bindings/python) build artifacts.
 # Cargo.lock is intentionally not committed: this is a library crate (like
 # GopherLLM's own go.sum-less Go module), and downstream consumers pick

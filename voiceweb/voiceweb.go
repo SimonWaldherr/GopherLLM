@@ -1,20 +1,8 @@
-// Package voiceweb holds the one browser-side audio-capture building block
-// that is genuinely generic enough to share between GopherLLM's own chat
-// web UI (server/web_ui) and other GopherLLM-based applications, such as
-// cmd/hestia: an AudioWorkletProcessor that resamples the microphone to
-// 16 kHz mono PCM16 and posts it back in blocks. It has no
-// dependency on any particular page's DOM, styling, or HTTP contract, so
-// it can be embedded byte-for-byte by any caller.
+// Package voiceweb embeds an AudioWorkletProcessor that resamples microphone
+// audio to 16 kHz mono PCM16 and sends blocks to the page via postMessage.
 //
-// The higher-level orchestration logic each UI builds on top of this
-// worklet (server/web_ui/audio.js) is presentation- and endpoint-specific
-// (its own DOM element IDs, its own REST paths under /v1/audio/...) and is
-// deliberately NOT part of this package -- see CONCEPT.md in
-// cmd/hestia: "Wiederverwendbare Web-Audiologik wird beim Implementieren
-// aus der bisherigen UI herausgelöst; beide UIs behalten ihre eigenen
-// Bedienelemente und Tests." Each caller wires the worklet's postMessage
-// events into its own UI and endpoints; only the capture/resample logic
-// is shared.
+// Each application wires these events to its own controls and endpoints.
+// See server/web_ui/audio.js for the GopherLLM chat client.
 package voiceweb
 
 import _ "embed"

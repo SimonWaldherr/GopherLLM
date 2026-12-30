@@ -228,15 +228,11 @@ func (m *VoxtralModel) Transcribe(ctx context.Context, pcm []float32) (string, e
 	return s.Flush(ctx)
 }
 
-// TranscribeOffline runs the same well-tested offline/batch encode-then-decode
-// algorithm as the standalone TranscribeVoxtralRealtime, reusing this model's
-// already-loaded weights instead of reopening the GGUF. Prefer this over
-// Transcribe: the incremental live-session decoder Transcribe uses can return
-// an empty transcript for some real speech inputs (see cmd/hestia's
-// SpeechHost, which avoids it for the same reason), while this path shares
-// the offline decoder's more thoroughly exercised behavior and, when the
-// model was opened with Metal enabled, still gets the fast decoder step.
-// Reserves and releases the model's single session slot, like Transcribe.
+// TranscribeOffline runs the batch algorithm from TranscribeVoxtralRealtime
+// with the loaded weights and the Metal decoder when enabled. Prefer it for
+// complete recordings, especially if the incremental decoder in Transcribe
+// returns an empty transcript for audible speech. Both methods reserve the
+// model's single session slot for the duration of the call.
 func (m *VoxtralModel) TranscribeOffline(ctx context.Context, samples []float32, maxExtraSteps int, logw io.Writer) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

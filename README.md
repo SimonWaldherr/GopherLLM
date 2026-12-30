@@ -139,9 +139,8 @@ and optionally runs Ministral for task suggestions and row explanations.
 - Native text completion for OpenEuroLLM Prelude 9B and chat for Apertus,
   EuroLLM, and Teuken.
   [European model commands and validation](docs/european-models.md).
-- [Hestia for macOS](apps/HestiaMac/README.md) runs a local home assistant
-  with [iPhone and iPad satellites](apps/HestiaSatellite/README.md).
-  Try the simulator or connect [openHAB and Home Assistant](cmd/hestia/README.md).
+- The Hestia home assistant for macOS, iPhone and iPad uses GopherLLM
+  and is maintained in the separate `HestiaApp` repository.
 - [Gopher Voice demo](examples/voice-assistant/README.md) for local spoken
   conversations with Ministral and Phonon, Voxtral or Whisper.
 - Native German MMS/VITS speech synthesis to WAV, Qwen-Image-2.1/Turbo and
