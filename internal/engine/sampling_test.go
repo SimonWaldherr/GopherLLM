@@ -183,6 +183,63 @@ func TestMinPFullVocabMatchesFullSort(t *testing.T) {
 	}
 }
 
+func TestMinPPruningMatchesFullSoftmax(t *testing.T) {
+	// Compare exact float32 weights, tie ordering and RNG consumption even
+	// when the nucleus cutoff falls between nearly equal probabilities.
+	r := rand.New(rand.NewSource(42))
+	for _, minP := range []float32{1e-6, 1e-5, .05, .75, 1} {
+		for _, temp := range []float32{.7, 1, 2} {
+			for _, spread := range []float32{.01, 4, 100} {
+				base := make([]float32, 513)
+				for i := range base {
+					base[i] = -r.Float32() * spread
+				}
+				bound := float32(math.Log(float64(minP))) * temp
+				copy(base, []float32{0, 0, bound, math.Nextafter32(bound, negInf32), math.Nextafter32(bound, 1),
+					float32(math.NaN()), float32(math.Inf(1)), negInf32, -math.MaxFloat32})
+				recent := []uint32{15, 23, 15}
+				weights := slices.Clone(base)
+				applyRepeatPenalty(weights, recent, 1.1)
+				// The maximum finite logit is exactly zero in each profile.
+				var sum float32
+				for i, v := range weights {
+					if !finite32(v) {
+						v = negInf32
+					}
+					weights[i] = float32(math.Exp(float64(v * (1 / temp))))
+					sum += weights[i]
+				}
+				gotRNG, wantRNG := NewRng(42), NewRng(42)
+				var gotSet, wantSet []TokenProb
+				for _, topP := range []float32{.1, .9, 1} {
+					cfg := SamplerConfig{Temperature: temp, TopP: topP, MinP: minP, RepeatPenalty: 1.1}
+					for range 8 {
+						want := sampleTopPFromWeights(weights, sum, topP, minP, wantRNG, &wantSet)
+						got := SampleWithScratch(slices.Clone(base), cfg, gotRNG, recent, &gotSet)
+						if got != want || gotRNG.state != wantRNG.state || !slices.Equal(gotSet, wantSet) {
+							t.Fatalf("minP=%g temp=%g spread=%g topP=%g: token=%d/%d candidates=%d/%d", minP, temp, spread, topP, got, want, len(gotSet), len(wantSet))
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestMinPPruningNoFiniteLogits(t *testing.T) {
+	logits := make([]float32, 513)
+	for i := range logits {
+		logits[i] = negInf32
+	}
+	logits[1], logits[2] = float32(math.NaN()), float32(math.Inf(1))
+	scratch := []TokenProb{{Token: 9, Prob: 1}}
+	cfg := SamplerConfig{Temperature: 1, MinP: .05, TopP: .9, RepeatPenalty: 1}
+	rng := NewRng(42)
+	if token := SampleWithScratch(logits, cfg, rng, nil, &scratch); token != 0 || rng.state != 42 || len(scratch) != 1 || scratch[0].Token != 9 {
+		t.Fatalf("all masked: token=%d state=%x candidates=%v", token, rng.state, scratch)
+	}
+}
+
 func TestSampleFullDistributionPath(t *testing.T) {
 	// TopK=0, TopP=1, MinP=0 routes through the normalize + sampleFromProbs path.
 	cfg := SamplerConfig{Temperature: 1, TopP: 1, TopK: 0, MinP: 0, RepeatPenalty: 1}

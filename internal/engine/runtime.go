@@ -23,7 +23,7 @@ func (r *Runner) Generate(prompt string, options GenerationOptions) (GenerationR
 }
 
 func (r *Runner) GenerateChat(messages []ChatMessage, options GenerationOptions) (GenerationResult, error) {
-	return r.GenerateChatStream(messages, options, func(string) {})
+	return r.GenerateChatStreamUntil(messages, options, nil)
 }
 
 func (r *Runner) GenerateStream(prompt string, options GenerationOptions, onToken func(string)) (GenerationResult, error) {
@@ -51,7 +51,7 @@ func (r *Runner) CompleteStream(prompt string, options GenerationOptions, onToke
 // non-Codestral-family checkpoint, since a model without dedicated infill
 // tokens cannot do this task at all.
 func (r *Runner) GenerateFIM(prefix, suffix string, options GenerationOptions) (GenerationResult, error) {
-	return r.GenerateFIMStream(prefix, suffix, options, func(string) {})
+	return r.GenerateFIMStreamUntil(prefix, suffix, options, nil)
 }
 
 // GenerateFIMStream is GenerateFIM with incremental token callbacks; see
@@ -97,9 +97,6 @@ func (r *Runner) GenerateChatStreamUntil(messages []ChatMessage, options Generat
 }
 
 func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options GenerationOptions, onToken func(string) bool, prepared *preparedChatData) (GenerationResult, error) {
-	if onToken == nil {
-		onToken = func(string) bool { return true }
-	}
 	admissionStart := time.Now()
 	release, err := r.acquireInference(options.generationContext())
 	if err != nil {
@@ -550,6 +547,13 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 				return true
 			}
 			n -= hold
+			// A byte-counted stop prefix can start inside a rune.
+			for n > 0 && !utf8.RuneStart(streamBuf[n]) {
+				n--
+			}
+			if n == 0 {
+				return true
+			}
 		}
 		text := string(streamBuf[:n])
 		if !onToken(text) {
@@ -641,25 +645,40 @@ func (r *Runner) generateChatStreamUntil(messages []ChatMessage, options Generat
 		}
 		text := r.tok.DecodeToken(token)
 		output.WriteString(text)
-		current := output.String()
 		if maxStopLen > 0 {
+			current := output.String()
 			windowStart := max(0, len(current)-maxStopLen-len(text))
 			window := current[windowStart:]
 			for _, stop := range options.StopSequences {
 				if idx := strings.Index(window, stop); idx >= 0 {
-					current = current[:windowStart+idx]
+					end := windowStart + idx
+					if onToken != nil {
+						// Flush the part before the stop, including any held
+						// bytes and any visible prefix of the current token.
+						sent := len(current) - len(text) - len(streamBuf)
+						streamBuf = append(streamBuf[:0], current[min(sent, end):end]...)
+					}
 					output.Reset()
-					output.WriteString(current)
-					streamBuf = streamBuf[:0]
+					output.WriteString(current[:end])
 					finishReason = "stop"
 					return false, false
 				}
 			}
 		}
-		streamBuf = append(streamBuf, text...)
 		generated = append(generated, token)
-		if !flushStream(false) {
-			return false, true
+		if onToken != nil && text != "" {
+			// Most tokens are complete UTF-8. Only buffer split runes or
+			// text that might be part of a multi-byte stop sequence.
+			if maxStopLen <= 1 && len(streamBuf) == 0 && utf8.ValidString(text) {
+				if !onToken(text) {
+					return false, true
+				}
+			} else {
+				streamBuf = append(streamBuf, text...)
+				if !flushStream(false) {
+					return false, true
+				}
+			}
 		}
 		recent = append(recent, token)
 		if len(recent) > repeatPenaltyWindow {
@@ -1043,7 +1062,7 @@ decode:
 			currentToken = candidate
 		}
 	}
-	if !flushStream(true) {
+	if onToken != nil && !flushStream(true) {
 		return buildResult(), ErrGenerationCanceled
 	}
 	if constraint != nil && (!constraint.state.Complete() || !json.Valid([]byte(output.String())) || !utf8.ValidString(output.String())) {

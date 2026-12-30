@@ -103,6 +103,13 @@ func SampleWithScratch(logits []float32, config SamplerConfig, rng *Rng, recent 
 		}
 		maxLogit = max(maxLogit, v)
 	}
+	// With min-p enabled the retained mass is recomputed in sorted order.
+	// Skip exponentiation below the cutoff and collect survivors directly.
+	// Smaller min-p values still need the full softmax for tail fallback.
+	if n >= 256 && config.MinP >= 1e-5 && config.MinP <= 1 && finite32(maxLogit) && invTemp > 0 && finite32(invTemp) {
+		*candidates = minPCandidates((*candidates)[:0], logits, maxLogit, invTemp, config.MinP)
+		return sampleNucleus(*candidates, logits, 0, config.TopP, config.MinP, rng)
+	}
 	var sum float32
 	if invTemp == 1 {
 		for i, v := range logits {
@@ -168,6 +175,23 @@ func sampleFromProbs(probs []float32, rng *Rng) uint32 {
 	return uint32(len(probs) - 1)
 }
 
+// The largest unnormalized softmax weight is exp(0) = 1. Use the
+// preceding float32 for the log cutoff so even values rounding up to
+// minP are checked by the same float32 exp comparison as the full path.
+func minPCandidates(dst []TokenProb, logits []float32, peak, invTemp, minP float32) []TokenProb {
+	cut := float32(math.Log(float64(math.Nextafter32(minP, 0))))
+	for i, v := range logits {
+		x := (v - peak) * invTemp
+		if x < cut {
+			continue
+		}
+		if w := float32(math.Exp(float64(x))); w >= minP {
+			dst = append(dst, TokenProb{i, w})
+		}
+	}
+	return dst
+}
+
 // sampleTopPFromWeights applies min-p then top-p over the full-vocabulary
 // weight array (the TopK<=0 path) and samples from what remains. weights are
 // unnormalized softmax terms; total is their sum.
@@ -200,12 +224,17 @@ func sampleTopPFromWeights(weights []float32, total, topP, minP float32, rng *Rn
 			(*candidates)[i] = TokenProb{i, w}
 		}
 	}
-	sortTokenProbs(*candidates)
-	cutoff := len(*candidates)
+	return sampleNucleus(*candidates, weights, total, topP, minP, rng)
+}
+
+// With minP > 0 only the mass after min-p filtering matters.
+func sampleNucleus(candidates []TokenProb, fallback []float32, total, topP, minP float32, rng *Rng) uint32 {
+	sortTokenProbs(candidates)
+	cutoff := len(candidates)
 	if minP > 0 && cutoff > 0 {
-		threshold := minP * (*candidates)[0].Prob
+		threshold := minP * candidates[0].Prob
 		total = 0
-		for i, item := range *candidates {
+		for i, item := range candidates {
 			if i > 0 && item.Prob < threshold {
 				cutoff = i
 				break
@@ -216,7 +245,7 @@ func sampleTopPFromWeights(weights []float32, total, topP, minP float32, rng *Rn
 	target := topP * total
 	var cumsum float32
 	for i := 0; i < cutoff; i++ {
-		cumsum += (*candidates)[i].Prob
+		cumsum += candidates[i].Prob
 		if cumsum > target {
 			cutoff = i + 1
 			break
@@ -224,17 +253,17 @@ func sampleTopPFromWeights(weights []float32, total, topP, minP float32, rng *Rn
 	}
 	kept := cumsum
 	if kept <= 0 || math.IsNaN(float64(kept)) || math.IsInf(float64(kept), 0) {
-		return argmaxToken(weights)
+		return argmaxToken(fallback)
 	}
 	r := rng.NextF32() * kept
 	cumsum = 0
-	for _, item := range (*candidates)[:cutoff] {
+	for _, item := range candidates[:cutoff] {
 		cumsum += item.Prob
 		if cumsum > r {
 			return uint32(item.Token)
 		}
 	}
-	return uint32((*candidates)[cutoff-1].Token)
+	return uint32(candidates[cutoff-1].Token)
 }
 
 // sampleTopK selects logits with a bounded min-heap, then sorts only the K

@@ -71,20 +71,11 @@ func voxtralBuildBPEVocab(specialStrings []string, rawByteVocab [][]byte) (vocab
 	mergeRanks = make(map[Pair]int, len(rawByteVocab))
 	var syms []bpeSymbol
 	var heap bpeHeap
-	rate := func(l, r *bpeSymbol) (float64, uint32, bool) {
-		rank, ok := mergeRanks[Pair{l.text, r.text}]
-		if !ok {
-			return 0, 0, false
-		}
-		return float64(rank), 0, true
-	}
-	joined := func(l, r *bpeSymbol, _ uint32) string { return l.text + r.text }
 	for localID, raw := range rawByteVocab {
 		if len(raw) <= 1 {
 			continue
 		}
-		syms = bpeSymbolsFromRunes(syms, vocab[byteVocabBase+localID])
-		mergeBPESymbols(syms, &heap, rate, joined)
+		syms = mergeRankedPiece(syms, &heap, vocab[byteVocabBase+localID], mergeRanks)
 		first := int32(0)
 		second := syms[first].next
 		if second < 0 || syms[second].next >= 0 {

@@ -5,7 +5,76 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
+
+func TestCompleteStreamPreservesTextBeforeStop(t *testing.T) {
+	for _, tc := range []struct{ token, stop, want string }{
+		{"Grüße!END", "!END", "Grüße"},
+		{"äbc", "cä", "äb"},
+		{"a🙂", "xyz", "a🙂a🙂"},
+		{"€!", "!", "€"},
+		{"Hallo", "", "HalloHallo"},
+	} {
+		t.Run(tc.token, func(t *testing.T) {
+			r, err := RunnerFromGGUFBytes(buildTinyLlamaGGUF())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			clear(r.standard.Output.F32)
+			r.tok.Vocab[0] = tc.token
+			opts := DefaultGenerationOptions()
+			opts.MaxTokens = 2
+			opts.Sampler.Temperature = 0
+			if tc.stop != "" {
+				opts.StopSequences = []string{tc.stop}
+			}
+			var stream strings.Builder
+			result, err := r.CompleteStream("a b", opts, func(s string) {
+				if s == "" || !utf8.ValidString(s) {
+					t.Fatalf("invalid stream chunk %q", s)
+				}
+				stream.WriteString(s)
+			})
+			if err != nil || stream.String() != tc.want || result.Text != tc.want {
+				t.Fatalf("stream=%q text=%q want=%q err=%v", stream.String(), result.Text, tc.want, err)
+			}
+			plain, err := r.Complete("a b", opts)
+			if err != nil || plain.Text != tc.want || plain.FinishReason != result.FinishReason || plain.Stats.GeneratedTokens != result.Stats.GeneratedTokens {
+				t.Fatalf("completion with no callback: %+v, %v", plain, err)
+			}
+		})
+	}
+}
+
+func BenchmarkCompleteTokenDelivery(b *testing.B) {
+	for _, name := range []string{"buffered", "stream"} {
+		b.Run(name, func(b *testing.B) {
+			r, err := RunnerFromGGUFBytes(buildTinyLlamaGGUF())
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer r.Close()
+			clear(r.standard.Output.F32)
+			r.tok.Vocab[0] = " Grüße"
+			opts := DefaultGenerationOptions()
+			opts.MaxTokens = 16
+			opts.Sampler.Temperature = 0
+			var emit func(string)
+			if name == "stream" {
+				emit = func(string) {}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				got, err := r.CompleteStream("a b", opts, emit)
+				if err != nil || got.Stats.GeneratedTokens != opts.MaxTokens {
+					b.Fatalf("completion: %+v, %v", got, err)
+				}
+			}
+		})
+	}
+}
 
 func TestCompleteStreamsLiteralContinuation(t *testing.T) {
 	r, err := RunnerFromGGUFBytes(buildTinyLlamaGGUF())

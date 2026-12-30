@@ -150,11 +150,17 @@ func (s *voxtralStreamAudio) push(ctx context.Context, w VoxtralRealtimeWeights,
 	all := append(append(local[:0], s.residual...), encoded...)
 	ds := s.cfg.Projector.DownsampleFactor
 	usable := len(all) / ds * ds
-	s.residual = cloneVoxtralAudioTail(all[usable:])
-	if usable == 0 {
-		return nil, nil
+	// Complete groups can still reference the old residual. Project them
+	// before overwriting that storage with the next incomplete group.
+	var projected [][]float32
+	if usable > 0 {
+		projected, err = s.projector.project(s.cfg, w, all[:usable])
+		if err != nil {
+			return nil, err
+		}
 	}
-	return s.projector.project(s.cfg, w, all[:usable])
+	s.residual = copyVoxtralAudioTail(s.residual, all[usable:])
+	return projected, nil
 }
 
 type voxtralStreamConv struct {
@@ -164,17 +170,24 @@ type voxtralStreamConv struct {
 	output      voxtralAudioMatrix
 }
 
-// Surviving convolution/adapter rows must not pin a whole previous chunk's
-// contiguous matrix. Copy only the small tail into its own compact slab.
 func cloneVoxtralAudioTail(rows [][]float32) [][]float32 {
+	return copyVoxtralAudioTail(nil, rows)
+}
+
+// Keep exactly the surviving rows in session-owned storage. For steady
+// chunk sizes the shape is usually unchanged. The source may start with
+// a suffix of the previous tail, so copy rows from front to back.
+func copyVoxtralAudioTail(dst, rows [][]float32) [][]float32 {
 	if len(rows) == 0 {
 		return nil
 	}
-	cloned := audioMatrixRows(len(rows), len(rows[0]))
-	for i := range rows {
-		copy(cloned[i], rows[i])
+	if len(dst) != len(rows) || len(dst[0]) != len(rows[0]) {
+		dst = audioMatrixRows(len(rows), len(rows[0]))
 	}
-	return cloned
+	for i := range rows {
+		copy(dst[i], rows[i])
+	}
+	return dst
 }
 
 // Stride alignment is carried across calls: no right padding is inserted at
@@ -185,10 +198,7 @@ func (s *voxtralStreamConv) push(ctx context.Context, w VoxtralRealtimeEncoderCo
 		return nil, fmt.Errorf("unsupported streaming convolution")
 	}
 	if !s.initialized {
-		s.rows = make([][]float32, w.Kernel-w.Stride)
-		for i := range s.rows {
-			s.rows[i] = make([]float32, w.In)
-		}
+		s.rows = audioMatrixRows(w.Kernel-w.Stride, w.In)
 		s.initialized = true
 	}
 	var local [64][]float32
@@ -228,6 +238,6 @@ func (s *voxtralStreamConv) push(ctx context.Context, w VoxtralRealtimeEncoderCo
 			out[t][o] = geluTanh(v)
 		}
 	}
-	s.rows = cloneVoxtralAudioTail(all[n*w.Stride:])
+	s.rows = copyVoxtralAudioTail(s.rows, all[n*w.Stride:])
 	return out, nil
 }

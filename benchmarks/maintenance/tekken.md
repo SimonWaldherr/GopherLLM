@@ -1,5 +1,37 @@
 # Tekken splitting and tokenization
 
+## Encoding with borrowed ranges
+
+The December 2026 encoder streams Tekken splits into ranked BPE, borrows
+merged substrings and reuses previously emitted IDs for repeated pieces.
+The table compares the `workspace` benchmark at `9042377` with that encoder
+on an M2 Max, Go 1.27.5, darwin/arm64, `GOMAXPROCS=2`. Both runs used the
+tokenizer from `Ministral-3-3B-Instruct-2512-UD-IQ1_S.gguf`. Token IDs matched
+across both builds on all eight inputs.
+
+| Input | Previous allocations/op | Current allocations/op | Previous bytes/op | Current bytes/op |
+|---|---:|---:|---:|---:|
+| short | 29 | 4 | 1,376 | 1,168 |
+| ascii | 997 | 4 | 16,944 | 5,248 |
+| unique | 5,991 | 4 | 127,488 | 48,704 |
+| long_unique | 47,873 | 5 | 937,409 | 368,960 |
+| long_piece | 57,382 | 6 | 17,330,786 | 5,062,912 |
+| european | 2,248 | 4 | 38,976 | 11,360 |
+| digits | 394 | 5 | 51,680 | 14,208 |
+| unspaced | 1,488 | 4 | 279,616 | 137,856 |
+
+Values are medians of four runs, rounded to whole bytes. They measure
+tokenization alone. Wall time varied with host load. To repeat on each
+revision, point the benchmark at the same local checkpoint.
+
+```sh
+GOMAXPROCS=2 GOPHERLLM_MINISTRAL_TOKENIZER_MODEL=/path/to/model.gguf \
+  go test ./internal/tokenizer -run '^$' \
+  -bench '^BenchmarkTekkenOffsets$/.*/encode/workspace' -benchmem -benchtime=200ms -count=4
+```
+
+## Earlier splitter and mapping measurements
+
 Measured on 2026-10-29 on an Apple M2 Max with 32 GiB RAM, Go 1.27.3,
 Darwin/arm64 and `GOMAXPROCS=8`.
 

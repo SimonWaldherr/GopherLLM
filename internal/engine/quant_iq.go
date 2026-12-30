@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/binary"
 	"math/bits"
+	"sync"
 )
 
 const iqBlockSize = 256
@@ -66,6 +67,32 @@ func expandIQGrid(out []float32, grid uint64, signs byte, scale float32) {
 	out[7] = float32(int8(values>>56)) * scale
 }
 
+// One byte of an IQ1 grid holds four two-bit values. Expanding one byte
+// at a time keeps both signed offsets in 8 KiB, shared by IQ1_S and IQ1_M.
+var iq1Quads = func() (table [2][256][4]float32) {
+	for sign, delta := range [...]float32{0.125, -0.125} {
+		for code := range table[sign] {
+			for i := range 4 {
+				table[sign][code][i] = float32(code>>(2*i)&3) - 1 + delta
+			}
+		}
+	}
+	return
+}()
+
+func expandIQ1Grid(out []float32, grid uint16, quads *[256][4]float32, scale float32) {
+	lo, hi := &quads[byte(grid)], &quads[grid>>8]
+	_ = out[7]
+	out[0] = scale * lo[0]
+	out[1] = scale * lo[1]
+	out[2] = scale * lo[2]
+	out[3] = scale * lo[3]
+	out[4] = scale * hi[0]
+	out[5] = scale * hi[1]
+	out[6] = scale * hi[2]
+	out[7] = scale * hi[3]
+}
+
 // IQ1_S shares a signed offset and an odd multiplier across four
 // eight-value grid entries. The lower 12 bits supply their upper indices.
 func decodeIQ1SBlock(block []byte, out []float32) {
@@ -73,18 +100,11 @@ func decodeIQ1SBlock(block []byte, out []float32) {
 	for group := range 8 {
 		header := binaryLE16(block[34+2*group:])
 		scale := d * float32(2*(header>>12&7)+1)
-		delta := float32(0.125)
-		if header&0x8000 != 0 {
-			delta = -delta
-		}
+		quads := &iq1Quads[header>>15]
 		for lane := range 4 {
 			index := 4*group + lane
 			grid := iq1Grid[uint16(block[2+index])|(header&7)<<8]
-			row := out[index*8 : index*8+8]
-			for i := range row {
-				row[i] = scale * (float32(grid&3) - 1 + delta)
-				grid >>= 2
-			}
+			expandIQ1Grid(out[index*8:], grid, quads, scale)
 			header >>= 3
 		}
 	}
@@ -106,16 +126,8 @@ func decodeIQ1MBlock(block []byte, out []float32) {
 			index := group*4 + lane
 			hi := block[32+index/2] >> (4 * (index % 2))
 			grid := iq1Grid[uint16(block[index])|uint16(hi&7)<<8]
-			delta := float32(0.125)
-			if hi&8 != 0 {
-				delta = -delta
-			}
 			gain := d * float32(2*(scale>>(3*(lane/2))&7)+1)
-			row := out[index*8 : index*8+8]
-			for i := range row {
-				row[i] = gain * (float32(grid&3) - 1 + delta)
-				grid >>= 2
-			}
+			expandIQ1Grid(out[index*8:], grid, &iq1Quads[hi>>3&1], gain)
 		}
 	}
 }
@@ -222,6 +234,11 @@ func matvecIQInto(w Weight, x []float32, out *[]float32) {
 	})
 }
 
+// Passing the block through a decoder function makes it escape the stack.
+// Borrow one block per worker for the whole projection. All IQ decoders
+// overwrite all 256 values before the dot product reads them.
+var iqBlockPool = sync.Pool{New: func() any { return new([iqBlockSize]float32) }}
+
 func dotIQRows(w Weight, x []float32, lo, hi int, out []float32) {
 	blockBytes, _ := w.Type.DataSize(iqBlockSize)
 	blocks := w.Cols / iqBlockSize
@@ -233,9 +250,8 @@ func dotIQRows(w Weight, x []float32, lo, hi int, out []float32) {
 		return
 	}
 	decode := iqBlockDecoderFor(w.Type)
-	// Keep the packed matrix in the mapping. Only one block per worker
-	// is decoded at a time, and DotF32 uses the host SIMD when available.
-	var scratch [iqBlockSize]float32
+	scratch := iqBlockPool.Get().(*[iqBlockSize]float32)
+	defer iqBlockPool.Put(scratch)
 	for row := lo; row < hi; row++ {
 		raw := w.Raw[row*rowBytes : (row+1)*rowBytes]
 		var sum float32

@@ -23,11 +23,10 @@ import (
 // whose endpoints still have their pushed lengths still describes the pair it
 // was built from.
 type bpeSymbol struct {
-	text string
-	id   uint32 // SentencePiece token id; unused by the GPT-2 loop
-	prev int32
-	next int32
-	dead bool
+	text  string
+	start int // first byte (ranked BPE) or seed token (SentencePiece), -1 once consumed
+	prev  int32
+	next  int32
 }
 
 // bpeCandidate is a mergeable pair queued for consideration.
@@ -87,6 +86,8 @@ func (h *bpeHeap) pop() bpeCandidate {
 	return top
 }
 
+const bpeSmallRun = 32
+
 // bpeScanMaxSymbols is where the heap starts paying for itself. The GPT-2
 // pretokenizers hand the merge loop one short word at a time, and for a
 // handful of symbols the scan's tight loop beats building and sifting a heap.
@@ -94,7 +95,7 @@ func (h *bpeHeap) pop() bpeCandidate {
 //
 // Kept a variable, like useGroupedGQAAttention, so the differential tests can
 // force either path in one process and prove they agree.
-var bpeScanMaxSymbols = 32
+var bpeScanMaxSymbols = bpeSmallRun
 
 // mergeBPESymbols runs the merge loop. rate reports the priority of merging
 // the pair (left, right) plus the merged token's id, or ok=false when the pair
@@ -135,17 +136,16 @@ func mergeBPESymbols(syms []bpeSymbol, heap *bpeHeap,
 	for len(*heap) > 0 {
 		c := heap.pop()
 		l, r := &syms[c.left], &syms[c.right]
-		if l.dead || r.dead || l.next != c.right ||
+		if l.start < 0 || r.start < 0 || l.next != c.right ||
 			int32(len(l.text)) != c.leftLen || int32(len(r.text)) != c.rightLen {
 			continue
 		}
 		l.text = joined(l, r, c.id)
-		l.id = c.id
 		l.next = r.next
 		if r.next >= 0 {
 			syms[r.next].prev = c.left
 		}
-		r.dead = true
+		r.start = -1
 		consider(l.prev, c.left)
 		consider(c.left, l.next)
 	}
@@ -157,43 +157,59 @@ func mergeBPESymbols(syms []bpeSymbol, heap *bpeHeap,
 func mergeBPESymbolsScan(syms []bpeSymbol,
 	rate func(left, right *bpeSymbol) (prio float64, id uint32, ok bool),
 	joined func(left, right *bpeSymbol, id uint32) string) {
-	for {
-		bestPrio := math.Inf(1)
-		bestLeft, bestRight := int32(-1), int32(-1)
-		var bestID uint32
-		for l := int32(0); l >= 0; l = syms[l].next {
-			r := syms[l].next
-			if r < 0 {
-				break
-			}
-			prio, id, ok := rate(&syms[l], &syms[r])
-			if !ok || math.IsNaN(prio) || math.IsInf(prio, 1) {
-				continue
-			}
-			if prio < bestPrio {
-				bestPrio, bestLeft, bestRight, bestID = prio, l, r, id
-			}
-		}
-		if bestLeft < 0 {
+	// Only the pairs on either side of a merge can change. Keep one
+	// score per left endpoint so subsequent scans need no map lookups.
+	type score struct {
+		prio float64
+		id   uint32
+	}
+	var small [bpeSmallRun]score
+	scores := small[:]
+	if len(syms) > len(small) { // tests can force the scan for long inputs
+		scores = make([]score, len(syms))
+	}
+	rescore := func(i int32) {
+		if i < 0 || syms[i].next < 0 {
 			return
 		}
-		l, r := &syms[bestLeft], &syms[bestRight]
-		l.text = joined(l, r, bestID)
-		l.id = bestID
+		prio, id, ok := rate(&syms[i], &syms[syms[i].next])
+		if !ok {
+			prio = math.Inf(1)
+		}
+		scores[i] = score{prio, id}
+	}
+	for i := range syms {
+		rescore(int32(i))
+	}
+	for {
+		bestPrio := math.Inf(1)
+		best := int32(-1)
+		for i := int32(0); syms[i].next >= 0; i = syms[i].next {
+			if scores[i].prio < bestPrio {
+				bestPrio, best = scores[i].prio, i
+			}
+		}
+		if best < 0 {
+			return
+		}
+		l := &syms[best]
+		r := &syms[l.next]
+		l.text = joined(l, r, scores[best].id)
 		l.next = r.next
 		if r.next >= 0 {
-			syms[r.next].prev = bestLeft
+			syms[r.next].prev = best
 		}
-		r.dead = true
+		r.start = -1
+		rescore(l.prev)
+		rescore(best)
 	}
 }
 
-// newBPESymbols links n symbols into one list; the caller fills in the text
-// and ids through the returned slice.
+// newBPESymbols links n SentencePiece seed tokens into one list.
 func newBPESymbols(n int) []bpeSymbol {
 	syms := make([]bpeSymbol, n)
 	for i := range syms {
-		syms[i] = bpeSymbol{prev: int32(i - 1), next: int32(i + 1)}
+		syms[i] = bpeSymbol{start: i, prev: int32(i - 1), next: int32(i + 1)}
 	}
 	if n > 0 {
 		syms[n-1].next = -1
@@ -202,18 +218,42 @@ func newBPESymbols(n int) []bpeSymbol {
 }
 
 // bpeSymbolsFromRunes relinks buf as one symbol per rune of s, reusing its
-// capacity. Every symbol's text is a substring of s, so seeding a word costs
-// no allocation and only one pass over it.
+// capacity. For a long unspaced run, count runes once instead of repeatedly
+// growing and copying the symbol list.
 func bpeSymbolsFromRunes(buf []bpeSymbol, s string) []bpeSymbol {
 	buf = buf[:0]
+	if cap(buf) == 0 && len(s) <= 64 {
+		buf = make([]bpeSymbol, 0, max(8, len(s)))
+	} else if len(s) > 64 && len(s) > 2*cap(buf) {
+		if n := utf8.RuneCountInString(s); n > cap(buf) {
+			buf = make([]bpeSymbol, 0, n)
+		}
+	}
 	for i := 0; i < len(s); {
 		_, size := utf8.DecodeRuneInString(s[i:])
 		n := int32(len(buf))
-		buf = append(buf, bpeSymbol{text: s[i : i+size], prev: n - 1, next: n + 1})
+		buf = append(buf, bpeSymbol{text: s[i : i+size], start: i, prev: n - 1, next: n + 1})
 		i += size
 	}
 	if n := len(buf); n > 0 {
 		buf[n-1].next = -1
 	}
 	return buf
+}
+
+// Ranked BPE always joins adjacent ranges of the same encoded piece. Borrow
+// that range instead of copying the text of every intermediate merge.
+func mergeRankedPiece(buf []bpeSymbol, heap *bpeHeap, piece string, ranks map[Pair]int) []bpeSymbol {
+	syms := bpeSymbolsFromRunes(buf, piece)
+	if len(syms) > 1 {
+		mergeBPESymbols(syms, heap,
+			func(l, r *bpeSymbol) (float64, uint32, bool) {
+				rank, ok := ranks[Pair{l.text, r.text}]
+				return float64(rank), 0, ok
+			},
+			func(l, r *bpeSymbol, _ uint32) string {
+				return piece[l.start : r.start+len(r.text)]
+			})
+	}
+	return syms
 }

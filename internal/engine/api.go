@@ -305,7 +305,7 @@ func (m *Model) Complete(ctx context.Context, prompt string, opts ...GenOption) 
 
 // Chat runs a multi-turn conversation through the model's chat template.
 func (m *Model) Chat(ctx context.Context, messages []ChatMessage, opts ...GenOption) (GenerationResult, error) {
-	return m.r.GenerateChatStreamUntil(messages, buildGenOptions(ctx, opts), func(string) bool { return true })
+	return m.r.GenerateChat(messages, buildGenOptions(ctx, opts))
 }
 
 // Stream is Chat with incremental delivery: onDelta receives each new chunk
@@ -315,11 +315,11 @@ func (m *Model) Chat(ctx context.Context, messages []ChatMessage, opts ...GenOpt
 // final call instead of incrementally so raw tool-call syntax never leaks
 // (see RunAgenticChat for why).
 func (m *Model) Stream(ctx context.Context, messages []ChatMessage, onDelta func(delta string) error, opts ...GenOption) (GenerationResult, error) {
+	if onDelta == nil {
+		return m.Chat(ctx, messages, opts...)
+	}
 	var deltaErr error
 	result, err := m.r.GenerateChatStreamUntil(messages, buildGenOptions(ctx, opts), func(text string) bool {
-		if onDelta == nil {
-			return true
-		}
 		if err := onDelta(text); err != nil {
 			deltaErr = err
 			return false

@@ -118,6 +118,58 @@ func TestVoxtralStreamingEncoderMatchesOfflineAcrossBoundaries(t *testing.T) {
 	}
 }
 
+func TestVoxtralStreamingReusesStableTails(t *testing.T) {
+	cfg, w := buildTinyVoxtralRealtimeWeights()
+	stream, err := newVoxtralStreamAudio(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Leave one encoder row for the next projection. A full group's
+	// worth of PCM then keeps all three tail shapes unchanged.
+	const split = 57
+	pcm := make([]float32, split+cfg.Mel.HopLength*2*cfg.Projector.DownsampleFactor)
+	for i := range pcm {
+		pcm[i] = float32(math.Sin(float64(i) * .17))
+	}
+	if _, err := stream.push(t.Context(), w, pcm[:split], false); err != nil {
+		t.Fatal(err)
+	}
+	if len(stream.residual) != 1 {
+		t.Fatalf("want one carried encoder row, got %d", len(stream.residual))
+	}
+	tails := func(s *voxtralStreamAudio) [3]*float32 {
+		return [3]*float32{&s.conv[0].rows[0][0], &s.conv[1].rows[0][0], &s.residual[0][0]}
+	}
+	before := tails(stream)
+	snapshot := tails(stream.cloneHistory())
+	got, err := stream.push(t.Context(), w, pcm[split:], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ptr := range tails(stream) {
+		if ptr != before[i] || ptr == snapshot[i] {
+			t.Fatalf("tail %d must be reused within the stream and private to it", i)
+		}
+	}
+	// A single push does not borrow a previous residual for its last group.
+	whole, err := newVoxtralStreamAudio(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := whole.push(t.Context(), w, pcm, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("want one projected group, got %d", len(got))
+	}
+	for i, value := range want[len(want)-1] {
+		if math.Abs(float64(got[0][i]-value)) > 2e-5 {
+			t.Fatalf("projection lost its carried row at %d: got %g, want %g", i, got[0][i], value)
+		}
+	}
+}
+
 func TestVoxtralStreamingDecoderKeepsStateAndFlushes(t *testing.T) {
 	cfg, w := buildTinyVoxtralRealtimeWeights()
 	cfg.StreamingPadTokenID = 3

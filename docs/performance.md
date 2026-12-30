@@ -26,6 +26,12 @@ For test conditions and reproduction commands, see
 
 ## Prompt preparation
 
+- Tekken passes each split directly to the encoder. Ranked BPE merges borrow
+  contiguous ranges of the mapped text. At 256 input bytes and above, a
+  128-entry table reuses token ranges for identical pieces within one call.
+  The table checks the full piece on each hit and holds no data across calls.
+  See the [Tekken measurements](../benchmarks/maintenance/tekken.md#encoding-with-borrowed-ranges)
+  for the allocation costs with a Ministral vocabulary.
 - Qwen ChatML and hybrid renderers tokenize fixed separators once per render,
   preserving the existing tokenization boundaries. On the M2 Max, preparing a
   hybrid prompt with 32 tool results fell from 358 to 238 microseconds with 44%
@@ -72,6 +78,20 @@ For test conditions and reproduction commands, see
 
 ## Runtime choices
 
+- Full-vocabulary sampling with min-p of at least `1e-5` and 256 or more
+  logits uses a conservative log cutoff. Candidates near the boundary
+  still go through the float32 exponential and threshold comparison.
+  `BenchmarkSampleMinPFullVocabWithScratch` measures this path with top-k
+  disabled. The default top-k sampler uses a separate selection algorithm.
+- `BenchmarkCompleteTokenDelivery` isolates the cost of emitting 16 tokens
+  from a tiny model. On an M2 Max with Go 1.27.5, the streaming and buffered
+  cases both went from 30 to 14 allocations per request. A streaming call
+  passes complete UTF-8 tokens directly to the callback when possible.
+  Split characters and potential stop sequences still require buffering.
+- Voxtral sessions reuse their convolution and projector tails while their
+  dimensions stay constant. `BenchmarkVoxtralStreamConv` measures the two
+  convolution layers with 200 ms of input after warmup. Both layers reported
+  0 B/op on the M2 Max. The benchmark excludes the rest of the encoder.
 - Use `--threads <N>` to set both GopherLLM worker threads and `GOMAXPROCS`.
   Make targets expose the same setting as `THREADS=<N>`; 8 was fastest in the
   measured M2 Max setup, but should be re-benchmarked on each target Mac.
@@ -420,6 +440,21 @@ Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
 [Qwen inference measurements](../benchmarks/metal/qwen-inference.md)
 
 ## CPU kernels
+
+- **IQ1_S and IQ1_M** decode each eight-weight code as two four-value
+  lookups. The shared 8 KiB table includes both signed offsets. Block scales
+  and multipliers are applied at decode time. The packed GGUF layout and
+  Metal codebook stay unchanged. CPU workers borrow a 256-float scratch
+  block for a projection and return it for reuse. On an M2 Max with Go 1.27.5
+  and `GOMAXPROCS=2`, two 100 ms IQ1_S runs reported 24 and 3 B/op, down
+  from 1,024 B/op for a fresh block. The pool can be emptied by the garbage
+  collector. Check both the decoded values and allocations with the following
+  command.
+
+  ```sh
+  GOMAXPROCS=2 go test ./internal/engine -run '^TestIQ' \
+    -bench '^BenchmarkIQ1SProjection$' -benchmem -benchtime=100ms -count=2
+  ```
 
 - **x86-64 K-quant and Q8_0 row dots no longer mix legacy SSE with AVX2.** The
   Q2_K, Q3_K, Q4_K, Q5_K and Q6_K `*DotQ8KRow` kernels loaded each block's f16

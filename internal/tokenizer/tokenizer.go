@@ -2,6 +2,7 @@ package tokenizer
 
 import (
 	"fmt"
+	"hash/maphash"
 	"strconv"
 	"strings"
 	"unicode"
@@ -359,7 +360,6 @@ func (t *Tokenizer) encodeSentencePieceText(text string) []uint32 {
 	}
 	syms := newBPESymbols(len(current))
 	for i, id := range current {
-		syms[i].id = id
 		syms[i].text = t.decodeRaw(id)
 	}
 	var heap bpeHeap
@@ -386,10 +386,15 @@ func (t *Tokenizer) encodeSentencePieceText(text string) []uint32 {
 			}
 			return -float64(score), id, true
 		},
-		func(l, r *bpeSymbol, id uint32) string { return t.decodeRaw(id) })
+		func(l, r *bpeSymbol, id uint32) string {
+			// A merge keeps the left seed's slot. Compact the live slots
+			// in order once the final merge is known.
+			current[l.start] = id
+			return t.decodeRaw(id)
+		})
 	out := current[:0]
 	for i := int32(0); i >= 0; i = syms[i].next {
-		out = append(out, syms[i].id)
+		out = append(out, current[syms[i].start])
 	}
 	return out
 }
@@ -500,7 +505,7 @@ func (t *Tokenizer) encodeGPT2BPE(text string) []uint32 {
 	if t.NormalizeNFC {
 		text = normalizeNFC(text)
 	}
-	for _, piece := range t.pretokenize(text) {
+	encode := func(piece string) {
 		// Reuse bounded mapping slabs; reserve an unusually large piece in
 		// one allocation instead of growing through every smaller capacity.
 		if encoded.Len() >= 64<<10 || 2*len(piece) > encoded.Cap()-encoded.Len() {
@@ -517,30 +522,46 @@ func (t *Tokenizer) encodeGPT2BPE(text string) []uint32 {
 		}
 		mapped := encoded.String()[start:]
 		if mapped == "" {
-			continue
+			return
 		}
 		if t.Pre == "inkling2" || t.Pre == "qwen4" || t.Pre == "minicpm5" || t.Pre == "tekken-num3" {
 			// The released tokenizer sets ignore_merges. Some vocabulary
 			// entries cannot be assembled by any registered BPE merge.
 			if id, ok := t.TokenToID[mapped]; ok {
 				out = append(out, id)
-				continue
+				return
 			}
 		}
-		syms = bpeSymbolsFromRunes(syms, mapped)
-		mergeBPESymbols(syms, &heap,
-			func(l, r *bpeSymbol) (float64, uint32, bool) {
-				rank, ok := t.MergeRanks[Pair{l.text, r.text}]
-				if !ok {
-					return 0, 0, false
-				}
-				return float64(rank), 0, true
-			},
-			func(l, r *bpeSymbol, _ uint32) string { return l.text + r.text })
+		syms = mergeRankedPiece(syms, &heap, mapped, t.MergeRanks)
 		for i := int32(0); i >= 0; i = syms[i].next {
 			out = t.appendPieceTokens(out, syms[i].text)
 		}
 	}
+	if len(text) < 256 {
+		t.eachGPT2Piece(text, encode)
+		return out
+	}
+
+	// Repeated words share the same merge decisions within one prompt.
+	// Keep only output offsets so growing out never pins an old backing
+	// array. Neither the text nor results survive this call: the tokenizer
+	// maps are public and can change between calls.
+	var recent [128]struct {
+		piece      string
+		begin, end int
+	}
+	seed := maphash.MakeSeed()
+	t.eachGPT2Piece(text, func(piece string) {
+		entry := &recent[maphash.String(seed, piece)%uint64(len(recent))]
+		if entry.piece == piece {
+			out = append(out, out[entry.begin:entry.end]...)
+			return
+		}
+		entry.piece = piece
+		entry.begin = len(out)
+		encode(piece)
+		entry.end = len(out)
+	})
 	return out
 }
 
@@ -586,6 +607,18 @@ func (t *Tokenizer) decodeGPT2Bytes(raw string) string {
 		}
 	}
 	return string(bytes)
+}
+
+// Feed Tekken splits straight into the encoder instead of materializing
+// a second, prompt-sized slice of strings.
+func (t *Tokenizer) eachGPT2Piece(text string, visit func(string)) {
+	if t.Pre == "tekken" || t.Pre == "tekken-num3" {
+		walkTekken(text, t.Pre == "tekken-num3", visit)
+		return
+	}
+	for _, piece := range t.pretokenize(text) {
+		visit(piece)
+	}
 }
 
 func (t *Tokenizer) pretokenize(text string) []string {
@@ -923,22 +956,27 @@ func pretokenizeTekken(text string) []string { return splitTekken(text, false) }
 
 // Tekken v15 splits each run of digits into groups of three from the right.
 func splitTekken(text string, num3 bool) []string {
+	pieces := make([]string, 0, utf8.RuneCountInString(text)/3+1)
+	walkTekken(text, num3, func(piece string) { pieces = append(pieces, piece) })
+	return pieces
+}
+
+func walkTekken(text string, num3 bool, visit func(string)) {
 	// Preserve the rune-based splitter's replacement of each invalid byte.
 	// Valid UTF-8 pieces can borrow the input instead of copying every word.
 	if !utf8.ValidString(text) {
 		text = string([]rune(text))
 	}
-	pieces := make([]string, 0, utf8.RuneCountInString(text)/3+1)
 	for i := 0; i < len(text); {
 		if end, ok := matchTekkenWord(text, i); ok {
-			pieces = append(pieces, text[i:end])
+			visit(text[i:end])
 			i = end
 			continue
 		}
 		c, width := tekkenRune(text, i)
 		if isTekkenNumber(c) {
 			if !num3 {
-				pieces = append(pieces, text[i:i+width])
+				visit(text[i : i+width])
 				i += width
 				continue
 			}
@@ -958,26 +996,25 @@ func splitTekken(text string, num3 bool) []string {
 					_, size := tekkenRune(text, i)
 					i += size
 				}
-				pieces = append(pieces, text[start:i])
+				visit(text[start:i])
 				count -= n
 			}
 			continue
 		}
 		if end, ok := matchTekkenPunct(text, i); ok {
-			pieces = append(pieces, text[i:end])
+			visit(text[i:end])
 			i = end
 			continue
 		}
 		if unicode.IsSpace(c) {
 			end := tekkenWhitespaceEnd(text, i, num3)
-			pieces = append(pieces, text[i:end])
+			visit(text[i:end])
 			i = end
 			continue
 		}
-		pieces = append(pieces, text[i:i+width])
+		visit(text[i : i+width])
 		i += width
 	}
-	return pieces
 }
 
 func tekkenRune(text string, i int) (rune, int) {

@@ -110,17 +110,58 @@ func TestIQCodebookWeights(t *testing.T) {
 	}
 }
 
+func TestIQ1SCodebookExpansion(t *testing.T) {
+	// Each block exercises 32 consecutive codes, both signs and all
+	// multipliers. Compare each lane to the packed two-bit formula.
+	var block [50]byte
+	var out [iqBlockSize]float32
+	for _, scaleBits := range []uint16{0x3f40, 0xbc00, 0x0400, 0x8000} {
+		binary.LittleEndian.PutUint16(block[:], scaleBits)
+		for sign, delta := range [...]float32{0.125, -0.125} {
+			for base := 0; base < len(iq1Grid); base += 32 {
+				for i := range 32 {
+					block[2+i] = byte(base + i)
+				}
+				for group := range 8 {
+					// All four indices in the group share their high three bits.
+					const repeatHighBits = 1 | 1<<3 | 1<<6 | 1<<9
+					header := sign<<15 | group<<12 | (base>>8)*repeatHighBits
+					binary.LittleEndian.PutUint16(block[34+2*group:], uint16(header))
+				}
+				decodeIQ1SBlock(block[:], out[:])
+				for i, got := range out {
+					grid := iq1Grid[base+i/8]
+					gain := F16ToF32(scaleBits) * float32(2*(i/32)+1)
+					want := gain * (float32(grid>>(2*(i%8))&3) - 1 + delta)
+					if math.Float32bits(got) != math.Float32bits(want) {
+						t.Fatalf("code %d, lane %d, delta %g: got %g, want %g", base+i/8, i%8, delta, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkIQ1SProjection(b *testing.B) {
+	benchmarkIQProjection(b, GGMLTypeIQ1_S)
+}
+
 func BenchmarkErgoIQ2SProjection(b *testing.B) {
+	benchmarkIQProjection(b, GGMLTypeIQ2_S)
+}
+
+func benchmarkIQProjection(b *testing.B, typ GGMLType) {
 	const rows, cols = 256, 8192
-	rowBytes, _ := GGMLTypeIQ2_S.DataSize(cols)
+	rowBytes, _ := typ.DataSize(cols)
+	blockBytes, _ := typ.DataSize(iqBlockSize)
 	raw := make([]byte, rows*rowBytes)
 	for i := range raw {
 		raw[i] = byte(i*131 + i/7)
 	}
-	for i := 0; i < len(raw); i += 82 {
+	for i := 0; i < len(raw); i += blockBytes {
 		binary.LittleEndian.PutUint16(raw[i:], 0x3000)
 	}
-	w := Weight{Raw: raw, Rows: rows, Cols: cols, Type: GGMLTypeIQ2_S}
+	w := Weight{Raw: raw, Rows: rows, Cols: cols, Type: typ}
 	x := randomExpertInput(cols, 9000)
 	out := make([]float32, rows)
 	b.SetBytes(int64(len(raw)))

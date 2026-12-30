@@ -2,6 +2,7 @@ package tokenizer
 
 import (
 	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -50,6 +51,29 @@ func TestGPT2MappingWorkspaceRespectsMutableByteEncoder(t *testing.T) {
 		tok.ByteEncoder = mapping
 		if got, want := tok.encodeGPT2BPE(text), referenceEncodeGPT2PieceBuffers(tok, text); !equalIDs(got, want) {
 			t.Fatal("custom byte map token IDs differ")
+		}
+	}
+}
+
+func TestGPT2RepeatedPiecesRespectVocabularyChanges(t *testing.T) {
+	tok := &Tokenizer{
+		Mode: TokenizerGPT2BPE, Pre: "tekken-num3",
+		ByteEncoder: map[byte]rune{'1': '1', '2': '2', '3': '3'},
+		TokenToID:   map[string]uint32{"1": 1, "2": 2, "3": 3, "12": 4, "123": 5},
+		MergeRanks:  map[Pair]int{{"1", "2"}: 0},
+	}
+	// Each three-digit group initially resolves directly. Removing it
+	// forces ranked merges, then individual tokens and output growth.
+	text := strings.Repeat("123", 512)
+	for _, group := range [][]uint32{{5}, {4, 3}, {1, 2, 3}} {
+		want := slices.Repeat(group, 512)
+		if got := tok.encodeGPT2BPE(text); !slices.Equal(got, want) {
+			t.Fatalf("expected repeated %v, got %d tokens", group, len(got))
+		}
+		if len(group) == 1 {
+			delete(tok.TokenToID, "123")
+		} else {
+			clear(tok.MergeRanks)
 		}
 	}
 }

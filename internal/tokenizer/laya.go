@@ -220,11 +220,7 @@ func (t *LayaTokenizer) encodePlain(out []uint32, text string) ([]uint32, error)
 				continue
 			}
 		}
-		syms = bpeSymbolsFromRunes(syms, piece)
-		mergeBPESymbols(syms, &heap, func(l, r *bpeSymbol) (float64, uint32, bool) {
-			rank, ok := t.ranks[Pair{l.text, r.text}]
-			return float64(rank), 0, ok
-		}, func(l, r *bpeSymbol, _ uint32) string { return l.text + r.text })
+		syms = mergeRankedPiece(syms, &heap, piece, t.ranks)
 		for i := int32(0); i >= 0; i = syms[i].next {
 			s := syms[i].text
 			if id, ok := t.vocab[s]; ok {

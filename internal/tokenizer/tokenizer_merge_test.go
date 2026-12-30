@@ -209,6 +209,31 @@ func TestEncodeSentencePieceMatchesLinearScan(t *testing.T) {
 	})
 }
 
+func TestRankedPieceReusesMergeStorage(t *testing.T) {
+	ranks := map[Pair]int{{"ä", "a"}: 0, {"äa", "äa"}: 1}
+	for _, repeats := range []int{4, 256} {
+		piece := strings.Repeat("äa", repeats)
+		var heap bpeHeap
+		syms := mergeRankedPiece(nil, &heap, piece, ranks)
+		allocs := testing.AllocsPerRun(20, func() {
+			syms = mergeRankedPiece(syms, &heap, piece, ranks)
+		})
+		if allocs != 0 {
+			t.Errorf("%d pairs: %.1f allocations per merge run after warmup", repeats, allocs)
+		}
+		var count int
+		for i := int32(0); i >= 0; i = syms[i].next {
+			if syms[i].text != "äaäa" {
+				t.Fatalf("unexpected merged piece %q", syms[i].text)
+			}
+			count++
+		}
+		if count != repeats/2 {
+			t.Fatalf("got %d merged pieces, want %d", count, repeats/2)
+		}
+	}
+}
+
 func TestEncodeGPT2BPEMatchesLinearScan(t *testing.T) {
 	forEachMergePath(t, func(t *testing.T) {
 		rng := rand.New(rand.NewSource(11))
