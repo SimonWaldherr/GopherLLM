@@ -78,6 +78,16 @@ For test conditions and reproduction commands, see
 
 ## Runtime choices
 
+- GPT-2 token decoding returns the vocabulary string when byte mapping
+  leaves it unchanged. `BenchmarkGPT2DecodeToken` measures six unchanged
+  tokens and a separate mixed batch with spaces, accents and split UTF-8.
+  On an M2 Max, allocations per batch fell from 6 to 0 and from 10 to 8.
+- Constrained JSON decoding checks possible first bytes once per mask and
+  skips ordinary ASCII spans inside strings. The parser still handles
+  escapes, delimiters and incomplete UTF-8. On the same Mac, the median
+  time for `BenchmarkJSONLogitMask8192` fell from 553 to 159 µs over four
+  200 ms runs with `GOMAXPROCS=2`. This benchmark uses only ASCII words
+  inside a JSON string. Other grammar states have different costs.
 - Full-vocabulary sampling with min-p of at least `1e-5` and 256 or more
   logits uses a conservative log cutoff. Candidates near the boundary
   still go through the float32 exponential and threshold comparison.
@@ -444,16 +454,37 @@ Qwen3.8-27B geometry and resident prefill for short Qwen3 4B prompt blocks.
 - **IQ1_S and IQ1_M** decode each eight-weight code as two four-value
   lookups. The shared 8 KiB table includes both signed offsets. Block scales
   and multipliers are applied at decode time. The packed GGUF layout and
-  Metal codebook stay unchanged. CPU workers borrow a 256-float scratch
-  block for a projection and return it for reuse. On an M2 Max with Go 1.27.5
-  and `GOMAXPROCS=2`, two 100 ms IQ1_S runs reported 24 and 3 B/op, down
-  from 1,024 B/op for a fresh block. The pool can be emptied by the garbage
-  collector. Check both the decoded values and allocations with the following
-  command.
+  Metal codebook stay unchanged. The portable path reuses a 256-float
+  scratch block. On ARM64 the IQ1_S kernel feeds the scaled weights
+  directly into four NEON accumulators. It follows `DotF32`'s reduction
+  order within each 256-weight block and sums blocks in row order.
+
+  On an M2 Max with Go 1.27.5, a comparison against `d9c6809` covered all
+  78 IQ1_S matrices in `Ministral-3-3B-Instruct-2512-UD-IQ1_S.gguf`.
+  Each matrix used the same seeded float32 input for both kernels.
+  All 553,984 row results matched bit for bit. Median process CPU time
+  across three passes fell from 1,838 to 264 ms for the 2,003,828,736
+  IQ1_S weights. This isolates serial row products and excludes all other
+  model operations.
+
+  For a full generation check, each revision ran three times in a fresh
+  process with two CPU threads, using the prompt and eight greedy output
+  tokens from `BenchmarkGenerationConfiguredModel`. Timing started after
+  loading the model. Median process CPU time per request fell from 23.21
+  to 12.24 seconds. All six responses were byte-identical. Combined prefill
+  and decode wall times ranged from 13.1 to 39.7 seconds before and 7.4 to
+  43.5 seconds after the change. Host load varied too much to estimate
+  the improvement in user-visible latency reliably.
+
+  Gate/up pairs and Q/K/V triples with matching IQ formats now share
+  one worker dispatch. For 64 × 3,072 IQ1_S matrices, the single, paired
+  and triple benchmarks fell from 3, 8 and 18 allocations per call to
+  zero after warmup. Run the synthetic tests and benchmarks without a model
+  using the following command.
 
   ```sh
   GOMAXPROCS=2 go test ./internal/engine -run '^TestIQ' \
-    -bench '^BenchmarkIQ1SProjection$' -benchmem -benchtime=100ms -count=2
+    -bench '^Benchmark(IQ1SProjection|IQProjectionDispatch)$' -benchmem -benchtime=250ms -count=3
   ```
 
 - **x86-64 K-quant and Q8_0 row dots no longer mix legacy SSE with AVX2.** The

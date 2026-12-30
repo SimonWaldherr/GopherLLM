@@ -21,8 +21,16 @@ type State struct {
 }
 
 func (s State) Complete() bool { return s.started && s.depth == 0 && s.lex == 0 }
-func space(c byte) bool        { return c == ' ' || c == '\n' || c == '\r' || c == '\t' }
-func digit(c byte) bool        { return c >= '0' && c <= '9' }
+
+// InStringText reports whether ordinary string bytes can be inserted without
+// changing the grammar state. An unfinished escape or UTF-8 rune needs the
+// full parser, even when the next byte is printable ASCII.
+func (s *State) InStringText() bool {
+	return s.lex == 's' && s.hex == 0 && !s.escape && s.utfN == 0
+}
+
+func space(c byte) bool { return c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+func digit(c byte) bool { return c >= '0' && c <= '9' }
 func (s State) Advance(text string) (State, bool) {
 	for i := 0; i < len(text); i++ {
 		if !s.consume(text[i]) {

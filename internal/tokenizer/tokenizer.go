@@ -598,15 +598,36 @@ var spByteTokens = func() (tokens [256]string) {
 }()
 
 func (t *Tokenizer) decodeGPT2Bytes(raw string) string {
-	bytes := make([]byte, 0, len(raw))
-	for _, ch := range raw {
-		if b, ok := t.ByteDecoder[ch]; ok {
-			bytes = append(bytes, b)
+	// Most ASCII pieces already contain their decoded bytes. Defer the
+	// copy until the first change, still consulting the mutable byte map.
+	var local [32]byte
+	var out []byte
+	for i, ch := range raw {
+		b, ok := t.ByteDecoder[ch]
+		if out == nil {
+			if ok && ch < utf8.RuneSelf && b == byte(ch) {
+				continue
+			}
+			// Unmapped runes pass through. Invalid bytes become U+FFFD.
+			if !ok && (ch != utf8.RuneError || strings.HasPrefix(raw[i:], "\uFFFD")) {
+				continue
+			}
+			out = local[:0]
+			if len(raw) > cap(out) {
+				out = make([]byte, 0, len(raw))
+			}
+			out = append(out, raw[:i]...)
+		}
+		if ok {
+			out = append(out, b)
 		} else {
-			bytes = append(bytes, []byte(string(ch))...)
+			out = utf8.AppendRune(out, ch)
 		}
 	}
-	return string(bytes)
+	if out == nil {
+		return raw
+	}
+	return string(out)
 }
 
 // Feed Tekken splits straight into the encoder instead of materializing

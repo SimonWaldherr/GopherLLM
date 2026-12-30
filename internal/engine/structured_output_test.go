@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 	"time"
+
+	"github.com/SimonWaldherr/GopherLLM/internal/jsonconstraint"
 )
 
 func jsonFixtureRunner(t *testing.T) *Runner {
@@ -73,6 +76,76 @@ func TestRunnerAdmissionCancellationAndBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.inferencePending.Store(0)
+}
+
+func TestJSONLogitMaskMatchesGrammarAtEveryByte(t *testing.T) {
+	// Prefixes end inside escapes, UTF-8 characters, literals and numbers.
+	// Include tokens that cross grammar boundaries and ones with identical
+	// first bytes but different continuations.
+	const doc = ` {"name":"Grüße 🌍","esc":"a\u0041\"\\","x":[true,false,null,-12.5e+2,{},[]]} `
+	pieces := []string{"", "example", "a\x01", "abc\xff", `x":0}`, `a\"b`, `":`, `":]`, "null", "nulx", "true", "02", "1.5", "ß", "\x9f\x8c\x8d"}
+	for b := range 256 {
+		pieces = append(pieces, string([]byte{byte(b)}))
+	}
+	c := jsonTokenConstraint{pieces: pieces}
+	for end := 0; end <= len(doc); end++ {
+		state, ok := (jsonconstraint.State{}).Advance(doc[:end])
+		if !ok {
+			t.Fatalf("invalid prefix %q", doc[:end])
+		}
+		c.state = state
+		logits := make([]float32, len(pieces)+2)
+		want := make([]float32, len(logits))
+		var wantErr error = ErrNoValidJSONToken
+		for i := range logits {
+			logits[i] = float32(i - end)
+			switch (i + end) % 53 {
+			case 1:
+				logits[i] = float32(math.NaN())
+			case 2:
+				logits[i] = float32(math.Inf(1))
+			case 3:
+				logits[i] = negInf32
+			}
+			want[i] = negInf32
+			if i < len(pieces) && (i+end)%17 != 0 && pieces[i] != "" && finite32(logits[i]) {
+				if _, valid := state.Advance(pieces[i]); valid {
+					want[i] = logits[i]
+					wantErr = nil
+				}
+			}
+		}
+		calls := 0
+		err := c.mask(t.Context(), logits, func(id uint32) bool {
+			if int(id) != calls {
+				t.Fatalf("stop called out of order at %d, want %d", id, calls)
+			}
+			calls++
+			return (int(id)+end)%17 == 0
+		})
+		if err != wantErr || calls != len(pieces) || c.state != state {
+			t.Fatalf("prefix %q: err=%v want %v, calls=%d, state changed=%v", doc[:end], err, wantErr, calls, c.state != state)
+		}
+		for i := range logits {
+			if logits[i] != want[i] {
+				t.Fatalf("prefix %q, token %d: got %g want %g", doc[:end], i, logits[i], want[i])
+			}
+		}
+	}
+}
+
+func TestJSONLogitMaskNoContinuationAndCancellation(t *testing.T) {
+	c := jsonTokenConstraint{pieces: []string{"", "abc", "{", "{"}}
+	logits := []float32{1, 2, 3, negInf32}
+	stop := func(id uint32) bool { return id == 2 }
+	if err := c.mask(t.Context(), logits, stop); err != ErrNoValidJSONToken {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := c.mask(ctx, logits, stop); err != context.Canceled {
+		t.Fatal(err)
+	}
 }
 
 func BenchmarkJSONLogitMask8192(b *testing.B) {

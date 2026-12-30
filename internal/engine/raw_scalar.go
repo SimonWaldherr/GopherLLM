@@ -140,10 +140,13 @@ func (w Weight) rawScalarMatvecInto(x []float32, out *[]float32) bool {
 		return false
 	}
 	ensureLenNoClear(out, w.Rows)
-	rowBytes := w.Cols * width
+	// Capturing the whole Weight moves it to the heap even when the scalar
+	// check declines a quantized projection. Keep both row closures small.
+	raw, typ, cols := w.Raw, w.Type, w.Cols
+	rowBytes := cols * width
 	parallelRows(w.Rows, func(start, end int) {
 		for row := start; row < end; row++ {
-			(*out)[row] = rawScalarDot(w.Raw, w.Type, row*rowBytes, x, w.Cols)
+			(*out)[row] = rawScalarDot(raw, typ, row*rowBytes, x, cols)
 		}
 	})
 	return true
@@ -190,8 +193,9 @@ func (w Weight) rawScalarArgmaxMatvec(x []float32) (uint32, bool) {
 	if width == 0 || len(w.Raw) < w.Rows*w.Cols*width {
 		return 0, false
 	}
-	rowBytes := w.Cols * width
+	raw, typ, cols := w.Raw, w.Type, w.Cols
+	rowBytes := cols * width
 	return argmaxMatvecRows(w.Rows, func(row int) float32 {
-		return rawScalarDot(w.Raw, w.Type, row*rowBytes, x, w.Cols)
+		return rawScalarDot(raw, typ, row*rowBytes, x, cols)
 	}), true
 }

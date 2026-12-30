@@ -102,6 +102,9 @@ func tryMatvec3Into(wq, wk, wv Weight, x []float32, q4kXSums *[]float32, q, k, v
 		}
 		return matvecSameType3Into(wq, wk, wv, x, q, k, v)
 	default:
+		if iqBlockDecoderFor(wq.Type) != nil {
+			return matvecIQGroupInto([]Weight{wq, wk, wv}, x, []*[]float32{q, k, v})
+		}
 		return matvecSameType3Into(wq, wk, wv, x, q, k, v)
 	}
 }
@@ -204,6 +207,9 @@ func tryMatvec2Into(a, b Weight, x []float32, q4kXSums *[]float32, aOut, bOut *[
 		}
 		return matvecSameType2Into(a, b, x, aOut, bOut)
 	default:
+		if iqBlockDecoderFor(a.Type) != nil {
+			return matvecIQGroupInto([]Weight{a, b}, x, []*[]float32{aOut, bOut})
+		}
 		return matvecSameType2Into(a, b, x, aOut, bOut)
 	}
 }

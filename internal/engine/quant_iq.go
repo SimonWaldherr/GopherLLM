@@ -227,11 +227,7 @@ func dequantIQRow(typ GGMLType, row []byte, cols int, out []float32) {
 }
 
 func matvecIQInto(w Weight, x []float32, out *[]float32) {
-	ensureLenNoClear(out, w.Rows)
-	dst := *out
-	parallelRows(w.Rows, func(lo, hi int) {
-		dotIQRows(w, x, lo, hi, dst)
-	})
+	dispatchIQRows([]Weight{w}, x, []*[]float32{out})
 }
 
 // Passing the block through a decoder function makes it escape the stack.
@@ -243,6 +239,9 @@ func dotIQRows(w Weight, x []float32, lo, hi int, out []float32) {
 	blockBytes, _ := w.Type.DataSize(iqBlockSize)
 	blocks := w.Cols / iqBlockSize
 	rowBytes := blocks * blockBytes
+	if w.Type == GGMLTypeIQ1_S && tryDotIQ1SRows(w.Raw, x, blocks, lo, hi, out) {
+		return
+	}
 	if w.Type == GGMLTypeIQ4_XS {
 		for row := lo; row < hi; row++ {
 			out[row] = dotIQ4XSRow(w.Raw[row*rowBytes:(row+1)*rowBytes], x, w.Cols)
